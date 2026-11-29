@@ -3,4 +3,6 @@ source: tests/rojo_test/syncback_util.rs
 expression: "String::from_utf8_lossy(&output.stdout)"
 ---
 Writing OnlyOneCopy/child_of_one.luau
+Writing OnlyOneCopy/child_of_one.meta.json
 Writing ReplicatedStorage/child_replicated_storage.luau
+Writing ReplicatedStorage/child_replicated_storage.meta.json

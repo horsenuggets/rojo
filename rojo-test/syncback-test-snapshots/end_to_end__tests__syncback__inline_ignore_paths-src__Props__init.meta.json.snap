@@ -7,5 +7,13 @@ expression: src/Props/init.meta.json
     "className": "Configuration",
     "attributes": {
         "Edited": true
-    }
+    },
+    "childOrder": [
+        {
+            "file": "Keep"
+        },
+        {
+            "file": "Other"
+        }
+    ]
 }

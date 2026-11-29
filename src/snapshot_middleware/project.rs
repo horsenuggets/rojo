@@ -26,7 +26,7 @@ use crate::{
         filter_properties, get_property_filter, instances_as_directories, is_unset_value,
         FsSnapshot, SyncbackReturn, SyncbackSnapshot,
     },
-    variant_eq::variant_eq,
+    variant_eq::variant_eq_exact,
     RojoRef,
 };
 
@@ -711,27 +711,39 @@ fn project_node_property_syncback(
         .and_then(|db| db.classes.get(new_inst.class.as_str()));
     let ignored_properties = get_property_filter(snapshot.project(), new_inst);
     let len_before = properties.len();
-    properties.retain(|prop_name, _| {
-        // Only remove if the property has a known default value in the
-        // reflection database. If there's no default, the property might be
-        // absent from the instance for other reasons (e.g. unknown property),
-        // so we conservatively keep it.
+    properties.retain(|prop_name, value| {
+        // A skipped reference update cannot justify deleting its authored override.
+        if snapshot.ignore_referents()
+            && (matches!(new_inst.properties.get(prop_name), Some(Variant::Ref(_)))
+                || matches!(value, UnresolvedValue::FullyQualified(Variant::Ref(_))))
+        {
+            return true;
+        }
+        if !crate::syncback::can_write_property(snapshot.project(), &new_inst.class, prop_name) {
+            return true;
+        }
+        // Unknown defaults remain conservative, but a non-null ref transported
+        // through a target attribute must replace any previously typed null.
         let has_default = class_data
             .as_ref()
             .is_some_and(|data| data.default_properties.contains_key(prop_name.as_str()));
+        let has_ref_link = matches!(new_inst.properties.get(prop_name), Some(Variant::Ref(target)) if target.is_some())
+            && filtered_properties.get(&ustr("Attributes")).is_some_and(|value| {
+                matches!(value, Variant::Attributes(attributes) if attributes.get(format!("{}{prop_name}", crate::REF_POINTER_ATTRIBUTE_PREFIX)).is_some())
+            });
 
         if !should_remove_stale_property(
             prop_name,
             &filtered_properties,
             ignored_properties.as_ref(),
-            reset_is_known(has_default, new_inst.properties.get(prop_name)),
+            reset_is_known(has_default, new_inst.properties.get(prop_name)) || has_ref_link,
         ) {
             return true;
         }
 
         log::debug!(
-            "Removing stale property '{}' from project node for class '{}': \
-             value has been reset to engine default",
+            "Removing stale project property '{}' for class '{}' because its value \
+             is represented by a concrete default or portable reference link.",
             prop_name,
             new_inst.class
         );
@@ -746,16 +758,15 @@ fn project_node_property_syncback(
 /// Returns whether a project `$properties` entry is stale and should be
 /// removed from the project node.
 ///
-/// An entry is stale when it is absent from the instance's filtered properties
-/// and the reflection database knows a default for it, which means the value
-/// was reset to that default in Studio. Properties excluded by
-/// `syncbackRules.ignoreProperties` are kept, since their absence from the
-/// filtered set only reflects the ignore rule.
+/// An entry is stale when it is absent from the filtered properties and its
+/// value is represented by a concrete default or a portable reference link.
+/// Properties excluded by `syncbackRules.ignoreProperties` are kept, since their
+/// absence from the filtered set only reflects the ignore rule.
 fn should_remove_stale_property(
     prop_name: &Ustr,
     filtered_properties: &UstrMap<&Variant>,
     ignored_properties: Option<&UstrSet>,
-    has_default: bool,
+    represented_elsewhere: bool,
 ) -> bool {
     if filtered_properties.contains_key(prop_name) {
         return false;
@@ -765,15 +776,16 @@ fn should_remove_stale_property(
         return false;
     }
 
-    has_default
+    represented_elsewhere
 }
 
-/// Returns whether a property missing from the filtered properties was reset,
-/// rather than missing for an unknown reason. Besides properties with a known
-/// default, an empty `BinaryString` or unset `Content` is filtered out as unset,
-/// so an existing entry must be cleared or the next build would restore it.
+/// Only concrete pinned defaults establish a reset. Captured empty values with
+/// no default are retained in the filtered map and replace the authored value.
 fn reset_is_known(has_default: bool, current: Option<&Variant>) -> bool {
-    has_default || current.is_some_and(is_unset_value)
+    if !has_default && current.is_some_and(is_unset_value) {
+        log::trace!("Captured empty property has no pinned default and is not an inferred reset.");
+    }
+    has_default
 }
 
 fn project_node_property_syncback_path(
@@ -821,7 +833,7 @@ fn project_node_should_reserialize(
             let node_value = unresolved_node_value
                 .clone()
                 .resolve(&instance.class_name(), prop_name)?;
-            if !variant_eq(inst_value, &node_value) {
+            if !variant_eq_exact(inst_value, &node_value) {
                 return Ok(true);
             }
         } else {
@@ -838,7 +850,7 @@ fn project_node_should_reserialize(
                 for (attr_name, unresolved_node_value) in node_attributes {
                     if let Some(inst_value) = inst_attributes.get(attr_name.as_str()) {
                         let node_value = unresolved_node_value.clone().resolve_unambiguous()?;
-                        if !variant_eq(inst_value, &node_value) {
+                        if !variant_eq_exact(inst_value, &node_value) {
                             return Ok(true);
                         }
                     } else {
@@ -1612,24 +1624,24 @@ mod test {
         }
     }
 
-    /// Clearing a binary property without a reflection default to empty bytes
-    /// must remove its old project entry, while other values without a
-    /// default stay conservative.
+    /// Empty values without concrete defaults are retained, not inferred resets.
     #[test]
     fn reset_is_known_truth_table() {
         let empty = Variant::BinaryString(Vec::new().into());
         let nonempty = Variant::BinaryString(vec![1].into());
         let other = Variant::Int32(0);
         for &has_default in &[false, true] {
-            for (current, cleared) in [
-                (None, false),
-                (Some(&empty), true),
-                (Some(&nonempty), false),
-                (Some(&other), false),
+            let none = Variant::Content(rbx_dom_weak::types::Content::none());
+            for current in [
+                None,
+                Some(&empty),
+                Some(&nonempty),
+                Some(&other),
+                Some(&none),
             ] {
                 assert_eq!(
                     reset_is_known(has_default, current),
-                    has_default || cleared,
+                    has_default,
                     "has_default={has_default} current={current:?}"
                 );
             }

@@ -9,5 +9,10 @@ expression: src/Holder/init.meta.json
             "className": "Configuration",
             "name": "Child"
         }
+    ],
+    "childOrder": [
+        {
+            "inline": 0
+        }
     ]
 }

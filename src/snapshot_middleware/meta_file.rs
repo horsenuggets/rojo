@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{format_err, Context};
 use indexmap::IndexMap;
@@ -11,12 +14,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     json,
+    project::DEFAULT_PROJECT_NAMES,
     resolution::{
         normalize_json_variant, normalize_property_names, AmbiguousValue, UnresolvedValue,
     },
-    snapshot::{InstanceMetadata, InstanceSnapshot},
+    snapshot::{InstanceMetadata, InstanceSnapshot, InstigatingSource},
+    snapshot_middleware::Middleware,
     syncback::{FsSnapshot, SyncbackSnapshot},
-    variant_eq::variant_eq,
+    variant_eq::variant_eq_exact,
     RojoRef, REF_ID_ATTRIBUTE_NAME,
 };
 
@@ -32,6 +37,20 @@ pub(super) fn write_metadata<T: Serialize>(
     metadata: &T,
     empty: bool,
 ) -> anyhow::Result<()> {
+    let (path, exists) = metadata_write_path(vfs, json_path)?;
+    if !empty || exists {
+        output.add_file(
+            path,
+            json::to_vec_pretty(metadata).context("could not serialize metadata")?,
+        );
+    }
+    Ok(())
+}
+
+/// Readers apply both sidecars in order, but writers cannot safely split one
+/// instance's new metadata between two owners. Refuse before staging a rewrite;
+/// the typed conflict also prevents destructive directory-to-model fallback.
+pub(super) fn metadata_write_path(vfs: &Vfs, json_path: &Path) -> anyhow::Result<(PathBuf, bool)> {
     let jsonc_path = json_path.with_extension("jsonc");
     let is_file = |path: &Path| -> anyhow::Result<bool> {
         Ok(vfs
@@ -41,20 +60,22 @@ pub(super) fn write_metadata<T: Serialize>(
     };
     let json_exists = is_file(json_path)?;
     let jsonc_exists = is_file(&jsonc_path)?;
-    anyhow::ensure!(
-        !(json_exists && jsonc_exists),
-        "Both {} and {} hold this instance's metadata, so it can't be safely rewritten",
-        json_path.display(),
-        jsonc_path.display()
-    );
-    if !empty || json_exists || jsonc_exists {
-        let path = if jsonc_exists { &jsonc_path } else { json_path };
-        output.add_file(
-            path,
-            json::to_vec_pretty(metadata).context("could not serialize metadata")?,
-        );
+    if json_exists && jsonc_exists {
+        return Err(crate::syncback::OwnershipConflict(format!(
+            "Both {} and {} hold this instance's metadata, so it can't be safely rewritten",
+            json_path.display(),
+            jsonc_path.display()
+        ))
+        .into());
     }
-    Ok(())
+    Ok((
+        if jsonc_exists {
+            jsonc_path
+        } else {
+            json_path.to_owned()
+        },
+        json_exists || jsonc_exists,
+    ))
 }
 
 /// Splits serializable values into metadata properties and attributes, sorted
@@ -206,11 +227,9 @@ fn same_value(old: anyhow::Result<Variant>, new: anyhow::Result<Variant>) -> boo
     let (Ok(old), Ok(new)) = (old, new) else {
         return false;
     };
-    // Approximate equality preserves decimal spellings, but must not restore values
-    // whose original datatype still needs numeric normalization.
-    variant_eq(&old, &new)
-        && serde_json::to_value(&old).expect("Variants must serialize")
-            == serde_json::to_value(normalize_json_variant(old)).expect("Variants must serialize")
+    // Keep old spellings only when they resolve to the exact native value and
+    // need no normalization. JSON null cannot distinguish NaN from infinity.
+    variant_eq_exact(&old, &new) && variant_eq_exact(&old, &normalize_json_variant(old.clone()))
 }
 
 impl ExistingKeyOrder {
@@ -605,6 +624,68 @@ impl AdjacentMetadata {
     // throwing errors if invalid parts are specified.
 }
 
+/// Identifies one direct child by its physical source, never by its native name.
+/// An untagged enum with strict fields rejects both ambiguous and unknown selectors.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum ChildSource {
+    File { file: String },
+    Inline { inline: usize },
+}
+
+/// Resolves a child's physical directory entry without changing its source or ownership.
+/// A nested default project is discovered through its containing directory, even if
+/// its root redirects elsewhere. Project nodes are declarations, not file entries.
+pub(super) fn child_file_source(metadata: &InstanceMetadata, parent: &Path) -> Option<ChildSource> {
+    let InstigatingSource::Path(path) = metadata.instigating_source.as_ref()? else {
+        return None;
+    };
+    let entry = if metadata.middleware == Some(Middleware::Project)
+        && path
+            .file_name()
+            .is_some_and(|name| DEFAULT_PROJECT_NAMES.iter().any(|default| name == *default))
+        && path.parent()?.parent() == Some(parent)
+    {
+        path.parent()?
+    } else {
+        path.as_path()
+    };
+    if entry.parent() != Some(parent) {
+        return None;
+    }
+    Some(ChildSource::File {
+        file: entry.file_name()?.to_str()?.into(),
+    })
+}
+
+fn deserialize_child_order<'de, D>(deserializer: D) -> Result<Vec<ChildSource>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let order = Vec::<ChildSource>::deserialize(deserializer)?;
+    let mut seen = HashSet::new();
+    for source in &order {
+        if let ChildSource::File { file } = source {
+            // Check both platforms' separators, even when reading on Unix. A
+            // selector is one filename, not a path or a Windows stream name.
+            if file.is_empty()
+                || matches!(file.as_str(), "." | "..")
+                || file.contains(['/', '\\', ':', '\0'])
+            {
+                return Err(serde::de::Error::custom(
+                    "childOrder file selectors must be direct relative filenames",
+                ));
+            }
+        }
+        if !seen.insert(source) {
+            return Err(serde::de::Error::custom(
+                "childOrder must not contain duplicate source selectors",
+            ));
+        }
+    }
+    Ok(order)
+}
+
 /// Represents metadata that affects the instance resulting from the containing
 /// folder.
 ///
@@ -634,10 +715,19 @@ pub struct DirectoryMetadata {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub attributes: IndexMap<String, UnresolvedValue>,
 
-    /// Descendants written into this file instead of their own files. They
-    /// follow any children that come from files in the directory.
+    /// Descendants written into this file instead of their own files. Without
+    /// childOrder they follow children that come from files in the directory.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<InlineInstance>,
+
+    /// Ordering only. Missing sources are ignored and unlisted children append
+    /// in the reader's existing deterministic order.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_child_order",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(super) child_order: Vec<ChildSource>,
 
     #[serde(skip)]
     pub path: PathBuf,
@@ -674,7 +764,7 @@ impl DirectoryMetadata {
         Ok(())
     }
 
-    fn from_slice(slice: &[u8], path: PathBuf) -> anyhow::Result<Self> {
+    pub(super) fn from_slice(slice: &[u8], path: PathBuf) -> anyhow::Result<Self> {
         let mut meta: Self = json::from_slice_with_context(slice, || {
             format!(
                 "File contained malformed init.meta.json data: {}",
@@ -740,6 +830,22 @@ impl DirectoryMetadata {
             &attributes,
         );
 
+        let child_order = if snapshot.is_scoped() {
+            // A property-only write does not own file-backed siblings. Keep
+            // their selectors, including when only inline children were sent.
+            let mut order = Vec::new();
+            for extension in ["json", "jsonc"] {
+                let meta_path = path.join(format!("init.meta.{extension}"));
+                if let Some(contents) = snapshot.vfs().read(&meta_path).with_not_found()? {
+                    order = Self::from_slice(&contents, meta_path)?.child_order;
+                    break;
+                }
+            }
+            order
+        } else {
+            super::dir::child_order_for_syncback(snapshot)?
+        };
+
         Ok(Some(Self {
             ignore_unknown_instances: if ignore_unknown_instances {
                 Some(true)
@@ -750,11 +856,26 @@ impl DirectoryMetadata {
             properties,
             attributes,
             children: Vec::new(),
+            child_order,
             class_name: None,
             path,
             id,
             schema,
         }))
+    }
+
+    pub(super) fn from_child_order(
+        snapshot: &SyncbackSnapshot,
+        child_order: Vec<ChildSource>,
+    ) -> anyhow::Result<Self> {
+        // Do not copy project-owned values into a second owner. The directory writer
+        // separately removes inline children once their materialization is validated.
+        let (path, _) = metadata_write_path(snapshot.vfs(), &snapshot.path.join("init.meta.json"))?;
+        let contents = snapshot.vfs().read(&path).with_not_found()?;
+        let mut metadata =
+            Self::from_slice(contents.as_deref().map_or(b"{}", |bytes| bytes), path)?;
+        metadata.child_order = child_order;
+        Ok(metadata)
     }
 
     pub fn apply_all(&mut self, snapshot: &mut InstanceSnapshot) -> anyhow::Result<()> {
@@ -770,10 +891,74 @@ impl DirectoryMetadata {
     }
 
     fn apply_children(&mut self, snapshot: &mut InstanceSnapshot) -> anyhow::Result<()> {
+        let file_count = snapshot.children.len();
         for child in std::mem::take(&mut self.children) {
             snapshot.children.push(child.into_snapshot(&self.path)?);
         }
+        if self.child_order.is_empty() {
+            return Ok(());
+        }
+
+        let mut sources = HashMap::new();
+        for (index, child) in snapshot.children.iter().take(file_count).enumerate() {
+            if let Some(source) = self
+                .path
+                .parent()
+                .and_then(|parent| child_file_source(&child.metadata, parent))
+            {
+                sources.insert(source, index);
+            }
+        }
+        for (inline, index) in (file_count..snapshot.children.len()).enumerate() {
+            sources.insert(ChildSource::Inline { inline }, index);
+        }
+        let indices = self.child_order_indices(&sources, snapshot.children.len());
+        let mut children: Vec<_> = std::mem::take(&mut snapshot.children)
+            .into_iter()
+            .map(Some)
+            .collect();
+        for index in indices {
+            snapshot.children.push(children[index].take().unwrap());
+        }
         Ok(())
+    }
+
+    fn child_order_indices(
+        &self,
+        sources: &HashMap<ChildSource, usize>,
+        count: usize,
+    ) -> Vec<usize> {
+        let mut remaining = vec![true; count];
+        let mut indices = Vec::with_capacity(count);
+        for source in &self.child_order {
+            if let Some(&index) = sources.get(source) {
+                if std::mem::replace(&mut remaining[index], false) {
+                    indices.push(index);
+                }
+            }
+        }
+        // No name-based fallback here. A deleted source must not claim another
+        // duplicate, and new files must remain members without a metadata edit.
+        indices.extend((0..count).filter(|&index| remaining[index]));
+        indices
+    }
+
+    /// Predicts only membership and ordering, without applying unrelated metadata values.
+    pub(super) fn order_sources(&self, files: Vec<ChildSource>) -> Vec<ChildSource> {
+        let sources: Vec<_> = files
+            .into_iter()
+            .chain((0..self.children.len()).map(|inline| ChildSource::Inline { inline }))
+            .collect();
+        let indices = sources
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(index, source)| (source, index))
+            .collect();
+        self.child_order_indices(&indices, sources.len())
+            .into_iter()
+            .map(|index| sources[index].clone())
+            .collect()
     }
 
     fn apply_class_name(&mut self, snapshot: &mut InstanceSnapshot) -> anyhow::Result<()> {
@@ -852,12 +1037,13 @@ impl DirectoryMetadata {
     /// - `ignore_unknown_instances`, `id`, and `schema` are None
     /// - `name` is None
     /// - `class_name` is either None or Some("Folder")
-    /// - There are no inline children
+    /// - There are no inline children or child-order selectors
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.attributes.is_empty()
             && self.properties.is_empty()
             && self.children.is_empty()
+            && self.child_order.is_empty()
             && self.ignore_unknown_instances.is_none()
             && self.id.is_none()
             && self.schema.is_none()
@@ -905,6 +1091,367 @@ mod test {
     use rbx_dom_weak::ustr;
 
     use super::*;
+
+    #[test]
+    fn child_order_rejects_invalid_source_selectors() {
+        for selector in [
+            serde_json::json!({}),
+            serde_json::json!({"file": "Twin.luau", "inline": 0}),
+            serde_json::json!({"file": "Twin.luau", "extra": true}),
+            serde_json::json!({"inline": -1}),
+            serde_json::json!({"inline": 0.5}),
+            serde_json::json!({"inline": "0"}),
+            serde_json::json!({"file": ""}),
+            serde_json::json!({"file": "."}),
+            serde_json::json!({"file": ".."}),
+            serde_json::json!({"file": "../Twin.luau"}),
+            serde_json::json!({"file": "sub/Twin.luau"}),
+            serde_json::json!({"file": "sub\\Twin.luau"}),
+            serde_json::json!({"file": "/Twin.luau"}),
+            serde_json::json!({"file": "C: Twin.luau"}),
+            serde_json::json!({"file": "Twin\0.luau"}),
+        ] {
+            let value = serde_json::json!({"childOrder": [selector]});
+            assert!(
+                DirectoryMetadata::from_slice(
+                    &serde_json::to_vec(&value).unwrap(),
+                    "/src/init.meta.json".into(),
+                )
+                .is_err(),
+                "Accepted invalid child order {value}"
+            );
+        }
+        for selector in [
+            serde_json::json!({"file": "Twin.luau"}),
+            serde_json::json!({"inline": 0}),
+        ] {
+            let value = serde_json::json!({"childOrder": [selector.clone(), selector]});
+            assert!(serde_json::from_value::<DirectoryMetadata>(value).is_err());
+        }
+    }
+
+    #[test]
+    fn child_order_interleaves_exact_sources_without_changing_membership() {
+        let metadata = serde_json::json!({
+            "$schema": "schema.json", "id": "root-id", "attributes": {"Custom": "kept"},
+            "children": [
+                {"className": "Folder", "name": "Twin", "id": "inline-id"},
+                {"className": "Folder", "name": "Last"}
+            ],
+            "childOrder": [
+                {"file": "missing.luau"}, {"inline": 1}, {"file": "Twin.__2.luau"},
+                {"inline": 0}, {"file": "Twin.luau"}, {"inline": 99}
+            ]
+        });
+        for removed in [false, true] {
+            let mut children = vec![
+                InstanceSnapshot::new().name("New").metadata(
+                    InstanceMetadata::new().instigating_source(Path::new("/src/New.luau")),
+                ),
+                InstanceSnapshot::new().name("Twin").metadata(
+                    InstanceMetadata::new().instigating_source(Path::new("/src/Twin.__2.luau")),
+                ),
+            ];
+            if !removed {
+                children.push(InstanceSnapshot::new().name("Twin").metadata(
+                    InstanceMetadata::new().instigating_source(Path::new("/src/Twin.luau")),
+                ));
+            }
+            let mut snapshot = InstanceSnapshot::new().children(children);
+            let mut meta = DirectoryMetadata::from_slice(
+                &serde_json::to_vec(&metadata).unwrap(),
+                "/src/init.meta.json".into(),
+            )
+            .unwrap();
+            meta.apply_all(&mut snapshot).unwrap();
+            let names: Vec<&str> = snapshot
+                .children
+                .iter()
+                .map(|child| child.name.as_ref())
+                .collect();
+            let expected = if removed {
+                vec!["Last", "Twin", "Twin", "New"]
+            } else {
+                vec!["Last", "Twin", "Twin", "Twin", "New"]
+            };
+            assert_eq!(names, expected);
+            assert_eq!(
+                snapshot.children[1]
+                    .metadata
+                    .instigating_source
+                    .as_ref()
+                    .unwrap()
+                    .path(),
+                Path::new("/src/Twin.__2.luau")
+            );
+            assert_eq!(
+                snapshot.children[2]
+                    .metadata
+                    .specified_id
+                    .as_ref()
+                    .unwrap()
+                    .to_string(),
+                "inline-id"
+            );
+            assert_eq!(snapshot.metadata.schema.as_deref(), Some("schema.json"));
+            assert_eq!(
+                snapshot.metadata.specified_id.as_ref().unwrap().to_string(),
+                "root-id"
+            );
+            let Variant::Attributes(attributes) = &snapshot.properties[&ustr("Attributes")] else {
+                panic!("Custom metadata attributes must survive ordering.");
+            };
+            assert_eq!(
+                attributes.get("Custom"),
+                Some(&Variant::String("kept".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn child_order_selects_nested_default_projects_by_directory() {
+        use crate::{snapshot::InstanceContext, snapshot_middleware::snapshot_from_vfs};
+
+        for default_name in DEFAULT_PROJECT_NAMES {
+            for redirected in [false, true] {
+                let project_path = Path::new("/Source/Zed").join(default_name);
+                let mut project = serde_json::json!({
+                    "name": "RenamedProject",
+                    "tree": {
+                        "$className": "Folder",
+                        "$id": "nested-root",
+                        "Authored": {"$className": "Folder", "$id": "authored-child"}
+                    }
+                });
+                if redirected {
+                    project["tree"]["$path"] = "/Payload".into();
+                }
+                let mut imfs = InMemoryFs::new();
+                imfs.load_snapshot(
+                    "/Source",
+                    VfsSnapshot::dir([("Zed", VfsSnapshot::empty_dir())]),
+                )
+                .unwrap();
+                imfs.load_snapshot("/Payload", VfsSnapshot::empty_dir())
+                    .unwrap();
+                imfs.load_snapshot(
+                    &project_path,
+                    VfsSnapshot::file(serde_json::to_vec(&project).unwrap()),
+                )
+                .unwrap();
+                imfs.load_snapshot("/Source/Alpha.luau", VfsSnapshot::file("return 1"))
+                    .unwrap();
+                let vfs = Vfs::new(imfs);
+                let context = InstanceContext::default();
+                let before = snapshot_from_vfs(&context, &vfs, Path::new("/Source"))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(before.children.len(), 2);
+                assert_eq!(before.children[0].name, "Alpha");
+                assert_eq!(before.children[1].name, "RenamedProject");
+                let nested = &before.children[1];
+                assert_eq!(nested.metadata.middleware, Some(Middleware::Project));
+                assert_eq!(
+                    nested.metadata.instigating_source,
+                    Some(InstigatingSource::Path(project_path.clone()))
+                );
+                assert_eq!(
+                    nested.metadata.specified_id.as_ref().unwrap().to_string(),
+                    "nested-root"
+                );
+                assert_eq!(
+                    nested
+                        .metadata
+                        .context
+                        .served_projects
+                        .0
+                        .last()
+                        .unwrap()
+                        .file_location,
+                    project_path
+                );
+                assert!(matches!(
+                    &nested.children[0].metadata.instigating_source,
+                    Some(InstigatingSource::ProjectNode { path, name, .. })
+                        if path == &project_path && name == "Authored"
+                ));
+                if redirected {
+                    assert!(nested
+                        .metadata
+                        .relevant_paths
+                        .contains(&PathBuf::from("/Payload")));
+                }
+                vfs.write(
+                    "/Source/init.meta.json",
+                    r#"{"childOrder":[{"file":"Zed"},{"file":"Alpha.luau"}]}"#,
+                )
+                .unwrap();
+                let after = snapshot_from_vfs(&context, &vfs, Path::new("/Source"))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(after.children.len(), 2);
+                // Compare entire subtrees so ordering cannot rewrite source, ownership,
+                // project-node identity, authored IDs, or redirected root metadata.
+                assert_eq!(after.children[0], before.children[1]);
+                assert_eq!(after.children[1], before.children[0]);
+                assert_eq!(after.metadata, before.metadata);
+            }
+        }
+    }
+
+    #[test]
+    fn child_order_keeps_nondefault_projects_as_direct_file_selectors() {
+        use crate::{snapshot::InstanceContext, snapshot_middleware::snapshot_from_vfs};
+
+        for extension in ["json", "jsonc"] {
+            let filename = format!("Zed.project.{extension}");
+            let path = Path::new("/Source").join(&filename);
+            let mut imfs = InMemoryFs::new();
+            imfs.load_snapshot("/Source", VfsSnapshot::empty_dir())
+                .unwrap();
+            imfs.load_snapshot("/Source/Alpha.luau", VfsSnapshot::file("return 1"))
+                .unwrap();
+            imfs.load_snapshot(
+                &path,
+                VfsSnapshot::file(r#"{"name":"RenamedProject","tree":{"$className":"Folder"}}"#),
+            )
+            .unwrap();
+            let vfs = Vfs::new(imfs);
+            let context = InstanceContext::default();
+            let before = snapshot_from_vfs(&context, &vfs, Path::new("/Source"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(before.children.len(), 2);
+            assert_eq!(before.children[0].name, "Alpha");
+            assert_eq!(before.children[1].name, "RenamedProject");
+            assert_eq!(
+                child_file_source(&before.children[1].metadata, Path::new("/Source")),
+                Some(ChildSource::File {
+                    file: filename.clone()
+                })
+            );
+            vfs.write(
+                "/Source/init.meta.json",
+                serde_json::to_vec(&serde_json::json!({
+                    "childOrder": [{"file": filename}, {"file": "Alpha.luau"}]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let after = snapshot_from_vfs(&context, &vfs, Path::new("/Source"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                after.children,
+                vec![before.children[1].clone(), before.children[0].clone()]
+            );
+        }
+    }
+
+    #[test]
+    fn child_file_source_requires_a_direct_physical_entry() {
+        let parent = Path::new("/Source");
+        for (path, middleware, expected) in [
+            ("/Source/Zed.luau", None, Some("Zed.luau")),
+            ("/Source/Zed", Some(Middleware::Dir), Some("Zed")),
+            (
+                "/Source/default.project.json",
+                Some(Middleware::Project),
+                Some("default.project.json"),
+            ),
+            (
+                "/Source/Zed/default.project.json",
+                Some(Middleware::Project),
+                Some("Zed"),
+            ),
+            (
+                "/Source/Zed/default.project.jsonc",
+                Some(Middleware::Project),
+                Some("Zed"),
+            ),
+            ("/Source/Zed/default.project.json", None, None),
+            (
+                "/Source/Zed/default.project.jsonc",
+                Some(Middleware::Json),
+                None,
+            ),
+            (
+                "/Other/Zed/default.project.json",
+                Some(Middleware::Project),
+                None,
+            ),
+            (
+                "/Source/Deeper/Zed/default.project.jsonc",
+                Some(Middleware::Project),
+                None,
+            ),
+            (
+                "/Source/Zed/other.project.json",
+                Some(Middleware::Project),
+                None,
+            ),
+            ("/Other/Zed.project.json", Some(Middleware::Project), None),
+            (
+                "/Source/Deeper/Zed.luau",
+                Some(Middleware::ModuleScript),
+                None,
+            ),
+        ] {
+            let mut metadata = InstanceMetadata::new().instigating_source(Path::new(path));
+            metadata.middleware = middleware;
+            let before = metadata.clone();
+            assert_eq!(
+                child_file_source(&metadata, parent),
+                expected.map(|file| ChildSource::File { file: file.into() }),
+                "{path} with {middleware:?}"
+            );
+            assert_eq!(metadata, before);
+        }
+        assert_eq!(child_file_source(&InstanceMetadata::new(), parent), None);
+        for path in [
+            "/Source/Zed.project.json",
+            "/Source/Zed/default.project.json",
+            "/Source/Zed/default.project.jsonc",
+            "/Other/default.project.json",
+        ] {
+            let metadata = InstanceMetadata::new()
+                .middleware(Middleware::Project)
+                .instigating_source(InstigatingSource::ProjectNode {
+                    path: path.into(),
+                    name: "Zed".into(),
+                    node: serde_json::from_value(serde_json::json!({"$className": "Folder"}))
+                        .unwrap(),
+                    parent_class: Some("Folder".into()),
+                });
+            assert_eq!(child_file_source(&metadata, parent), None);
+        }
+    }
+
+    #[test]
+    fn child_order_absent_or_empty_preserves_legacy_append_order() {
+        for value in [
+            serde_json::json!({"children": [{"className": "Folder", "name": "Inline"}]}),
+            serde_json::json!({"children": [{"className": "Folder", "name": "Inline"}], "childOrder": []}),
+        ] {
+            let mut meta: DirectoryMetadata = serde_json::from_value(value).unwrap();
+            assert!(serde_json::to_value(&meta)
+                .unwrap()
+                .get("childOrder")
+                .is_none());
+            let mut snapshot =
+                InstanceSnapshot::new().children(vec![InstanceSnapshot::new().name("File")]);
+            meta.apply_all(&mut snapshot).unwrap();
+            assert_eq!(snapshot.children[0].name, "File");
+            assert_eq!(snapshot.children[1].name, "Inline");
+        }
+        let meta: DirectoryMetadata =
+            serde_json::from_value(serde_json::json!({"childOrder": [{"inline": 0}]})).unwrap();
+        assert!(!meta.is_empty());
+        assert_eq!(
+            serde_json::to_value(meta).unwrap()["childOrder"],
+            serde_json::json!([{"inline": 0}])
+        );
+    }
 
     #[test]
     fn root_metadata_emptiness_includes_identity_and_schema() {
@@ -1040,7 +1587,11 @@ mod test {
                     };
                     let result = write_metadata(&vfs, &mut output, path, &metadata, empty);
                     if files == 3 {
-                        assert!(result.unwrap_err().to_string().contains("Both"));
+                        let error = result.unwrap_err();
+                        assert!(error
+                            .downcast_ref::<crate::syncback::OwnershipConflict>()
+                            .is_some());
+                        assert!(error.to_string().contains("Both"));
                         assert!(output.is_empty());
                         continue;
                     }
@@ -1334,6 +1885,31 @@ mod test {
     }
 
     #[test]
+    fn persistence_exact_metadata_spelling_does_not_restore_neighboring_components() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let old = Vector3::new(f32::from_bits(2.0_f32.to_bits() + 1), 3.0, 4.0);
+        let new = Vector3::new(f32::from_bits(old.x.to_bits() + 1), 3.0, 4.0);
+        for (old, new) in [
+            (Variant::Vector3(old), Variant::Vector3(new)),
+            (
+                Variant::CFrame(CFrame::new(old, Matrix3::identity())),
+                Variant::CFrame(CFrame::new(new, Matrix3::identity())),
+            ),
+        ] {
+            assert!(!same_value(Ok(old.clone()), Ok(new.clone())));
+            assert!(same_value(Ok(new.clone()), Ok(new)));
+        }
+        assert!(same_value(
+            Ok(Variant::Float64(-f64::NAN)),
+            Ok(Variant::Float64(f64::NAN))
+        ));
+        assert!(!same_value(
+            Ok(Variant::Float64(f64::NAN)),
+            Ok(Variant::Float64(f64::INFINITY))
+        ));
+    }
+
+    #[test]
     fn existing_key_order_follows_the_file_including_jsonc() {
         let order = ExistingKeyOrder::parse(
             r#"{
@@ -1474,6 +2050,7 @@ mod test {
             properties: IndexMap::new(),
             attributes: IndexMap::new(),
             children: Vec::new(),
+            child_order: Vec::new(),
             path: PathBuf::new(),
         };
         let serialized = crate::json::to_string_pretty(&metadata).unwrap();

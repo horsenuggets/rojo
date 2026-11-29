@@ -24,5 +24,13 @@ expression: src/Mixed/Data/init.meta.json
                 }
             ]
         }
+    ],
+    "childOrder": [
+        {
+            "inline": 0
+        },
+        {
+            "inline": 1
+        }
     ]
 }

@@ -14,7 +14,7 @@ use super::{
     patch::{AppliedPatchSet, AppliedPatchUpdate, PatchSet, PatchUpdate},
     InstanceSnapshot, RojoTree,
 };
-use crate::{multimap::MultiMap, RojoRef, REF_ID_ATTRIBUTE_NAME, REF_POINTER_ATTRIBUTE_PREFIX};
+use crate::{RojoRef, REF_ID_ATTRIBUTE_NAME, REF_POINTER_ATTRIBUTE_PREFIX};
 
 /// Consumes the input `PatchSet`, applying all of its prescribed changes to the
 /// tree and returns an `AppliedPatchSet`, which can be used to keep another
@@ -219,10 +219,10 @@ struct PatchApplyContext {
     /// to be rewritten.
     has_refs_to_rewrite: HashSet<Ref>,
 
-    /// Tracks all ref properties that were specified using attributes. This has
+    /// Tracks the latest attribute target for each owner's ref property. This has
     /// to be handled after everything else is done just like normal referent
     /// properties.
-    attribute_refs_to_rewrite: MultiMap<Ref, (Ustr, String)>,
+    attribute_refs_to_rewrite: HashMap<Ref, HashMap<Ustr, String>>,
 
     /// The current applied patch result, describing changes made to the tree.
     applied_patch_set: AppliedPatchSet,
@@ -296,6 +296,13 @@ fn apply_add_child(
         _ => false,
     });
 
+    let explicit_null_refs: HashSet<_> = snapshot
+        .properties
+        .iter()
+        .filter_map(|(&name, value)| {
+            matches!(value, Variant::Ref(target) if target.is_none()).then_some(name)
+        })
+        .collect();
     let id = tree.insert_instance(parent_id, snapshot);
     context.applied_patch_set.added.push(id);
 
@@ -311,7 +318,7 @@ fn apply_add_child(
         apply_add_child(context, tree, id, child);
     }
 
-    defer_ref_properties(tree, id, context);
+    defer_ref_properties(tree, id, context, &explicit_null_refs);
 }
 
 fn apply_update_child(context: &mut PatchApplyContext, tree: &mut RojoTree, patch: PatchUpdate) {
@@ -350,6 +357,18 @@ fn apply_update_child(context: &mut PatchApplyContext, tree: &mut RojoTree, patc
         applied_patch.changed_class_name = Some(class_name);
     }
 
+    let explicit_null_refs: HashSet<_> = patch
+        .changed_properties
+        .iter()
+        .filter_map(|(&name, value)| {
+            matches!(value, Some(Variant::Ref(target)) if target.is_none()).then_some(name)
+        })
+        .collect();
+    if let Some(pending) = context.attribute_refs_to_rewrite.get_mut(&patch.id) {
+        for property in &explicit_null_refs {
+            pending.remove(property);
+        }
+    }
     for (key, property_entry) in patch.changed_properties {
         match property_entry {
             // Ref values need to be potentially rewritten from snapshot IDs to
@@ -381,7 +400,26 @@ fn apply_update_child(context: &mut PatchApplyContext, tree: &mut RojoTree, patc
         applied_patch.changed_properties.insert(key, property_entry);
     }
 
-    defer_ref_properties(tree, patch.id, context);
+    // A clear belongs to this operation, not every null currently in the tree. Remove
+    // only its markers so later unrelated patches cannot reconnect a stale target, while
+    // a deliberate marker-only patch can still reconnect a previously null property.
+    if let Some(Variant::Attributes(attributes)) =
+        instance.properties_mut().get_mut(&ustr("Attributes"))
+    {
+        let mut removed = false;
+        for name in &explicit_null_refs {
+            removed |= attributes
+                .remove(format!("{REF_POINTER_ATTRIBUTE_PREFIX}{name}").as_str())
+                .is_some();
+        }
+        if removed {
+            applied_patch.changed_properties.insert(
+                ustr("Attributes"),
+                Some(Variant::Attributes(attributes.clone())),
+            );
+        }
+    }
+    defer_ref_properties(tree, patch.id, context, &explicit_null_refs);
 
     context.applied_patch_set.updated.push(applied_patch)
 }
@@ -392,7 +430,12 @@ fn apply_update_child(context: &mut PatchApplyContext, tree: &mut RojoTree, patc
 ///
 /// Currently, this only uses attributes but it can easily handle rewriting
 /// referents in other ways too!
-fn defer_ref_properties(tree: &mut RojoTree, id: Ref, context: &mut PatchApplyContext) {
+fn defer_ref_properties(
+    tree: &mut RojoTree,
+    id: Ref,
+    context: &mut PatchApplyContext,
+    explicit_null_refs: &HashSet<Ustr>,
+) {
     let instance = tree
         .get_instance(id)
         .expect("Instances should exist when calculating deferred refs");
@@ -421,15 +464,24 @@ fn defer_ref_properties(tree: &mut RojoTree, id: Ref, context: &mut PatchApplyCo
             }
         }
         if let Some(prop_name) = attr_name.strip_prefix(REF_POINTER_ATTRIBUTE_PREFIX) {
+            // Only a null supplied by this operation overrides its target marker.
+            // A marker-only update must still resolve a previously null property.
+            if explicit_null_refs.contains(&ustr(prop_name)) {
+                continue;
+            }
             if let Variant::String(prop_value) = attr_value {
                 context
                     .attribute_refs_to_rewrite
-                    .insert(id, (ustr(prop_name), prop_value.clone()));
+                    .entry(id)
+                    .or_default()
+                    .insert(ustr(prop_name), prop_value.clone());
             } else if let Variant::BinaryString(prop_value) = attr_value {
                 if let Ok(str) = std::str::from_utf8(prop_value.as_ref()) {
                     context
                         .attribute_refs_to_rewrite
-                        .insert(id, (ustr(prop_name), str.to_string()));
+                        .entry(id)
+                        .or_default()
+                        .insert(ustr(prop_name), str.to_string());
                 } else {
                     log::error!("IDs specified by referent property attributes must be valid UTF-8 strings.")
                 }
@@ -746,6 +798,372 @@ mod test {
         };
         assert!(try_apply_patch_set(&mut tree, patch).is_err());
         assert!(tree.root().children().is_empty());
+    }
+
+    #[test]
+    fn explicit_null_ref_overrides_stale_target_marker_during_patch_application() {
+        use rbx_dom_weak::types::Attributes;
+
+        for root_owner in [false, true] {
+            for explicit_null in [false, true] {
+                for binary_marker in [false, true] {
+                    let mut tree = RojoTree::new(InstanceSnapshot::new().name("Root"));
+                    let root = tree.get_root_id();
+                    let owner = if root_owner {
+                        root
+                    } else {
+                        tree.insert_instance(root, InstanceSnapshot::new().name("Owner"))
+                    };
+                    let target = tree.insert_instance(root, InstanceSnapshot::new().name("Target"));
+                    tree.set_specified_id(target, RojoRef::new("target".into()));
+                    let mut attributes = Attributes::new();
+                    attributes.insert(
+                        format!("{REF_POINTER_ATTRIBUTE_PREFIX}Value"),
+                        if binary_marker {
+                            Variant::BinaryString(b"target".to_vec().into())
+                        } else {
+                            Variant::String("target".into())
+                        },
+                    );
+                    let mut changed_properties = UstrMap::from_iter([(
+                        ustr("Attributes"),
+                        Some(Variant::Attributes(attributes)),
+                    )]);
+                    if explicit_null {
+                        changed_properties.insert(ustr("Value"), Some(Variant::Ref(Ref::none())));
+                    }
+                    apply_patch_set(
+                        &mut tree,
+                        PatchSet {
+                            updated_instances: vec![PatchUpdate {
+                                id: owner,
+                                changed_name: None,
+                                changed_class_name: None,
+                                changed_parent: None,
+                                changed_properties,
+                                changed_metadata: None,
+                            }],
+                            ..PatchSet::new()
+                        },
+                    );
+                    assert_eq!(
+                        tree.get_instance(owner)
+                            .unwrap()
+                            .properties()
+                            .get(&ustr("Value")),
+                        Some(&Variant::Ref(if explicit_null {
+                            Ref::none()
+                        } else {
+                            target
+                        }))
+                    );
+                    let applied = apply_patch_set(
+                        &mut tree,
+                        PatchSet {
+                            updated_instances: vec![PatchUpdate {
+                                id: owner,
+                                changed_name: Some("Renamed".into()),
+                                changed_class_name: None,
+                                changed_parent: None,
+                                changed_properties: UstrMap::default(),
+                                changed_metadata: None,
+                            }],
+                            ..PatchSet::new()
+                        },
+                    );
+                    assert!(applied
+                        .updated
+                        .iter()
+                        .all(|update| !update.changed_properties.contains_key(&ustr("Value"))));
+                    assert_eq!(
+                        tree.get_instance(owner)
+                            .unwrap()
+                            .properties()
+                            .get(&ustr("Value")),
+                        Some(&Variant::Ref(if explicit_null {
+                            Ref::none()
+                        } else {
+                            target
+                        }))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_owner_ref_updates_respect_clear_and_marker_order() {
+        use rbx_dom_weak::types::Attributes;
+
+        for root_owner in [false, true] {
+            for binary_marker in [false, true] {
+                for clear_first in [false, true] {
+                    let mut tree = RojoTree::new(InstanceSnapshot::new().name("Root"));
+                    let root = tree.get_root_id();
+                    let owner = if root_owner {
+                        root
+                    } else {
+                        tree.insert_instance(root, InstanceSnapshot::new().name("Owner"))
+                    };
+                    let earlier_target =
+                        tree.insert_instance(root, InstanceSnapshot::new().name("EarlierTarget"));
+                    let target = tree.insert_instance(root, InstanceSnapshot::new().name("Target"));
+                    tree.set_specified_id(earlier_target, RojoRef::new("earlier-target".into()));
+                    tree.set_specified_id(target, RojoRef::new("target".into()));
+                    let marker = |value: &str| {
+                        if binary_marker {
+                            Variant::BinaryString(value.as_bytes().to_vec().into())
+                        } else {
+                            Variant::String(value.into())
+                        }
+                    };
+                    let mut first_attributes = Attributes::new();
+                    first_attributes.insert(
+                        format!("{REF_POINTER_ATTRIBUTE_PREFIX}Value"),
+                        marker("earlier-target"),
+                    );
+                    first_attributes.insert(
+                        format!("{REF_POINTER_ATTRIBUTE_PREFIX}Other"),
+                        marker("target"),
+                    );
+                    let mut last_attributes = Attributes::new();
+                    last_attributes.insert(
+                        format!("{REF_POINTER_ATTRIBUTE_PREFIX}Value"),
+                        marker("target"),
+                    );
+                    tree.get_instance_mut(owner)
+                        .unwrap()
+                        .properties_mut()
+                        .extend([
+                            (
+                                ustr("Attributes"),
+                                Variant::Attributes(last_attributes.clone()),
+                            ),
+                            (ustr("Other"), Variant::Ref(Ref::none())),
+                            (ustr("Value"), Variant::Ref(target)),
+                        ]);
+                    let clear =
+                        UstrMap::from_iter([(ustr("Value"), Some(Variant::Ref(Ref::none())))]);
+                    let first_marker = UstrMap::from_iter([(
+                        ustr("Attributes"),
+                        Some(Variant::Attributes(first_attributes)),
+                    )]);
+                    let last_marker = UstrMap::from_iter([(
+                        ustr("Attributes"),
+                        Some(Variant::Attributes(last_attributes.clone())),
+                    )]);
+                    let mut expected_properties = if clear_first {
+                        vec![clear, first_marker, last_marker]
+                    } else {
+                        vec![first_marker, last_marker, clear]
+                    };
+                    let updated_instances = expected_properties
+                        .iter()
+                        .map(|changed_properties| PatchUpdate {
+                            id: owner,
+                            changed_name: None,
+                            changed_class_name: None,
+                            changed_parent: None,
+                            changed_properties: changed_properties.clone(),
+                            changed_metadata: None,
+                        })
+                        .collect();
+                    let clear_index = if clear_first { 0 } else { 2 };
+                    expected_properties[clear_index].insert(
+                        ustr("Attributes"),
+                        Some(Variant::Attributes(Attributes::new())),
+                    );
+                    let applied = apply_patch_set(
+                        &mut tree,
+                        PatchSet {
+                            updated_instances,
+                            ..PatchSet::new()
+                        },
+                    );
+                    let expected_attributes = if clear_first {
+                        last_attributes
+                    } else {
+                        Attributes::new()
+                    };
+                    let properties = tree.get_instance(owner).unwrap().properties().clone();
+                    assert_eq!(
+                        properties.get(&ustr("Value")),
+                        Some(&Variant::Ref(if clear_first { target } else { Ref::none() })),
+                        "root owner {root_owner}, binary marker {binary_marker}, clear first {clear_first}"
+                    );
+                    // Other's marker was removed by the second attribute update, so its
+                    // earlier queued rewrite must survive cancellation of Value's targets.
+                    assert_eq!(properties.get(&ustr("Other")), Some(&Variant::Ref(target)));
+                    assert_eq!(
+                        properties.get(&ustr("Attributes")),
+                        Some(&Variant::Attributes(expected_attributes))
+                    );
+                    assert!(applied.added.is_empty());
+                    assert!(applied.removed.is_empty());
+                    assert_eq!(applied.updated.len(), expected_properties.len());
+                    for (update, expected) in applied.updated.iter().zip(expected_properties) {
+                        assert_eq!(update.id, owner);
+                        assert_eq!(update.changed_properties, expected);
+                        assert!(update.changed_name.is_none());
+                        assert!(update.changed_class_name.is_none());
+                        assert!(update.changed_parent.is_none());
+                        assert!(update.changed_metadata.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clearing_one_ref_preserves_other_queued_target_order() {
+        use rbx_dom_weak::types::Attributes;
+
+        for root_owner in [false, true] {
+            for binary_marker in [false, true] {
+                for repeat_first in [false, true] {
+                    let mut tree = RojoTree::new(InstanceSnapshot::new().name("Root"));
+                    let root = tree.get_root_id();
+                    let owner = if root_owner {
+                        root
+                    } else {
+                        tree.insert_instance(root, InstanceSnapshot::new().name("Owner"))
+                    };
+                    let first = tree.insert_instance(root, InstanceSnapshot::new().name("First"));
+                    let last = tree.insert_instance(root, InstanceSnapshot::new().name("Last"));
+                    tree.set_specified_id(first, RojoRef::new("first".into()));
+                    tree.set_specified_id(last, RojoRef::new("last".into()));
+                    let attributes = |entries: &[(&str, &str)]| {
+                        let mut attributes = Attributes::new();
+                        for (property, target) in entries {
+                            attributes.insert(
+                                format!("{REF_POINTER_ATTRIBUTE_PREFIX}{property}"),
+                                if binary_marker {
+                                    Variant::BinaryString(target.as_bytes().to_vec().into())
+                                } else {
+                                    Variant::String((*target).into())
+                                },
+                            );
+                        }
+                        attributes
+                    };
+                    let initial = attributes(&[("Value", "first"), ("ZOther", "first")]);
+                    let second_attributes = attributes(&[("ZOther", "last")]);
+                    let final_attributes = if repeat_first {
+                        attributes(&[("ZOther", "first")])
+                    } else {
+                        second_attributes.clone()
+                    };
+                    let mut updates = vec![
+                        UstrMap::from_iter([(
+                            ustr("Attributes"),
+                            Some(Variant::Attributes(initial)),
+                        )]),
+                        UstrMap::from_iter([(
+                            ustr("Attributes"),
+                            Some(Variant::Attributes(second_attributes)),
+                        )]),
+                    ];
+                    if repeat_first {
+                        updates.push(UstrMap::from_iter([(
+                            ustr("Attributes"),
+                            Some(Variant::Attributes(final_attributes.clone())),
+                        )]));
+                    }
+                    updates.push(UstrMap::from_iter([(
+                        ustr("Value"),
+                        Some(Variant::Ref(Ref::none())),
+                    )]));
+                    apply_patch_set(
+                        &mut tree,
+                        PatchSet {
+                            updated_instances: updates
+                                .into_iter()
+                                .map(|changed_properties| PatchUpdate {
+                                    id: owner,
+                                    changed_name: None,
+                                    changed_class_name: None,
+                                    changed_parent: None,
+                                    changed_properties,
+                                    changed_metadata: None,
+                                })
+                                .collect(),
+                            ..PatchSet::new()
+                        },
+                    );
+                    let properties = tree.get_instance(owner).unwrap().properties().clone();
+                    assert_eq!(
+                        properties.get(&ustr("Value")),
+                        Some(&Variant::Ref(Ref::none()))
+                    );
+                    assert_eq!(
+                        properties.get(&ustr("ZOther")),
+                        Some(&Variant::Ref(if repeat_first { first } else { last })),
+                        "owner {root_owner}, binary {binary_marker}, repeat {repeat_first}"
+                    );
+                    assert_eq!(
+                        properties.get(&ustr("Attributes")),
+                        Some(&Variant::Attributes(final_attributes))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn marker_only_patch_resolves_preexisting_null_ref() {
+        use rbx_dom_weak::types::Attributes;
+
+        for root_owner in [false, true] {
+            for binary_marker in [false, true] {
+                let mut tree = RojoTree::new(InstanceSnapshot::new().name("Root"));
+                let root = tree.get_root_id();
+                let owner = if root_owner {
+                    root
+                } else {
+                    tree.insert_instance(root, InstanceSnapshot::new().name("Owner"))
+                };
+                tree.get_instance_mut(owner)
+                    .unwrap()
+                    .properties_mut()
+                    .insert(ustr("Value"), Variant::Ref(Ref::none()));
+                let target = tree.insert_instance(root, InstanceSnapshot::new().name("Target"));
+                tree.set_specified_id(target, RojoRef::new("target".into()));
+                let mut attributes = Attributes::new();
+                attributes.insert(
+                    format!("{REF_POINTER_ATTRIBUTE_PREFIX}Value"),
+                    if binary_marker {
+                        Variant::BinaryString(b"target".to_vec().into())
+                    } else {
+                        Variant::String("target".into())
+                    },
+                );
+                apply_patch_set(
+                    &mut tree,
+                    PatchSet {
+                        updated_instances: vec![PatchUpdate {
+                            id: owner,
+                            changed_name: None,
+                            changed_class_name: None,
+                            changed_parent: None,
+                            changed_properties: UstrMap::from_iter([(
+                                ustr("Attributes"),
+                                Some(Variant::Attributes(attributes)),
+                            )]),
+                            changed_metadata: None,
+                        }],
+                        ..PatchSet::new()
+                    },
+                );
+                assert_eq!(
+                    tree.get_instance(owner)
+                        .unwrap()
+                        .properties()
+                        .get(&ustr("Value")),
+                    Some(&Variant::Ref(target)),
+                    "root owner {root_owner}, binary marker {binary_marker}"
+                );
+            }
+        }
     }
 
     #[test]
