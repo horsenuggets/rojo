@@ -246,45 +246,51 @@ fn plans_describe_changes_without_contents() {
         .contains(PAYLOAD_SENTINEL));
 }
 
-/// Plans read binary inputs under the same metadata rule as the real write. Generated
-/// `ExplicitAutoJoints` metadata is skipped, and any other metadata refuses without
-/// echoing its value or writing a plan.
+/// Local inputs use ordinary DOM decoding, not the Studio upload META admission
+/// rule. Both generated and other document metadata leave planning and persistence
+/// unchanged, and planning must still write only its output file.
 #[test]
 fn plans_follow_the_write_metadata_rule() {
-    let dir = tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
-    let (project, input) = sentinel_project(&base);
-    let plain = base.join("plain.json");
-    assert_success(&plan(&project, &input, &plain));
-    let place = fs_err::read(&input).unwrap();
-
-    let generated = base.join("generated.rbxl");
-    fs_err::write(
-        &generated,
-        with_leading_metadata(&place, "ExplicitAutoJoints", "true"),
-    )
-    .unwrap();
-    let file = base.join("generated.json");
-    assert_success(&plan(&project, &generated, &file));
-    assert_eq!(fs_err::read(&file).unwrap(), fs_err::read(&plain).unwrap());
-
-    let other = base.join("other.rbxl");
-    fs_err::write(
-        &other,
-        with_leading_metadata(&place, "OtherKey", PAYLOAD_SENTINEL),
-    )
-    .unwrap();
-    let before = fixture_tree(&base);
-    let file = base.join("other.json");
-    for output in [
-        plan(&project, &other, &file),
-        syncback(&project, &other, &[]),
+    for (key, value) in [
+        ("ExplicitAutoJoints", "true"),
+        ("OtherKey", PAYLOAD_SENTINEL),
     ] {
-        assert!(!output.status.success());
-        let stderr = stderr(&output);
-        assert!(stderr.contains("native chunk \"META\""), "{stderr}");
-        assert!(!stderr.contains(PAYLOAD_SENTINEL), "{stderr}");
-        assert_eq!(fixture_tree(&base), before);
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (project, input) = sentinel_project(&base);
+        let plain = base.join("plain.json");
+        let before = fixture_tree(&base);
+        assert_success(&plan(&project, &input, &plain));
+        assert_eq!(without(&fixture_tree(&base), &base, &[&plain]), before);
+        let place = fs_err::read(&input).unwrap();
+        fs_err::write(&input, with_leading_metadata(&place, key, value)).unwrap();
+
+        let before = fixture_tree(&base);
+        let file = base.join("metadata.json");
+        let output = plan(&project, &input, &file);
+        assert_success(&output);
+        assert!(!stderr(&output).contains(PAYLOAD_SENTINEL));
+        assert_eq!(without(&fixture_tree(&base), &base, &[&file]), before);
+        assert!(!project.join(".rojo").exists());
+        let bytes = fs_err::read(&file).unwrap();
+        assert_eq!(bytes, fs_err::read(&plain).unwrap());
+        let plan: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(plan.get("metadata").is_none());
+
+        let project_before = fixture_tree(&project);
+        let output = syncback(&project, &input, &[]);
+        assert_success(&output);
+        assert!(!stderr(&output).contains(PAYLOAD_SENTINEL));
+        assert_eq!(
+            planned_changes(&plan),
+            observed_changes(&project_before, &fixture_tree(&project)),
+            "{key}"
+        );
+        assert_eq!(
+            fs_err::read_to_string(project.join("src/Module.luau")).unwrap(),
+            format!("return '{PAYLOAD_SENTINEL}'")
+        );
+        assert!(!project.join("src/Old.luau").exists());
     }
 }
 
