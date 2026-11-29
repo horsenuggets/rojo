@@ -50,7 +50,8 @@ Making a new release? Simply add the new header with the version and date undern
   and explicit null references without letting stale target attributes restore them.
   Script Sources remain editable files, and marker-only reference updates still resolve.
   Explicit clears also cancel earlier target rewrites queued in the same patch batch
-  without reordering unrelated reference updates.
+  without reordering unrelated reference updates. Repeated markers retain only the latest
+  target for each property, including targets that return to an earlier value.
   Reference exclusions also protect captured nulls and existing project overrides.
 * Added directory `childOrder` metadata using physical filenames and inline child indexes,
   preserving captured sibling order through export and rebuild, including mounted roots.
