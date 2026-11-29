@@ -7531,7 +7531,7 @@ mod tests {
 
     const DOCUMENT_BEFORE: &[u8] = br#"{"name":"Test","tree":{"$className":"Folder"}}"#;
     const DOCUMENT_AFTER: &[u8] =
-        br#"{"name":"Test","nativeDocumentMetadata":[],"tree":{"$className":"Folder"}}"#;
+        br#"{"name":"Test","servePort":34567,"tree":{"$className":"Folder"}}"#;
 
     // A committed one-entry document journal, so each test can plant one inconsistency.
     fn document_journal() -> (Vfs, tempfile::TempDir, PathBuf, PathBuf) {

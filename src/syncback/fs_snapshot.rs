@@ -42,13 +42,15 @@ impl DocumentGuard {
     /// likely conflict and the generic observation error would not say so.
     fn check_project(&self, vfs: &Vfs) -> io::Result<()> {
         let current = vfs.read(&self.project).with_not_found()?;
-        if current.as_ref().map(|bytes| bytes.as_slice()) != Some(self.project_expected.as_slice())
-        {
+        let current = current.as_ref().map(|bytes| bytes.as_slice());
+        let expected = Some(self.project_expected.as_slice());
+        if current != expected {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!(
-                    "Project file changed before persistence at {}. No files were written",
-                    self.project.display()
+                    "Project file changed before persistence at {} ({}). No files were written",
+                    self.project.display(),
+                    memofs::SnapshotMismatch::of_bytes(expected, current)
                 ),
             ));
         }
@@ -1878,5 +1880,49 @@ mod tests {
             )
         );
         assert!(vfs.read("/project/Late.luau").is_err());
+    }
+
+    #[test]
+    fn project_persistence_refusal_names_the_change_without_payloads() {
+        const PROJECT: &[u8] = br#"{"name":"Test","tree":{"$className":"Folder"}}"#;
+        for removed in [false, true] {
+            let vfs = Vfs::new(InMemoryFs::new());
+            vfs.set_watch_enabled(false);
+            vfs.create_dir_all("/project").unwrap();
+            vfs.write("/project/default.project.json", PROJECT).unwrap();
+            vfs.begin_observation().unwrap();
+            let project =
+                crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+            vfs.read_dir("/project")
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            let baseline = vfs.finish_observation().unwrap();
+            let mut snapshot =
+                FsSnapshot::new().with_added_file("/project/Code.luau", b"return 2".to_vec());
+            snapshot.guard_document(&project, &baseline).unwrap();
+            let length = PROJECT.len();
+            let reason = if removed {
+                vfs.remove_file("/project/default.project.json").unwrap();
+                format!("expected entry missing; expected file of {length} bytes, found absent")
+            } else {
+                vfs.write("/project/default.project.json", SECRET).unwrap();
+                format!(
+                    "file bytes changed; expected file of {length} bytes, found file of 21 bytes"
+                )
+            };
+            let error = snapshot.write_to_vfs("/project", &vfs).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Project file changed before persistence at {} ({reason}). No files were \
+                     written",
+                    Path::new("/project/default.project.json").display()
+                )
+            );
+            assert!(!error.to_string().contains(SECRET));
+            assert!(vfs.read("/project/Code.luau").is_err());
+        }
     }
 }
