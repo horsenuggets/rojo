@@ -53,6 +53,7 @@ pub struct KillOnDrop(pub Child);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
+        let _ = self.0.wait();
 
         if let Some(mut stdout) = self.0.stdout.take() {
             let mut output = Vec::new();

@@ -5,7 +5,9 @@ use rbx_dom_weak::{types::Variant, ustr, WeakDom};
 
 use crate::rojo_test::{
     io_util::{ROJO_PATH, SYNCBACK_TESTS_PATH},
-    syncback_util::{run_syncback_test, snapshot_rbxm},
+    syncback_util::{
+        run_syncback_refusal_test, run_syncback_test, run_syncback_test_with_setup, snapshot_rbxm,
+    },
 };
 
 #[test]
@@ -1814,6 +1816,42 @@ fn package_sources_cli_additions_and_renames_leave_installed_outputs_untouched()
     );
 }
 
+#[test]
+fn rbxm_fallback_ignored_placeholder_refuses_without_writes() {
+    run_syncback_refusal_test(
+        "rbxm_fallback",
+        &[
+            "Insufficient filesystem evidence",
+            "src/ChildWithDuplicates/.gitkeep",
+        ],
+    );
+}
+
+/// Instances that cannot serialize as directories still fall back to rbxm files when the
+/// directory they replace was completely observed.
+#[test]
+fn rbxm_fallback() {
+    run_syncback_test_with_setup(
+        "rbxm_fallback",
+        |path| {
+            let placeholder = path.join("src/ChildWithDuplicates/.gitkeep");
+            assert!(placeholder.is_file());
+            fs_err::remove_file(&placeholder).unwrap();
+            assert!(!placeholder.exists());
+            assert!(placeholder.parent().unwrap().is_dir());
+        },
+        |path| {
+            assert!(!path.join("src/ChildWithDuplicates").exists());
+            let name = "src/ChildWithDuplicates.rbxm";
+            snapshot_rbxm(
+                "rbxm_fallback-src/ChildWithDuplicates.rbxm",
+                fs_err::read(path.join(name)).unwrap(),
+                name,
+            );
+        },
+    );
+}
+
 macro_rules! syncback_tests {
     ($($test_name:ident => $list:expr$(,)?),*) => {$(
         #[test]
@@ -1894,8 +1932,6 @@ syncback_tests! {
     // Ensures that projects can be reserialized by syncback and that
     // default.project.json doesn't change unexpectedly.
     project_reserialize => ["attribute_mismatch.luau", "property_mismatch.project.json"],
-    // Confirms that Instances that cannot serialize as directories serialize as rbxms
-    rbxm_fallback => ["src/ChildWithDuplicates.rbxm"],
     // Ensures that ref properties are linked properly on the file system
     ref_properties => ["src/pointer.model.json", "src/target.model.json"],
     // Ensures that ref properties are linked when no attributes are manually

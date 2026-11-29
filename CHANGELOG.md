@@ -31,6 +31,31 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.17`
+
+* Skipped the generated `ExplicitAutoJoints` document metadata that Studio adds to nearly
+  every upload, instead of refusing the upload. It is never stored in project or meta
+  files. Any other document metadata in an upload still refuses.
+* Bound syncback writes to the initial managed filesystem observations, refusing
+  concurrent edits. Removing or replacing a folder that holds files Rojo never reads, such
+  as `.DS_Store`, now refuses and names those files instead of deleting them. Write paths
+  that leave the project folder, contain `.` or `..` components, or pass through a linked
+  folder refuse while planning, before the confirmation prompt.
+* Identified refused Studio-upload chunks by escaped tag, exact tag bytes, chunk index,
+  and decoded length without disclosing payloads or weakening preservation checks.
+* Added `rojo syncback --plan <FILE>`, which runs the same planning and refusal checks as
+  a real syncback and writes a deterministic JSON plan of added, removed and replaced
+  paths and byte lengths to a file outside the project without writing anything else. It
+  refuses pending `.rojo` recovery state instead of recovering.
+* Prevented plan output from replacing the local input or initially read external project
+  files, including path aliases, while allowing distinct hard-link output entries. Restored
+  plan-versus-write coverage for the successful old-middleware fixture.
+* Made relocation, filesystem observation and persistence refusals name the check that
+  failed, such as changed bytes, added or missing children, wrong kinds, leftover journal
+  entries, contradicting markers or missing evidence. Reasons summarize only entry kinds,
+  byte lengths, counts and child names, never contents or hashes, and refusals still occur
+  in exactly the same cases.
+
 ## `7.7.1-horse.2.16`
 
 * Refused inline-child materialization into ignored paths or trees before rewriting its

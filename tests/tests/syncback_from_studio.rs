@@ -15,6 +15,7 @@ use tempfile::tempdir;
 use crate::rojo_test::{
     io_util::{KillOnDrop, ROJO_PATH},
     serve_util::{deserialize_msgpack, read_server_port, serialize_msgpack},
+    syncback_util::fixture_tree,
 };
 
 const PROJECT: &str = r#"{
@@ -90,8 +91,49 @@ fn wait_for_info(client: &Client, base: &str, process: &mut KillOnDrop) -> Syncb
     panic!("rojo syncback --from-studio didn't start listening in time");
 }
 
+/// Insert an uncompressed leading META chunk with one entry, as Studio saves it.
+fn with_leading_metadata(bytes: &[u8], key: &str, value: &str) -> Vec<u8> {
+    let mut payload = 1_u32.to_le_bytes().to_vec();
+    for text in [key, value] {
+        payload.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        payload.extend_from_slice(text.as_bytes());
+    }
+    let mut output = bytes[..32].to_vec();
+    output.extend_from_slice(b"META");
+    output.extend_from_slice(&0_u32.to_le_bytes());
+    output.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    output.extend_from_slice(&0_u32.to_le_bytes());
+    output.extend_from_slice(&payload);
+    output.extend_from_slice(&bytes[32..]);
+    output
+}
+
+fn tree_contents(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+    walkdir::WalkDir::new(root)
+        .sort_by_file_name()
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let contents = entry
+                .file_type()
+                .is_file()
+                .then(|| fs_err::read(entry.path()).unwrap());
+            (entry.path().to_owned(), contents)
+        })
+        .collect()
+}
+
 #[test]
 fn syncback_from_studio_writes_the_uploaded_place() {
+    check_studio_upload(false);
+}
+
+#[test]
+fn syncback_from_studio_skips_generated_document_metadata() {
+    check_studio_upload(true);
+}
+
+fn check_studio_upload(generated_metadata: bool) {
     let dir = tempdir().unwrap();
     let project = dir.path().canonicalize().unwrap().join("project");
     fs_err::create_dir_all(project.join("src/ReplicatedStorage")).unwrap();
@@ -177,7 +219,10 @@ fn syncback_from_studio_writes_the_uploaded_place() {
     // Parts arrive out of order when the plugin uploads them in parallel.
     let retry = start();
     assert!(retry > failed);
-    let (bytes, manifest) = studio_upload();
+    let (mut bytes, manifest) = studio_upload();
+    if generated_metadata {
+        bytes = with_leading_metadata(&bytes, "ExplicitAutoJoints", "true");
+    }
     let parts: Vec<_> = bytes.chunks(bytes.len().div_ceil(3)).collect();
     for (index, part) in parts.iter().enumerate().rev() {
         assert_eq!(post_part(retry, index, part.to_vec()), StatusCode::OK);
@@ -249,7 +294,20 @@ fn syncback_from_studio_writes_the_uploaded_place() {
         .status()
         .unwrap();
     assert!(build.success());
-    let dom = rbx_binary::from_reader(fs_err::read(&built).unwrap().as_slice()).unwrap();
+    let mut built_bytes = fs_err::read(&built).unwrap();
+    // Generated document metadata is internal, so it is never stored in project or meta
+    // files, and Rojo's own builds never emit it.
+    assert_ne!(&built_bytes[32..36], b"META");
+    for (path, contents) in tree_contents(&project) {
+        if let Some(contents) = contents {
+            assert!(
+                !String::from_utf8_lossy(&contents).contains("ExplicitAutoJoints"),
+                "Stored generated metadata in {}",
+                path.display()
+            );
+        }
+    }
+    let dom = rbx_binary::from_reader(built_bytes.as_slice()).unwrap();
     let pointer = dom
         .descendants()
         .find(|inst| inst.name == "Pointer")
@@ -258,4 +316,163 @@ fn syncback_from_studio_writes_the_uploaded_place() {
         panic!("Pointer.Value should be a reference");
     };
     assert_eq!(dom.full_path_of(*value, "."), "Workspace.Target");
+
+    // Local binary inputs keep upstream decoding, which already ignores document
+    // metadata, so a Studio-saved file with the generated entry still syncs back.
+    if generated_metadata {
+        built_bytes = with_leading_metadata(&built_bytes, "ExplicitAutoJoints", "true");
+        fs_err::write(&built, &built_bytes).unwrap();
+    }
+
+    let reexport = Command::new(ROJO_PATH)
+        .args(["--color", "never", "syncback"])
+        .arg(&project)
+        .arg("--input")
+        .arg(&built)
+        .arg("--non-interactive")
+        .output()
+        .unwrap();
+    assert!(
+        reexport.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reexport.stderr)
+    );
+    assert_eq!(
+        fs_err::read_to_string(project.join("default.project.json")).unwrap(),
+        project_file
+    );
+    let rebuilt = dir.path().join("rebuilt.rbxl");
+    let build = Command::new(ROJO_PATH)
+        .args(["--color", "never", "build"])
+        .arg(&project)
+        .arg("--output")
+        .arg(&rebuilt)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let rebuilt_bytes = fs_err::read(&rebuilt).unwrap();
+    assert_ne!(&rebuilt_bytes[32..36], b"META");
+    let dom = rbx_binary::from_reader(rebuilt_bytes.as_slice()).unwrap();
+    let pointer = dom
+        .descendants()
+        .find(|instance| instance.name == "Pointer")
+        .unwrap();
+    let Some(Variant::Ref(target)) = pointer.properties.get(&ustr("Value")) else {
+        panic!("Missing reference")
+    };
+    assert_eq!(dom.full_path_of(*target, "."), "Workspace.Target");
+    assert_eq!(
+        fs_err::read_to_string(project.join("src/ReplicatedStorage/Shared.luau")).unwrap(),
+        "return 1"
+    );
+}
+
+/// Plans the uploaded place after receiving it, writing only the plan file.
+#[test]
+fn syncback_from_studio_plans_the_uploaded_place_without_writing() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let project = base.join("project");
+    fs_err::create_dir_all(project.join("src/ReplicatedStorage")).unwrap();
+    fs_err::create_dir_all(project.join("src/Workspace")).unwrap();
+    fs_err::write(project.join("default.project.json"), PROJECT).unwrap();
+    let plan = base.join("plan.json");
+    let before = fixture_tree(&base);
+
+    let mut process = KillOnDrop(
+        Command::new(ROJO_PATH)
+            .args(["--color", "never", "syncback"])
+            .arg(&project)
+            .args([
+                "--from-studio",
+                "--non-interactive",
+                "--port",
+                "0",
+                "--plan",
+            ])
+            .arg(&plan)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let port = read_server_port(
+        process.0.stderr.take().unwrap(),
+        "Waiting for Studio on localhost:",
+    );
+    let client = Client::new();
+    let base_url = format!("http://localhost:{port}");
+    let info = wait_for_info(&client, &base_url, &mut process);
+    let start = client
+        .post(format!("{base_url}/api/syncback/start"))
+        .body(
+            serialize_msgpack(SyncbackStartRequest {
+                syncback_id: info.syncback_id,
+            })
+            .unwrap(),
+        )
+        .send()
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+    let upload_id = deserialize_msgpack::<SyncbackStartResponse>(&start.bytes().unwrap())
+        .unwrap()
+        .upload_id;
+    let (bytes, manifest) = studio_upload();
+    let part = client
+        .post(format!(
+            "{base_url}/api/syncback/part/{}/{upload_id}/0",
+            info.syncback_id
+        ))
+        .body(bytes)
+        .send()
+        .unwrap();
+    assert_eq!(part.status(), StatusCode::OK);
+    let finish = client
+        .post(format!("{base_url}/api/syncback/finish"))
+        .body(
+            serialize_msgpack(SyncbackFinishRequest {
+                syncback_id: info.syncback_id,
+                upload_id,
+                part_count: 1,
+                manifest,
+                current_camera: None,
+            })
+            .unwrap(),
+        )
+        .send()
+        .unwrap();
+    assert_eq!(finish.status(), StatusCode::OK);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "rojo syncback didn't exit");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success());
+
+    let mut after = fixture_tree(&base);
+    let plan_bytes = after
+        .remove(plan.strip_prefix(&base).unwrap())
+        .flatten()
+        .unwrap();
+    assert_eq!(after, before);
+    let plan: serde_json::Value = serde_json::from_slice(&plan_bytes).unwrap();
+    assert!(!String::from_utf8(plan_bytes).unwrap().contains("return 1"));
+    let added: Vec<_> = plan["addedFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        added.contains(&"src/ReplicatedStorage/Shared.luau"),
+        "{added:?}"
+    );
 }

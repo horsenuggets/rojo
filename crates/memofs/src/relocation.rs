@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, io, path::Path};
 
-use crate::{VfsBackend, VfsSnapshot};
+use crate::{SnapshotMismatch, VfsBackend, VfsSnapshot};
 
 #[cfg(target_os = "linux")]
 const AT_FDCWD: i32 = -100;
@@ -33,10 +33,10 @@ pub(crate) fn snapshot_tree<B: VfsBackend + ?Sized>(
     Ok(VfsSnapshot::Dir { children })
 }
 
-pub(crate) fn changed() -> io::Error {
+pub(crate) fn changed(reason: SnapshotMismatch) -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
-        "Filesystem tree changed before relocation",
+        format!("Filesystem tree changed before relocation ({reason})"),
     )
 }
 

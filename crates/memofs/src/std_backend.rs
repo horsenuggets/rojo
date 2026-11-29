@@ -221,11 +221,9 @@ impl VfsBackend for StdBackend {
             staged.as_file().set_permissions(metadata.permissions())?;
         }
         staged.as_file().sync_all()?;
-        if self.read(path).with_not_found()?.as_deref() != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Filesystem changed before persistence",
-            ));
+        let found = self.read(path).with_not_found()?;
+        if found.as_deref() != expected {
+            return Err(crate::persistence_changed(path, expected, found.as_deref()));
         }
         if expected.is_some() {
             staged.persist(path).map_err(|error| error.error)?;
@@ -254,8 +252,11 @@ impl VfsBackend for StdBackend {
         destination: &Path,
         expected: &crate::VfsSnapshot,
     ) -> io::Result<()> {
-        if &self.snapshot_tree(source)? != expected {
-            return Err(crate::relocation::changed());
+        let found = self.snapshot_tree(source)?;
+        if &found != expected {
+            return Err(crate::relocation::changed(
+                crate::SnapshotMismatch::between(Some(expected), Some(&found)),
+            ));
         }
         crate::relocation::rename_no_replace(source, destination)
     }

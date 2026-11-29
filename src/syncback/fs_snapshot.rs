@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use memofs::{IoResultExt, Vfs};
@@ -26,9 +26,280 @@ pub struct FsSnapshot {
     shared_error: Option<String>,
     package_sources: Option<crate::package_sources::PackageSources>,
     pub(super) package_expected: HashMap<PathBuf, Option<Vec<u8>>>,
+    document_guard: Option<DocumentGuard>,
+}
+
+struct DocumentGuard {
+    root: PathBuf,
+    project: PathBuf,
+    project_expected: std::sync::Arc<Vec<u8>>,
+    entries: Vec<super::relocation_transaction::Replacement>,
+    baseline: memofs::VfsObservation,
+}
+
+impl DocumentGuard {
+    /// Name the project specifically, since a concurrent project edit is the most
+    /// likely conflict and the generic observation error would not say so.
+    fn check_project(&self, vfs: &Vfs) -> io::Result<()> {
+        let current = vfs.read(&self.project).with_not_found()?;
+        let current = current.as_ref().map(|bytes| bytes.as_slice());
+        let expected = Some(self.project_expected.as_slice());
+        if current != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "Project file changed before persistence at {} ({}). No files were written",
+                    self.project.display(),
+                    memofs::SnapshotMismatch::of_bytes(expected, current)
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A guarded document write staged in memory, with every replacement's desired tree.
+struct PreparedDocument<'a> {
+    guard: &'a DocumentGuard,
+    entries: Vec<super::relocation_transaction::Replacement>,
+}
+
+/// What a guarded document write would replace, for previews that must not write.
+pub(crate) struct DocumentPreview {
+    /// The canonical project folder.
+    pub root: PathBuf,
+    /// The selected project file.
+    pub project: PathBuf,
+    /// Each disjoint replacement root with its observed preimage and desired tree.
+    pub entries: Vec<super::relocation_transaction::Replacement>,
+    /// Each shared attributes file the write establishes, with its new byte length.
+    pub shared_edits: Vec<(PathBuf, usize)>,
 }
 
 impl FsSnapshot {
+    pub(crate) fn guard_document(
+        &mut self,
+        project: &crate::Project,
+        baseline: &memofs::VfsObservation,
+    ) -> anyhow::Result<()> {
+        use super::relocation_transaction::Replacement;
+        let base = project.folder_location();
+        let mut roots = std::collections::BTreeSet::new();
+        for path in self
+            .added_paths()
+            .into_iter()
+            .chain(self.removed_paths())
+            .chain(self.shared_edits.keys().map(PathBuf::as_path))
+        {
+            let mut path = base.join(path);
+            // Mounts join `$path` without normalizing it, so `..` can lexically stay
+            // under the root while naming an outside file. Refuse those while planning,
+            // before any prompt, rather than only when the transaction validates paths.
+            let normalized = crate::package_sources::normalize(&path);
+            anyhow::ensure!(
+                normalized.starts_with(base) && normalized != base,
+                "Document syncback cannot write \"{}\" because it is outside the project folder \"{}\". No files were written.",
+                normalized.display(),
+                base.display()
+            );
+            anyhow::ensure!(
+                !path
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir | Component::CurDir)),
+                "Document syncback cannot write through the path alias \"{}\". Use a $path without \"..\" components. No files were written.",
+                path.display()
+            );
+            if self.added_dirs.contains(&path)
+                && !self.removed_dirs.contains(&path)
+                && !self.removed_files.contains(&path)
+                && baseline
+                    .metadata(&path)?
+                    .is_some_and(|metadata| metadata.is_dir())
+            {
+                continue;
+            }
+            while let Some(parent) = path.parent() {
+                if baseline.metadata(parent)?.is_some() {
+                    break;
+                }
+                path = parent.to_path_buf();
+            }
+            anyhow::ensure!(
+                path.starts_with(base) && path != base && !path.starts_with(base.join(".rojo")),
+                "Document syncback cannot replace the project root, private cache, or an external path."
+            );
+            // The transaction requires every write parent to be its own canonical
+            // directory, so a linked folder would refuse only after the prompt. Apply
+            // the same spelling rule, including long Windows paths, while planning.
+            let parent = path.parent().unwrap_or(base);
+            let canonical = baseline.canonical_path(parent)?;
+            anyhow::ensure!(
+                super::relocation_transaction::same_canonical_spelling(parent, &canonical),
+                "Document syncback cannot write \"{}\" because \"{}\" is a link to \"{}\". No files were written.",
+                path.display(),
+                parent.display(),
+                canonical.display()
+            );
+            roots.insert(path);
+        }
+        // Even captures that leave the project unchanged must not overwrite a project
+        // edited while the upload or confirmation prompt was running.
+        roots.insert(project.file_location.clone());
+        let roots: Vec<_> = roots
+            .iter()
+            .filter(|path| {
+                !roots
+                    .iter()
+                    .any(|ancestor| ancestor != *path && path.starts_with(ancestor))
+            })
+            .cloned()
+            .collect();
+        let mut entries = Vec::new();
+        for path in roots {
+            // Rollback needs the exact bytes of everything a replacement removes. Files
+            // Rojo never reads, such as `.DS_Store`, have none, so name them instead.
+            let expected = baseline.snapshot_tree(&path).map_err(|error| {
+                if error.kind() == io::ErrorKind::InvalidInput {
+                    anyhow::anyhow!(
+                        "Syncback would replace \"{}\", which holds a file Rojo does not manage ({error}). Move or delete that file, then run syncback again. No files were written.",
+                        path.display()
+                    )
+                } else {
+                    error.into()
+                }
+            })?;
+            entries.push(Replacement {
+                expected,
+                desired: None,
+                path,
+            });
+        }
+        self.document_guard = Some(DocumentGuard {
+            root: base.to_owned(),
+            project: project.file_location.clone(),
+            project_expected: baseline.file_bytes(&project.file_location)?,
+            entries,
+            baseline: baseline.clone(),
+        });
+        Ok(())
+    }
+
+    /// Stages a guarded document write in memory and makes every check a real write
+    /// makes before taking the transaction lock. Returns `None` for other writes.
+    fn prepare_document_batch(
+        &self,
+        base: &Path,
+        vfs: &Vfs,
+    ) -> io::Result<Option<PreparedDocument<'_>>> {
+        use super::relocation_transaction::Replacement;
+        use memofs::{InMemoryFs, VfsSnapshot};
+        let Some(guard) = &self.document_guard else {
+            return Ok(None);
+        };
+        if vfs.canonicalize(base)? != guard.root {
+            return Err(io::Error::other(
+                "Document syncback cannot be rebased after staging",
+            ));
+        }
+        guard.check_project(vfs)?;
+        let base = guard.root.as_path();
+        let mut memory = InMemoryFs::new();
+        memory.load_snapshot(base, VfsSnapshot::empty_dir())?;
+        let mut entries = Vec::new();
+        for entry in &guard.entries {
+            if let Some(expected) = &entry.expected {
+                memory.load_snapshot(&entry.path, expected.clone())?;
+            }
+            entries.push(Replacement {
+                path: entry.path.clone(),
+                expected: entry.expected.clone(),
+                desired: None,
+            });
+        }
+        for path in self
+            .added_files
+            .keys()
+            .chain(&self.removed_files)
+            .chain(&self.removed_dirs)
+            .chain(self.shared_edits.keys())
+        {
+            let path = base.join(path);
+            if !entries.iter().any(|entry| path.starts_with(&entry.path)) {
+                return Err(io::Error::other(format!(
+                    "Document write set changed after preimage capture ({} at {})",
+                    super::relocation_transaction::Reason::OutOfScope(
+                        "write target is outside every captured preimage"
+                    ),
+                    path.display()
+                )));
+            }
+        }
+        let staged = Vfs::new(memory);
+        let writes = Self {
+            added_files: self.added_files.clone(),
+            added_dirs: self.added_dirs.clone(),
+            removed_files: self.removed_files.clone(),
+            removed_dirs: self.removed_dirs.clone(),
+            shared_edits: self.shared_edits.clone(),
+            shared_error: self.shared_error.clone(),
+            ..Self::new()
+        };
+        writes.write_to_vfs(base, &staged)?;
+        for entry in &mut entries {
+            entry.desired = staged.lock().snapshot_tree(&entry.path).with_not_found()?;
+        }
+        self.check_packages(vfs)?;
+        guard.check_project(vfs)?;
+        guard.baseline.validate(vfs)?;
+        Ok(Some(PreparedDocument { guard, entries }))
+    }
+
+    fn write_document_batch(&self, base: &Path, vfs: &Vfs) -> io::Result<bool> {
+        let Some(PreparedDocument { guard, entries }) = self.prepare_document_batch(base, vfs)?
+        else {
+            return Ok(false);
+        };
+        if entries.iter().all(|entry| entry.expected == entry.desired) {
+            return Ok(true);
+        }
+        let cache = guard.root.join(".rojo/relocations");
+        super::relocation::execute_document_replacements(
+            vfs,
+            &cache.join(uuid::Uuid::new_v4().to_string()),
+            &guard.project,
+            entries,
+            &guard.baseline,
+        )?;
+        Ok(true)
+    }
+
+    /// Runs the same staging and checks as [`Self::write_to_vfs`] for a guarded
+    /// document, up to the transaction, and returns what it would replace instead of
+    /// writing. Checks made under the transaction lock can still refuse a real write.
+    pub(crate) fn preview_document_write(
+        &self,
+        base: &Path,
+        vfs: &Vfs,
+    ) -> io::Result<DocumentPreview> {
+        self.check_packages(vfs)?;
+        let Some(PreparedDocument { guard, entries }) = self.prepare_document_batch(base, vfs)?
+        else {
+            return Err(io::Error::other(
+                "Only guarded document syncback can be planned",
+            ));
+        };
+        Ok(DocumentPreview {
+            root: guard.root.clone(),
+            project: guard.project.clone(),
+            entries,
+            shared_edits: self
+                .shared_edits
+                .iter()
+                .map(|(path, edit)| (guard.root.join(path), edit.contents.len()))
+                .collect(),
+        })
+    }
+
     /// Filter all operation kinds together, before any persistence. A protected
     /// removal cancels the batch because its replacement may be elsewhere.
     pub(crate) fn guard_packages(
@@ -78,14 +349,10 @@ impl FsSnapshot {
 
     fn check_packages(&self, vfs: &Vfs) -> io::Result<()> {
         for (path, expected) in &self.package_expected {
-            if vfs
-                .read(path)
-                .with_not_found()?
-                .as_ref()
-                .map(|bytes| bytes.as_slice())
-                != expected.as_deref()
-            {
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, format!("Package source changed before persistence at {}. Both edits were preserved", path.display())));
+            let found = vfs.read(path).with_not_found()?;
+            let found = found.as_ref().map(|bytes| bytes.as_slice());
+            if found != expected.as_deref() {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, format!("Package source changed before persistence at {} ({}). Both edits were preserved", path.display(), memofs::SnapshotMismatch::of_bytes(expected.as_deref(), found))));
             }
         }
         if let Some(previous) = &self.package_sources {
@@ -169,6 +436,7 @@ impl FsSnapshot {
             shared_error: self.shared_error.clone(),
             package_sources: None,
             package_expected: HashMap::new(),
+            document_guard: None,
         };
         writes.write_to_vfs(base, &staged)?;
         for entry in &mut entries {
@@ -256,6 +524,7 @@ impl FsSnapshot {
             shared_error: None,
             package_sources: None,
             package_expected: HashMap::new(),
+            document_guard: None,
         }
     }
 
@@ -306,10 +575,15 @@ impl FsSnapshot {
                 ));
             }
             let current = lock.read(path).with_not_found()?;
-            if current.as_ref().map(|bytes| bytes.as_slice()) != edit.expected.as_deref() {
+            let current = current.as_ref().map(|bytes| bytes.as_slice());
+            if current != edit.expected.as_deref() {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "LFS attributes changed before persistence",
+                    format!(
+                        "LFS attributes changed before persistence at {} ({})",
+                        path.display(),
+                        memofs::SnapshotMismatch::of_bytes(edit.expected.as_deref(), current)
+                    ),
                 ));
             }
         }
@@ -434,6 +708,11 @@ impl FsSnapshot {
             self.removed_files.is_empty() && self.removed_dirs.is_empty(),
             "Only new files can be staged"
         );
+        // A rebased copy would lose the observed preimages, so it could write unguarded.
+        anyhow::ensure!(
+            self.document_guard.is_none(),
+            "Guarded document syncback cannot be staged elsewhere"
+        );
         let move_path = |path: PathBuf| -> anyhow::Result<PathBuf> {
             let suffix = path
                 .strip_prefix(from)
@@ -458,6 +737,9 @@ impl FsSnapshot {
     /// This includes removals, but makes no effort to minimize work done.
     pub fn write_to_vfs<P: AsRef<Path>>(&self, base: P, vfs: &Vfs) -> io::Result<()> {
         self.check_packages(vfs)?;
+        if self.write_document_batch(base.as_ref(), vfs)? {
+            return Ok(());
+        }
         if self.write_package_batch(base.as_ref(), vfs)? {
             return Ok(());
         }
@@ -569,10 +851,12 @@ impl FsSnapshot {
         }
         for (path, previous) in expected {
             let current = lock.read(path).with_not_found()?;
-            if current.as_ref().map(|bytes| bytes.as_slice()) != previous.as_deref() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Filesystem changed before persistence",
+            let current = current.as_ref().map(|bytes| bytes.as_slice());
+            if current != previous.as_deref() {
+                return Err(memofs::persistence_changed(
+                    path,
+                    previous.as_deref(),
+                    current,
                 ));
             }
         }
@@ -622,10 +906,12 @@ impl FsSnapshot {
         }
         for (path, previous) in expected {
             let current = lock.read(path).with_not_found()?;
-            if current.as_ref().map(|bytes| bytes.as_slice()) != previous.as_deref() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Filesystem changed before persistence",
+            let current = current.as_ref().map(|bytes| bytes.as_slice());
+            if current != previous.as_deref() {
+                return Err(memofs::persistence_changed(
+                    path,
+                    previous.as_deref(),
+                    current,
                 ));
             }
         }
@@ -847,6 +1133,375 @@ mod tests {
                 b"incoming"
             );
             assert!(vfs.metadata("/project/Twin/stale").is_err());
+        }
+    }
+
+    #[test]
+    fn document_directory_replacements_capture_the_removed_root() {
+        for file_to_directory in [false, true] {
+            let vfs = Vfs::new(InMemoryFs::new());
+            vfs.set_watch_enabled(false);
+            vfs.create_dir_all("/project").unwrap();
+            vfs.write(
+                "/project/default.project.json",
+                br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+            )
+            .unwrap();
+            if file_to_directory {
+                vfs.write("/project/Twin", b"old file").unwrap();
+            } else {
+                vfs.create_dir_all("/project/Twin").unwrap();
+                vfs.write("/project/Twin/stale", b"stale").unwrap();
+            }
+            vfs.begin_observation().unwrap();
+            let project =
+                crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+            vfs.read_dir("/project")
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.metadata("/project/Twin").unwrap();
+            if file_to_directory {
+                vfs.read("/project/Twin").unwrap();
+            } else {
+                vfs.read_dir("/project/Twin")
+                    .unwrap()
+                    .collect::<io::Result<Vec<_>>>()
+                    .unwrap();
+                vfs.read("/project/Twin/stale").unwrap();
+            }
+            let baseline = vfs
+                .finish_observation()
+                .unwrap()
+                .excluding_validation_subtree(PathBuf::from("/project/.rojo"));
+            let mut snapshot = FsSnapshot::new()
+                .with_added_dir("/project/Twin")
+                .with_added_file("/project/Twin/new", b"incoming".to_vec());
+            if file_to_directory {
+                snapshot.remove_file("/project/Twin");
+            } else {
+                snapshot.remove_dir("/project/Twin");
+            }
+            snapshot.guard_document(&project, &baseline).unwrap();
+            let root = snapshot
+                .document_guard
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .find(|entry| entry.path == Path::new("/project/Twin"))
+                .expect("The removed root must be in the guarded write set");
+            assert_eq!(root.expected, baseline.snapshot_tree(&root.path).unwrap());
+            snapshot.write_to_vfs("/project", &vfs).unwrap();
+            assert_eq!(
+                vfs.read("/project/Twin/new").unwrap().as_slice(),
+                b"incoming"
+            );
+            assert!(vfs.metadata("/project/Twin/stale").is_err());
+        }
+    }
+
+    /// The preview shares the write's staging, so its desired trees are exactly what
+    /// the write then leaves, and a stale baseline refuses both the same way.
+    #[test]
+    fn document_previews_match_the_write_and_share_its_refusals() {
+        for stale in [false, true] {
+            let vfs = Vfs::new(InMemoryFs::new());
+            vfs.set_watch_enabled(false);
+            vfs.create_dir_all("/project/Twin").unwrap();
+            vfs.write(
+                "/project/default.project.json",
+                br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+            )
+            .unwrap();
+            vfs.write("/project/Twin/stale", b"stale").unwrap();
+            vfs.begin_observation().unwrap();
+            let project =
+                crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+            vfs.read_dir("/project")
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.read_dir("/project/Twin")
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.read("/project/Twin/stale").unwrap();
+            let baseline = vfs
+                .finish_observation()
+                .unwrap()
+                .excluding_validation_subtree(PathBuf::from("/project/.rojo"));
+            let mut snapshot = FsSnapshot::new()
+                .with_added_dir("/project/Twin")
+                .with_added_file("/project/Twin/new", b"incoming".to_vec())
+                .with_added_file("/project/Added.luau", b"added".to_vec());
+            snapshot.remove_dir("/project/Twin");
+            snapshot.guard_document(&project, &baseline).unwrap();
+            if stale {
+                vfs.write("/project/Twin/stale", b"edited").unwrap();
+            }
+            let before = vfs.lock().snapshot_tree(Path::new("/project")).unwrap();
+            let preview = snapshot.preview_document_write(Path::new("/project"), &vfs);
+            assert_eq!(
+                vfs.lock().snapshot_tree(Path::new("/project")).unwrap(),
+                before
+            );
+            let written = snapshot.write_to_vfs("/project", &vfs);
+            if stale {
+                let (preview, written) = (preview.err().unwrap(), written.unwrap_err());
+                assert_eq!(preview.kind(), written.kind());
+                assert_eq!(preview.to_string(), written.to_string());
+                assert_eq!(
+                    vfs.lock().snapshot_tree(Path::new("/project")).unwrap(),
+                    before
+                );
+                continue;
+            }
+            written.unwrap();
+            let preview = preview.unwrap();
+            assert_eq!(preview.root, Path::new("/project"));
+            assert_eq!(preview.project, Path::new("/project/default.project.json"));
+            assert!(preview
+                .entries
+                .iter()
+                .any(|entry| entry.expected != entry.desired));
+            for entry in &preview.entries {
+                assert_eq!(
+                    vfs.lock()
+                        .snapshot_tree(&entry.path)
+                        .with_not_found()
+                        .unwrap(),
+                    entry.desired,
+                    "{}",
+                    entry.path.display()
+                );
+            }
+        }
+        let unguarded = FsSnapshot::new().with_added_file("/project/a", b"a".to_vec());
+        let vfs = shared_vfs();
+        assert!(unguarded
+            .preview_document_write(Path::new("/project"), &vfs)
+            .is_err());
+        assert!(vfs.read("/project/a").is_err());
+    }
+
+    #[test]
+    fn document_batch_binds_the_selected_project_among_sibling_project_writes() {
+        let vfs = Vfs::new(InMemoryFs::new());
+        vfs.set_watch_enabled(false);
+        vfs.create_dir_all("/project").unwrap();
+        vfs.write(
+            "/project/selected.project.json",
+            br#"{"name":"Selected","tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        vfs.write(
+            "/project/nested.project.json",
+            br#"{"name":"Nested","tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        vfs.begin_observation().unwrap();
+        let project =
+            crate::Project::load_initial_project(&vfs, Path::new("/project/selected.project.json"))
+                .unwrap();
+        vfs.read_dir("/project")
+            .unwrap()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        vfs.read("/project/nested.project.json").unwrap();
+        let baseline = vfs
+            .finish_observation()
+            .unwrap()
+            .excluding_validation_subtree(PathBuf::from("/project/.rojo"));
+        let selected = br#"{"name":"Selected","tree":{"$className":"Folder"},"servePort":34567}"#;
+        let nested = br#"{"name":"Nested","tree":{"$className":"Folder","$properties":{"Archivable":false}}}"#;
+        let mut snapshot = FsSnapshot::new()
+            .with_added_file("/project/selected.project.json", selected.to_vec())
+            .with_added_file("/project/nested.project.json", nested.to_vec());
+        snapshot.guard_document(&project, &baseline).unwrap();
+        snapshot.write_to_vfs("/project", &vfs).unwrap();
+        assert_eq!(
+            vfs.read("/project/selected.project.json")
+                .unwrap()
+                .as_slice(),
+            selected
+        );
+        assert_eq!(
+            vfs.read("/project/nested.project.json").unwrap().as_slice(),
+            nested
+        );
+        let reloaded =
+            crate::Project::load_initial_project(&vfs, Path::new("/project/selected.project.json"))
+                .unwrap();
+        assert_eq!(reloaded.serve_port, Some(34567));
+        let reloaded =
+            crate::Project::load_initial_project(&vfs, Path::new("/project/nested.project.json"))
+                .unwrap();
+        assert!(reloaded.serve_port.is_none());
+    }
+
+    #[test]
+    fn document_guard_refuses_targets_outside_the_root_before_planning_completes() {
+        for (target, outside) in [
+            ("/project/../shared/Code.luau", true),
+            ("/project/src/../../shared/Code.luau", true),
+            ("/shared/Code.luau", true),
+            ("/project/src/../src/Code.luau", false),
+        ] {
+            let vfs = Vfs::new(InMemoryFs::new());
+            vfs.set_watch_enabled(false);
+            vfs.create_dir_all("/project/src").unwrap();
+            vfs.create_dir_all("/shared").unwrap();
+            vfs.write(
+                "/project/default.project.json",
+                br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+            )
+            .unwrap();
+            vfs.write("/shared/Code.luau", b"return 1").unwrap();
+            vfs.write("/project/src/Code.luau", b"return 1").unwrap();
+            vfs.begin_observation().unwrap();
+            let project =
+                crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+            let baseline = vfs
+                .finish_observation()
+                .unwrap()
+                .excluding_validation_subtree(PathBuf::from("/project/.rojo"));
+            let mut snapshot = FsSnapshot::new().with_added_file(target, b"return 2".to_vec());
+            let error = snapshot
+                .guard_document(&project, &baseline)
+                .unwrap_err()
+                .to_string();
+            if outside {
+                assert!(
+                    error.contains("is outside the project folder \"/project\""),
+                    "{error}"
+                );
+            } else {
+                assert!(
+                    error.contains("cannot write through the path alias"),
+                    "{error}"
+                );
+            }
+            assert!(snapshot.document_guard.is_none());
+            assert_eq!(
+                vfs.read("/shared/Code.luau").unwrap().as_slice(),
+                b"return 1"
+            );
+            assert_eq!(
+                vfs.read("/project/src/Code.luau").unwrap().as_slice(),
+                b"return 1"
+            );
+            assert!(vfs.metadata("/project/.rojo").is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_guard_refuses_linked_escapes_and_names_unmanaged_files_while_planning() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let project = root.join("project");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(project.join("src/Folder")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("src/Linked")).unwrap();
+        // A link to another folder inside the project would also be refused by the
+        // transaction's canonical-parent check, so it must refuse before the prompt.
+        std::os::unix::fs::symlink(project.join("src/Folder"), project.join("src/Inner")).unwrap();
+        std::fs::write(project.join("src/Folder/.DS_Store"), b"finder").unwrap();
+        std::fs::write(
+            project.join("default.project.json"),
+            br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        for case in ["link", "inner-link", "unmanaged", "unmanaged-bytes"] {
+            let vfs = Vfs::new_default().unwrap();
+            vfs.set_watch_enabled(false);
+            vfs.begin_observation().unwrap();
+            let loaded = crate::Project::load_initial_project(&vfs, &project).unwrap();
+            vfs.read_dir(&project)
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.read_dir(project.join("src"))
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.read_dir(project.join("src/Linked"))
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.read_dir(project.join("src/Folder"))
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.read_dir(project.join("src/Inner"))
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            if case == "unmanaged-bytes" {
+                vfs.metadata(project.join("src/Folder/.DS_Store")).unwrap();
+            }
+            let baseline = vfs
+                .finish_observation()
+                .unwrap()
+                .excluding_validation_subtree(project.join(".rojo"));
+            let mut snapshot = if case == "link" {
+                FsSnapshot::new()
+                    .with_added_file(project.join("src/Linked/Code.luau"), b"x".to_vec())
+            } else if case == "inner-link" {
+                FsSnapshot::new()
+                    .with_added_file(project.join("src/Inner/Code.luau"), b"x".to_vec())
+            } else {
+                let mut snapshot = FsSnapshot::new();
+                snapshot.remove_dir(project.join("src/Folder"));
+                snapshot
+            };
+            let error = snapshot
+                .guard_document(&loaded, &baseline)
+                .unwrap_err()
+                .to_string();
+            let expected = if case == "link" || case == "inner-link" {
+                let parent = project.join(if case == "link" {
+                    "src/Linked"
+                } else {
+                    "src/Inner"
+                });
+                let canonical = if case == "link" {
+                    outside.clone()
+                } else {
+                    project.join("src/Folder")
+                };
+                format!(
+                    "Document syncback cannot write \"{}\" because \"{}\" is a link to \"{}\". \
+                     No files were written.",
+                    parent.join("Code.luau").display(),
+                    parent.display(),
+                    canonical.display()
+                )
+            } else {
+                let missing = if case == "unmanaged-bytes" {
+                    "file bytes were"
+                } else {
+                    "entry kind was"
+                };
+                format!(
+                    "Syncback would replace \"{}\", which holds a file Rojo does not manage \
+                     (Insufficient filesystem evidence for \"{}\" ({missing} not recorded).). \
+                     Move or delete that file, then run syncback again. No files were written.",
+                    project.join("src/Folder").display(),
+                    project.join("src/Folder/.DS_Store").display()
+                )
+            };
+            assert_eq!(error, expected, "{case}");
+            assert!(!error.contains("finder"), "{error}");
+            assert!(snapshot.document_guard.is_none());
+            assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+            assert!(!project.join("src/Folder/Code.luau").exists());
+            assert_eq!(
+                std::fs::read(project.join("src/Folder/.DS_Store")).unwrap(),
+                b"finder"
+            );
         }
     }
 
@@ -1085,6 +1740,31 @@ mod tests {
         let mut removal = FsSnapshot::new();
         removal.remove_file(from.join("old.luau"));
         assert!(removal.rebase(from, to).is_err());
+
+        let vfs = Vfs::new(InMemoryFs::new());
+        vfs.set_watch_enabled(false);
+        vfs.create_dir_all(from).unwrap();
+        vfs.write(
+            "/project/default.project.json",
+            br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        vfs.begin_observation().unwrap();
+        let project = crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+        vfs.read_dir(from)
+            .unwrap()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        let baseline = vfs.finish_observation().unwrap();
+        let mut guarded = FsSnapshot::new().with_added_file(from.join("New.luau"), b"x".to_vec());
+        guarded.guard_document(&project, &baseline).unwrap();
+        let Err(error) = guarded.rebase(from, to) else {
+            panic!("A guarded snapshot was rebased without its preimages");
+        };
+        assert!(
+            error.to_string().contains("cannot be staged elsewhere"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1282,5 +1962,139 @@ mod tests {
             .unwrap();
         assert_eq!(&**vfs.read("/project/a").unwrap(), b"new a");
         assert_eq!(&**vfs.read("/project/b").unwrap(), b"old b");
+    }
+
+    const SECRET: &str = "SENTINEL-PAYLOAD-91c4";
+
+    #[test]
+    fn persistence_refusals_name_the_byte_change_without_payloads() {
+        for writer in 0..2 {
+            let vfs = shared_vfs();
+            let expected = HashMap::from([(
+                PathBuf::from("/project/Terrain.rbxm"),
+                Some(b"old".to_vec()),
+            )]);
+            vfs.write("/project/Terrain.rbxm", SECRET).unwrap();
+            let snapshot = FsSnapshot::new().with_added_file("Terrain.rbxm", b"new".to_vec());
+            let error = match writer {
+                0 => snapshot.write_single_file_to_vfs("/project", &vfs, &expected),
+                _ => snapshot.write_model_file_to_vfs(
+                    "/project",
+                    &vfs,
+                    &expected,
+                    Path::new("/project/Terrain.rbxm"),
+                ),
+            }
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Filesystem changed before persistence at {} (file bytes changed; expected \
+                     file of 3 bytes, found file of 21 bytes)",
+                    Path::new("/project/Terrain.rbxm").display()
+                )
+            );
+            assert!(!error.to_string().contains(SECRET));
+        }
+    }
+
+    #[test]
+    fn stale_lfs_attributes_name_the_unexpected_file() {
+        let vfs = shared_vfs();
+        vfs.write("/project/.gitattributes", SECRET).unwrap();
+        let expected = HashMap::from([(
+            PathBuf::from("/project/Terrain.rbxm"),
+            Some(b"old".to_vec()),
+        )]);
+        let error = shared_snapshot("Terrain.rbxm", None)
+            .write_single_file_to_vfs("/project", &vfs, &expected)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "LFS attributes changed before persistence at {} (unexpected entry present; \
+                 expected absent, found file of 21 bytes)",
+                Path::new("/project/.gitattributes").display()
+            )
+        );
+    }
+
+    #[test]
+    fn document_write_set_refusal_names_the_uncaptured_target() {
+        let vfs = Vfs::new(InMemoryFs::new());
+        vfs.set_watch_enabled(false);
+        vfs.create_dir_all("/project").unwrap();
+        vfs.write(
+            "/project/default.project.json",
+            br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        vfs.begin_observation().unwrap();
+        let project = crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+        vfs.read_dir("/project")
+            .unwrap()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        let baseline = vfs.finish_observation().unwrap();
+        let mut snapshot = FsSnapshot::new();
+        snapshot.guard_document(&project, &baseline).unwrap();
+        snapshot.add_file("/project/Late.luau", SECRET.as_bytes().to_vec());
+        let error = snapshot.write_to_vfs("/project", &vfs).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Document write set changed after preimage capture (out of scope; write target \
+                 is outside every captured preimage at {})",
+                Path::new("/project/Late.luau").display()
+            )
+        );
+        assert!(vfs.read("/project/Late.luau").is_err());
+    }
+
+    #[test]
+    fn project_persistence_refusal_names_the_change_without_payloads() {
+        const PROJECT: &[u8] = br#"{"name":"Test","tree":{"$className":"Folder"}}"#;
+        for removed in [false, true] {
+            let vfs = Vfs::new(InMemoryFs::new());
+            vfs.set_watch_enabled(false);
+            vfs.create_dir_all("/project").unwrap();
+            vfs.write("/project/default.project.json", PROJECT).unwrap();
+            vfs.begin_observation().unwrap();
+            let project =
+                crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+            vfs.read_dir("/project")
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            let baseline = vfs.finish_observation().unwrap();
+            let mut snapshot =
+                FsSnapshot::new().with_added_file("/project/Code.luau", b"return 2".to_vec());
+            snapshot.guard_document(&project, &baseline).unwrap();
+            let length = PROJECT.len();
+            let reason = if removed {
+                vfs.remove_file("/project/default.project.json").unwrap();
+                format!("expected entry missing; expected file of {length} bytes, found absent")
+            } else {
+                vfs.write("/project/default.project.json", SECRET).unwrap();
+                format!(
+                    "file bytes changed; expected file of {length} bytes, found file of 21 bytes"
+                )
+            };
+            let error = snapshot.write_to_vfs("/project", &vfs).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Project file changed before persistence at {} ({reason}). No files were \
+                     written",
+                    Path::new("/project").join("default.project.json").display()
+                )
+            );
+            assert!(!error.to_string().contains(SECRET));
+            assert!(vfs.read("/project/Code.luau").is_err());
+        }
     }
 }

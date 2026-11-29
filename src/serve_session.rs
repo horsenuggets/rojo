@@ -8,7 +8,7 @@ use std::{
 };
 
 use crossbeam_channel::Sender;
-use memofs::Vfs;
+use memofs::{IoResultExt, Vfs};
 use thiserror::Error;
 
 use crate::{
@@ -82,6 +82,8 @@ pub struct ServeSession {
     /// path to a `.project.json` file.
     root_project: Arc<Project>,
 
+    document_baseline: Option<memofs::VfsObservation>,
+
     // Retain identity while the project exists. Recovery must survive its deletion or rename.
     checkpoint_identity: PathBuf,
 
@@ -121,6 +123,36 @@ pub struct ServeSession {
     tree_mutation_sender: Sender<TreeMutation>,
 
     export_jobs: Arc<crate::web::export::ExportJobs>,
+}
+
+/// What a session does with state an interrupted transaction left in `.rojo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupRecovery {
+    /// Recover before reading the project, which can write to it.
+    Recover,
+    /// Refuse to start while anything is pending, so starting never writes.
+    RefusePending,
+}
+
+fn refuse_pending_recovery(vfs: &Vfs, project: &Project) -> io::Result<()> {
+    let pending = crate::syncback::relocation::pending_recovery(vfs, project)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let root = project.folder_location();
+    let directories: Vec<_> = pending
+        .iter()
+        .map(|path| {
+            format!(
+                "\"{}\"",
+                crate::path_serializer::display_absolute(path.strip_prefix(root).unwrap_or(path))
+            )
+        })
+        .collect();
+    Err(io::Error::other(format!(
+        "Refused to plan because an interrupted syncback left recovery state in {}. Planning never recovers, since recovery writes to the project. Run Rojo+ once without \"--plan\" to recover, then plan again",
+        directories.join(", ")
+    )))
 }
 
 // Validate relayout witnesses before either recovery pass mutates sources. Legacy
@@ -251,28 +283,107 @@ impl ServeSession {
         Self::new_with_pool_and_sync_direction(vfs, start_path, pool, None)
     }
 
+    pub(crate) fn new_for_document<P: AsRef<Path>>(
+        vfs: Vfs,
+        start_path: P,
+    ) -> Result<Self, ServeSessionError> {
+        Self::new_with_options(vfs, start_path, None, None, true, StartupRecovery::Recover)
+    }
+
+    /// Like [`Self::new_for_document`], but refuses to start while recovery is pending
+    /// instead of recovering, since recovery writes to the project.
+    pub(crate) fn new_for_document_plan<P: AsRef<Path>>(
+        vfs: Vfs,
+        start_path: P,
+    ) -> Result<Self, ServeSessionError> {
+        Self::new_with_options(
+            vfs,
+            start_path,
+            None,
+            None,
+            true,
+            StartupRecovery::RefusePending,
+        )
+    }
+
+    pub(crate) fn document_baseline(&self) -> &memofs::VfsObservation {
+        self.document_baseline
+            .as_ref()
+            .expect("Document syncback requires an observed session")
+    }
+
     fn new_with_pool_and_sync_direction<P: AsRef<Path>>(
         vfs: Vfs,
         start_path: P,
         pool: Option<Arc<rayon::ThreadPool>>,
         sync_direction: Option<SyncDirection>,
     ) -> Result<Self, ServeSessionError> {
+        Self::new_with_options(
+            vfs,
+            start_path,
+            pool,
+            sync_direction,
+            false,
+            StartupRecovery::Recover,
+        )
+    }
+
+    fn new_with_options<P: AsRef<Path>>(
+        vfs: Vfs,
+        start_path: P,
+        pool: Option<Arc<rayon::ThreadPool>>,
+        sync_direction: Option<SyncDirection>,
+        observe_document: bool,
+        recovery: StartupRecovery,
+    ) -> Result<Self, ServeSessionError> {
         let start_time = Instant::now();
-        let start_path = vfs.canonicalize(start_path.as_ref())?;
+        let requested_path = start_path.as_ref();
+        let start_path = match vfs.canonicalize(requested_path) {
+            Ok(path) => path,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && Project::is_project_file(requested_path) =>
+            {
+                vfs.canonicalize(requested_path.parent().unwrap())?
+                    .join(requested_path.file_name().unwrap())
+            }
+            Err(error) => return Err(error.into()),
+        };
         let start_path = start_path.as_path();
 
         log::trace!("Starting new ServeSession at path {}", start_path.display());
 
         let root_project = Arc::new(Project::load_initial_project(&vfs, start_path)?);
-        let checkpoint_identity = vfs.canonicalize(&root_project.file_location)?.to_path_buf();
         // Establish package authority before recovery can touch original sources.
         // Replacement journals additionally verify their durable generation witness;
         // missing or stale provenance never grants rollback ownership.
         let package_sources =
             crate::package_sources::PackageSources::load(&vfs, root_project.folder_location())?;
-        preflight_startup_recovery(&vfs, &root_project, package_sources.as_ref())?;
-        crate::syncback::relocation::recover_relocations(&vfs, &root_project)?;
-        crate::syncback::relocation::recover_relayouts(&vfs, &root_project)?;
+        match recovery {
+            StartupRecovery::Recover => {
+                preflight_startup_recovery(&vfs, &root_project, package_sources.as_ref())?;
+                crate::syncback::relocation::recover_relocations(&vfs, &root_project)?;
+                crate::syncback::relocation::recover_relayouts(&vfs, &root_project)?;
+            }
+            StartupRecovery::RefusePending => {
+                refuse_pending_recovery(&vfs, &root_project)?;
+            }
+        }
+        // Capture the exact reads used by the authoritative tree, after recovery.
+        if observe_document {
+            vfs.begin_observation()?;
+        }
+        // A document transaction may have restored the root project itself.
+        let root_project = Arc::new(Project::load_initial_project(&vfs, start_path)?);
+        let checkpoint_identity = vfs.canonicalize(&root_project.file_location)?.to_path_buf();
+        if observe_document {
+            // Root-level output absence needs membership evidence, not a recursive
+            // repository snapshot that would read ignored or private payloads.
+            let folder = root_project.folder_location();
+            vfs.metadata(folder)?;
+            vfs.canonicalize(folder)?;
+            vfs.read_dir(folder)?.collect::<io::Result<Vec<_>>>()?;
+        }
 
         let mut tree = RojoTree::new(InstanceSnapshot::new());
 
@@ -303,6 +414,64 @@ impl ServeSession {
             let require_context = build_require_context(snapshot, root_project.folder_location())?;
             crate::snapshot_middleware::prepare_requires(snapshot, &vfs, &require_context)?;
         }
+
+        let document_baseline = if observe_document {
+            let root = root_project.folder_location();
+            let globs = root_project
+                .syncback_rules
+                .as_ref()
+                .map(|rules| rules.compile_globs())
+                .transpose()?;
+            // Explicit file mounts need their managed parents' shallow membership for
+            // suffix changes. Never descend into siblings or read their payloads.
+            let mut parents = std::collections::BTreeSet::new();
+            for path in vfs.observation_paths()? {
+                // Lexical ancestors of `..` aliases are not real managed parents.
+                if path.components().any(|part| {
+                    matches!(
+                        part,
+                        std::path::Component::ParentDir | std::path::Component::CurDir
+                    )
+                }) {
+                    continue;
+                }
+                for parent in path.ancestors().skip(1) {
+                    if !parent.starts_with(root) {
+                        break;
+                    }
+                    if !parent.starts_with(root.join(".rojo"))
+                        && !parent.starts_with(root.join(".git"))
+                        && crate::syncback::is_valid_path(&globs, root, parent)
+                    {
+                        parents.insert(parent.to_owned());
+                    }
+                }
+            }
+            for parent in parents {
+                vfs.metadata(&parent)?;
+                vfs.canonicalize(&parent)?;
+                vfs.read_dir(&parent)?.collect::<io::Result<Vec<_>>>()?;
+            }
+            // LFS may update an attributes file that is not itself a source instance.
+            // Capture only this declared companion in already-observed directories.
+            for directory in vfs.observation_directories()? {
+                let attributes = directory.join(".gitattributes");
+                if directory.starts_with(root)
+                    && !directory.starts_with(root.join(".rojo"))
+                    && !directory.starts_with(root.join(".git"))
+                    && crate::syncback::is_valid_path(&globs, root, &attributes)
+                {
+                    vfs.read(attributes).with_not_found()?;
+                }
+            }
+            let baseline = vfs
+                .finish_observation()?
+                .excluding_validation_subtree(root_project.folder_location().join(".rojo"));
+            baseline.validate(&vfs)?;
+            Some(baseline)
+        } else {
+            None
+        };
 
         log::trace!("Computing initial patch set");
         let patch_set = compute_patch_set(snapshot, &tree, root_id);
@@ -340,6 +509,7 @@ impl ServeSession {
             session_id,
             sync_direction,
             root_project,
+            document_baseline,
             checkpoint_identity,
             checkpoint_gate: Mutex::new(()),
             tree,
