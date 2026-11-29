@@ -108,16 +108,17 @@ impl FsSnapshot {
                 path.starts_with(base) && path != base && !path.starts_with(base.join(".rojo")),
                 "Document syncback cannot replace the project root, private cache, or an external path."
             );
-            // A linked folder inside the root can still lead outside it. Check its
-            // recorded canonical location now, before any prompt, not only at execution.
+            // The transaction requires every write parent to be its own canonical
+            // directory, so a linked folder would refuse only after the prompt. Apply
+            // the same spelling rule, including long Windows paths, while planning.
             let parent = path.parent().unwrap_or(base);
             let canonical = baseline.canonical_path(parent)?;
             anyhow::ensure!(
-                canonical.starts_with(base),
-                "Document syncback cannot write \"{}\" because \"{}\" links outside the project folder \"{}\". No files were written.",
+                super::relocation_transaction::same_canonical_spelling(parent, &canonical),
+                "Document syncback cannot write \"{}\" because \"{}\" is a link to \"{}\". No files were written.",
                 path.display(),
                 parent.display(),
-                base.display()
+                canonical.display()
             );
             roots.insert(path);
         }
@@ -1247,6 +1248,9 @@ mod tests {
         std::fs::create_dir_all(project.join("src/Folder")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, project.join("src/Linked")).unwrap();
+        // A link to another folder inside the project would also be refused by the
+        // transaction's canonical-parent check, so it must refuse before the prompt.
+        std::os::unix::fs::symlink(project.join("src/Folder"), project.join("src/Inner")).unwrap();
         std::fs::write(project.join("src/Folder/.DS_Store"), b"finder").unwrap();
         std::fs::write(
             project.join("default.project.json"),
@@ -1254,7 +1258,8 @@ mod tests {
         )
         .unwrap();
         for (case, expected) in [
-            ("link", "links outside the project folder"),
+            ("link", "src/Linked\" is a link to"),
+            ("inner-link", "src/Inner\" is a link to"),
             ("unmanaged", "holds a file Rojo does not manage"),
         ] {
             let vfs = Vfs::new_default().unwrap();
@@ -1277,6 +1282,10 @@ mod tests {
                 .unwrap()
                 .collect::<io::Result<Vec<_>>>()
                 .unwrap();
+            vfs.read_dir(project.join("src/Inner"))
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
             let baseline = vfs
                 .finish_observation()
                 .unwrap()
@@ -1284,6 +1293,9 @@ mod tests {
             let mut snapshot = if case == "link" {
                 FsSnapshot::new()
                     .with_added_file(project.join("src/Linked/Code.luau"), b"x".to_vec())
+            } else if case == "inner-link" {
+                FsSnapshot::new()
+                    .with_added_file(project.join("src/Inner/Code.luau"), b"x".to_vec())
             } else {
                 let mut snapshot = FsSnapshot::new();
                 snapshot.remove_dir(project.join("src/Folder"));
@@ -1297,6 +1309,7 @@ mod tests {
             assert!(!error.contains("finder"), "{error}");
             assert!(snapshot.document_guard.is_none());
             assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+            assert!(!project.join("src/Folder/Code.luau").exists());
             assert_eq!(
                 std::fs::read(project.join("src/Folder/.DS_Store")).unwrap(),
                 b"finder"

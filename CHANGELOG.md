@@ -37,8 +37,8 @@ Making a new release? Simply add the new header with the version and date undern
 * Bound syncback writes to the initial managed filesystem observations, refusing
   concurrent edits. Removing or replacing a folder that holds files Rojo never reads, such
   as `.DS_Store`, now refuses and names those files instead of deleting them. Write paths
-  that leave the project folder, contain `.` or `..` components, or pass through a link
-  outside it refuse while planning, before the confirmation prompt.
+  that leave the project folder, contain `.` or `..` components, or pass through a linked
+  folder refuse while planning, before the confirmation prompt.
 * Identified refused Studio-upload chunks by escaped tag, exact tag bytes, chunk index,
   and decoded length without disclosing payloads or weakening preservation checks.
 
