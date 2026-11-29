@@ -18,6 +18,7 @@ memofs is currently an unstable minimum viable library. Its primary consumer is
 */
 
 mod in_memory_fs;
+mod mismatch;
 mod noop_backend;
 mod observation;
 mod relocation;
@@ -32,6 +33,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::{io, str};
 
 pub use in_memory_fs::InMemoryFs;
+pub use mismatch::{persistence_changed, EntrySummary, NameList, SnapshotMismatch};
 pub use noop_backend::NoopBackend;
 pub use observation::VfsObservation;
 pub use snapshot::VfsSnapshot;
@@ -98,11 +100,9 @@ pub trait VfsBackend: sealed::Sealed + Send + Sync + 'static {
         data: &[u8],
         expected: Option<&[u8]>,
     ) -> io::Result<()> {
-        if self.read(path).with_not_found()?.as_deref() != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Filesystem changed before persistence",
-            ));
+        let found = self.read(path).with_not_found()?;
+        if found.as_deref() != expected {
+            return Err(persistence_changed(path, expected, found.as_deref()));
         }
         self.write(path, data)
     }

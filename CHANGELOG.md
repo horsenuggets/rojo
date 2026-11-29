@@ -45,6 +45,11 @@ Making a new release? Simply add the new header with the version and date undern
   a real syncback and writes a deterministic JSON plan of added, removed and replaced
   paths and byte lengths to a file outside the project without writing anything else. It
   refuses pending `.rojo` recovery state instead of recovering.
+* Made relocation, filesystem observation and persistence refusals name the check that
+  failed, such as changed bytes, added or missing children, wrong kinds, leftover journal
+  entries, contradicting markers or missing evidence. Reasons summarize only entry kinds,
+  byte lengths, counts and child names, never contents or hashes, and refusals still occur
+  in exactly the same cases.
 
 ## `7.7.1-horse.2.16`
 

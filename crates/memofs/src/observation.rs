@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::{IoResultExt, Metadata, ReadDir, Vfs, VfsInner, VfsSnapshot};
+use crate::{
+    EntrySummary, IoResultExt, Metadata, NameList, ReadDir, SnapshotMismatch, Vfs, VfsInner,
+    VfsSnapshot,
+};
 
 /// Immutable evidence from an explicitly scoped set of Vfs reads.
 ///
@@ -29,24 +33,194 @@ struct Evidence {
 #[derive(Default)]
 pub(crate) struct ObservationRecorder {
     observation: VfsObservation,
-    inconsistent: bool,
+    // The first disagreement is kept so the sealing refusal can still explain it.
+    inconsistent: Option<(PathBuf, Mismatch)>,
 }
 
-fn changed(path: &Path) -> io::Error {
+/// One kind of recorded evidence, named in repeated-read disagreements.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Field {
+    Existence,
+    Kind,
+    Bytes,
+    Listing,
+    Canonical,
+}
+
+impl fmt::Display for Field {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Existence => "existence",
+            Self::Kind => "entry kind",
+            Self::Bytes => "file bytes",
+            Self::Listing => "directory listing",
+            Self::Canonical => "canonical path",
+        })
+    }
+}
+
+/// Why recorded evidence contradicts itself or the current backend state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Mismatch {
+    Repeated(Field),
+    EarlierDisagreement,
+    MissingFromParentListing,
+    AncestorAbsent,
+    AncestorIsFile,
+    ListedChildAbsent,
+    Existence {
+        expected: bool,
+    },
+    /// Kind or byte disagreements, summarized without contents.
+    Entry(SnapshotMismatch),
+    Listing {
+        expected: usize,
+        found: Option<usize>,
+        added: NameList,
+        missing: NameList,
+    },
+    Canonical {
+        expected: bool,
+        found: bool,
+    },
+}
+
+fn presence(present: bool) -> &'static str {
+    if present {
+        "present"
+    } else {
+        "absent"
+    }
+}
+
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Repeated(field) => write!(f, "repeated reads disagreed on {field}"),
+            Self::EarlierDisagreement => {
+                write!(f, "an earlier read in this observation disagreed")
+            }
+            Self::MissingFromParentListing => {
+                write!(f, "observed present, but missing from its parent's listing")
+            }
+            Self::AncestorAbsent => {
+                write!(f, "observed absent, but a descendant was observed present")
+            }
+            Self::AncestorIsFile => {
+                write!(
+                    f,
+                    "observed as a file, but a descendant was observed present"
+                )
+            }
+            Self::ListedChildAbsent => {
+                write!(f, "listed by its parent directory, but observed absent")
+            }
+            Self::Existence { expected } => write!(
+                f,
+                "existence changed; expected {}, found {}",
+                presence(*expected),
+                presence(!expected)
+            ),
+            Self::Entry(mismatch) => write!(f, "{mismatch}"),
+            Self::Listing {
+                expected,
+                found,
+                added,
+                missing,
+            } => {
+                write!(f, "directory listing changed")?;
+                for (label, names) in [("added", added), ("missing", missing)] {
+                    if !names.is_empty() {
+                        write!(f, "; {label} {names}")?;
+                    }
+                }
+                let entries = |count: usize| {
+                    format!("{count} {}", if count == 1 { "entry" } else { "entries" })
+                };
+                match found {
+                    Some(found) => write!(
+                        f,
+                        "; expected {}, found {}",
+                        entries(*expected),
+                        entries(*found)
+                    ),
+                    None => write!(f, "; expected {}, found absent", entries(*expected)),
+                }
+            }
+            Self::Canonical { expected, found } if expected == found => {
+                write!(f, "canonical path now resolves elsewhere")
+            }
+            Self::Canonical { expected, found } => write!(
+                f,
+                "canonical path changed; expected {}, found {}",
+                presence(*expected),
+                presence(*found)
+            ),
+        }
+    }
+}
+
+/// Evidence a synthesized answer needed but no read in the scope recorded.
+#[derive(Clone, Copy, Debug)]
+enum Missing {
+    Bytes,
+    Canonical,
+    Kind,
+    Listing,
+}
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bytes => "file bytes were not recorded",
+            Self::Canonical => "canonical path for a present entry was not recorded",
+            Self::Kind => "entry kind was not recorded",
+            Self::Listing => "directory listing was not recorded",
+        })
+    }
+}
+
+fn changed(path: &Path, reason: Mismatch) -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
-        format!("Filesystem observation changed at \"{}\".", path.display()),
-    )
-}
-
-fn unobserved(path: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
         format!(
-            "Insufficient filesystem evidence for \"{}\".",
+            "Filesystem observation changed at \"{}\" ({reason}).",
             path.display()
         ),
     )
+}
+
+fn unobserved(path: &Path, missing: Missing) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "Insufficient filesystem evidence for \"{}\" ({missing}).",
+            path.display()
+        ),
+    )
+}
+
+fn kind(metadata: Option<Metadata>) -> EntrySummary {
+    match metadata {
+        None => EntrySummary::Absent,
+        Some(metadata) if metadata.is_file() => EntrySummary::File(None),
+        Some(_) => EntrySummary::Dir(None),
+    }
+}
+
+// Both listings are sorted, so large directories stay cheap to compare on refusal.
+fn names(paths: &[PathBuf], others: &[PathBuf]) -> NameList {
+    let mut names = NameList::default();
+    for path in paths
+        .iter()
+        .filter(|path| others.binary_search(path).is_err())
+    {
+        names.record(|| {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            crate::mismatch::diagnostic_path([name.to_str().unwrap_or("")])
+        });
+    }
+    names
 }
 
 fn merge<T: PartialEq>(target: &mut Option<T>, value: Option<T>) -> bool {
@@ -62,19 +236,30 @@ fn merge<T: PartialEq>(target: &mut Option<T>, value: Option<T>) -> bool {
 
 impl ObservationRecorder {
     fn record(&mut self, path: &Path, evidence: Evidence) -> io::Result<()> {
-        if self.inconsistent {
-            return Err(changed(path));
+        if self.inconsistent.is_some() {
+            return Err(changed(path, Mismatch::EarlierDisagreement));
         }
         if let Some(old) = self.observation.entries.get_mut(path) {
-            if old.present != evidence.present
-                || !merge(&mut old.exists, evidence.exists)
-                || !merge(&mut old.metadata, evidence.metadata)
-                || !merge(&mut old.bytes, evidence.bytes)
-                || !merge(&mut old.children, evidence.children)
-                || !merge(&mut old.canonical, evidence.canonical)
-            {
-                self.inconsistent = true;
-                return Err(changed(path));
+            // Merge in the same order as before, stopping at the first disagreement,
+            // so the refusal names exactly the field that failed.
+            let field =
+                if old.present != evidence.present || !merge(&mut old.exists, evidence.exists) {
+                    Some(Field::Existence)
+                } else if !merge(&mut old.metadata, evidence.metadata) {
+                    Some(Field::Kind)
+                } else if !merge(&mut old.bytes, evidence.bytes) {
+                    Some(Field::Bytes)
+                } else if !merge(&mut old.children, evidence.children) {
+                    Some(Field::Listing)
+                } else if !merge(&mut old.canonical, evidence.canonical) {
+                    Some(Field::Canonical)
+                } else {
+                    None
+                };
+            if let Some(field) = field {
+                let reason = Mismatch::Repeated(field);
+                self.inconsistent = Some((path.to_owned(), reason.clone()));
+                return Err(changed(path, reason));
             }
         } else {
             self.observation.entries.insert(path.to_owned(), evidence);
@@ -83,10 +268,13 @@ impl ObservationRecorder {
     }
 
     fn finish(self) -> io::Result<VfsObservation> {
-        if self.inconsistent {
+        if let Some((path, reason)) = self.inconsistent {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "Filesystem observation contains inconsistent reads.",
+                format!(
+                    "Filesystem observation contains inconsistent reads ({reason} at \"{}\").",
+                    path.display()
+                ),
             ));
         }
         // A listing can contradict a read made before or after it, even when neither
@@ -94,20 +282,23 @@ impl ObservationRecorder {
         for (path, evidence) in &self.observation.entries {
             if evidence.present {
                 if self.observation.absent_from_parent(path) {
-                    return Err(changed(path));
+                    return Err(changed(path, Mismatch::MissingFromParentListing));
                 }
                 for parent in path.ancestors().skip(1) {
-                    if self.observation.entries.get(parent).is_some_and(|entry| {
-                        !entry.present || entry.metadata.is_some_and(|metadata| metadata.is_file())
-                    }) {
-                        return Err(changed(parent));
+                    if let Some(entry) = self.observation.entries.get(parent) {
+                        if !entry.present {
+                            return Err(changed(parent, Mismatch::AncestorAbsent));
+                        }
+                        if entry.metadata.is_some_and(|metadata| metadata.is_file()) {
+                            return Err(changed(parent, Mismatch::AncestorIsFile));
+                        }
                     }
                 }
             }
             if let Some(children) = &evidence.children {
                 for child in children {
                     if self.observation.is_absent(child) {
-                        return Err(changed(child));
+                        return Err(changed(child, Mismatch::ListedChildAbsent));
                     }
                 }
             }
@@ -184,7 +375,7 @@ impl VfsObservation {
         self.entries
             .get(path)
             .and_then(|entry| entry.bytes.clone())
-            .ok_or_else(|| unobserved(path))
+            .ok_or_else(|| unobserved(path, Missing::Bytes))
     }
 
     /// Return the observed kind, or proven absence. Existence alone does not prove kind.
@@ -196,7 +387,7 @@ impl VfsObservation {
             .get(path)
             .and_then(|entry| entry.metadata)
             .map(Some)
-            .ok_or_else(|| unobserved(path))
+            .ok_or_else(|| unobserved(path, Missing::Kind))
     }
 
     /// Return the canonical path recorded when an observed entry was read.
@@ -204,7 +395,7 @@ impl VfsObservation {
         self.entries
             .get(path)
             .and_then(|entry| entry.canonical.clone().flatten())
-            .ok_or_else(|| unobserved(path))
+            .ok_or_else(|| unobserved(path, Missing::Canonical))
     }
 
     /// Synthesize a complete tree exclusively from captured evidence.
@@ -222,7 +413,7 @@ impl VfsObservation {
             .entries
             .get(path)
             .and_then(|entry| entry.children.as_ref())
-            .ok_or_else(|| unobserved(path))?;
+            .ok_or_else(|| unobserved(path, Missing::Listing))?;
         let mut snapshots = BTreeMap::new();
         for child in children {
             let name = child
@@ -231,7 +422,9 @@ impl VfsObservation {
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "Observed name is not UTF-8.")
                 })?;
-            let snapshot = self.snapshot_tree(child)?.ok_or_else(|| changed(child))?;
+            let snapshot = self
+                .snapshot_tree(child)?
+                .ok_or_else(|| changed(child, Mismatch::ListedChildAbsent))?;
             snapshots.insert(name.to_owned(), snapshot);
         }
         Ok(Some(VfsSnapshot::Dir {
@@ -252,23 +445,41 @@ impl VfsObservation {
             if let Some(expected) = entry.exists {
                 let present = backend.exists(path).with_not_found()?.unwrap_or(false);
                 if present != expected {
-                    return Err(changed(path));
+                    return Err(changed(path, Mismatch::Existence { expected }));
                 }
             }
             if let Some(metadata) = entry.metadata {
-                if backend.metadata(path).with_not_found()? != Some(metadata) {
-                    return Err(changed(path));
+                let found = backend.metadata(path).with_not_found()?;
+                if found != Some(metadata) {
+                    let (expected, found) = (kind(Some(metadata)), kind(found));
+                    let mismatch = if found == EntrySummary::Absent {
+                        SnapshotMismatch::Presence { expected, found }
+                    } else {
+                        SnapshotMismatch::Kind { expected, found }
+                    };
+                    return Err(changed(path, Mismatch::Entry(mismatch)));
                 }
             }
             if let Some(bytes) = &entry.bytes {
-                if backend.read(path).with_not_found()?.as_ref() != Some(bytes.as_ref()) {
-                    return Err(changed(path));
+                let found = backend.read(path).with_not_found()?;
+                if found.as_ref() != Some(bytes.as_ref()) {
+                    let mismatch =
+                        SnapshotMismatch::of_bytes(Some(bytes.as_slice()), found.as_deref());
+                    return Err(changed(path, Mismatch::Entry(mismatch)));
                 }
             }
             if let Some(children) = &entry.children {
                 let actual = backend.read_dir(path).with_not_found()?;
                 let Some(actual) = actual else {
-                    return Err(changed(path));
+                    return Err(changed(
+                        path,
+                        Mismatch::Listing {
+                            expected: children.len(),
+                            found: None,
+                            added: NameList::default(),
+                            missing: NameList::default(),
+                        },
+                    ));
                 };
                 let mut paths = actual
                     .map(|entry| entry.map(|entry| entry.path))
@@ -281,12 +492,27 @@ impl VfsObservation {
                     .cloned()
                     .collect();
                 if paths != expected {
-                    return Err(changed(path));
+                    return Err(changed(
+                        path,
+                        Mismatch::Listing {
+                            expected: expected.len(),
+                            found: Some(paths.len()),
+                            added: names(&paths, &expected),
+                            missing: names(&expected, &paths),
+                        },
+                    ));
                 }
             }
             if let Some(canonical) = &entry.canonical {
-                if &backend.canonicalize(path).with_not_found()? != canonical {
-                    return Err(changed(path));
+                let found = backend.canonicalize(path).with_not_found()?;
+                if &found != canonical {
+                    return Err(changed(
+                        path,
+                        Mismatch::Canonical {
+                            expected: canonical.is_some(),
+                            found: found.is_some(),
+                        },
+                    ));
                 }
             }
         }
@@ -472,5 +698,343 @@ impl VfsInner {
             })?;
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{InMemoryFs, VfsBackend};
+
+    fn observed(snapshot: VfsSnapshot, read: impl FnOnce(&Vfs)) -> (InMemoryFs, Vfs) {
+        let mut backend = InMemoryFs::new();
+        backend.load_snapshot("root", snapshot).unwrap();
+        let vfs = Vfs::new(backend.clone());
+        vfs.set_watch_enabled(false);
+        vfs.begin_observation().unwrap();
+        read(&vfs);
+        (backend, vfs)
+    }
+
+    fn assert_refusal(error: io::Error, kind: io::ErrorKind, message: &str) {
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.to_string(), message);
+    }
+
+    #[test]
+    fn repeated_reads_name_the_disagreeing_field() {
+        let (mut backend, vfs) = observed(VfsSnapshot::file("first"), |vfs| {
+            vfs.read("root").unwrap();
+        });
+        backend.write(Path::new("root"), b"second").unwrap();
+        assert_refusal(
+            vfs.read("root").unwrap_err(),
+            io::ErrorKind::WouldBlock,
+            "Filesystem observation changed at \"root\" (repeated reads disagreed on file bytes).",
+        );
+        assert_refusal(
+            vfs.metadata("root").unwrap_err(),
+            io::ErrorKind::WouldBlock,
+            "Filesystem observation changed at \"root\" (an earlier read in this observation \
+             disagreed).",
+        );
+        assert_refusal(
+            vfs.finish_observation().unwrap_err(),
+            io::ErrorKind::WouldBlock,
+            "Filesystem observation contains inconsistent reads (repeated reads disagreed on \
+             file bytes at \"root\").",
+        );
+    }
+
+    #[test]
+    fn validation_names_existence_kind_and_bytes_changes() {
+        let (mut backend, vfs) = observed(VfsSnapshot::file("first"), |vfs| {
+            assert!(vfs.exists("root").unwrap());
+        });
+        let observation = vfs.finish_observation().unwrap();
+        backend.remove_file(Path::new("root")).unwrap();
+        assert_refusal(
+            observation.validate(&vfs).unwrap_err(),
+            io::ErrorKind::WouldBlock,
+            "Filesystem observation changed at \"root\" (existence changed; expected present, \
+             found absent).",
+        );
+
+        let (mut backend, vfs) = observed(VfsSnapshot::file("first"), |vfs| {
+            vfs.metadata("root").unwrap();
+        });
+        let observation = vfs.finish_observation().unwrap();
+        backend.remove_file(Path::new("root")).unwrap();
+        backend.create_dir(Path::new("root")).unwrap();
+        assert_refusal(
+            observation.validate(&vfs).unwrap_err(),
+            io::ErrorKind::WouldBlock,
+            "Filesystem observation changed at \"root\" (entry kind changed; expected file, \
+             found directory).",
+        );
+
+        let (mut backend, vfs) = observed(VfsSnapshot::file("first"), |vfs| {
+            vfs.read("root").unwrap();
+        });
+        let observation = vfs.finish_observation().unwrap();
+        backend.write(Path::new("root"), b"seventh").unwrap();
+        assert_refusal(
+            observation.validate(&vfs).unwrap_err(),
+            io::ErrorKind::WouldBlock,
+            "Filesystem observation changed at \"root\" (file bytes changed; expected file of 5 \
+             bytes, found file of 7 bytes).",
+        );
+    }
+
+    #[test]
+    fn validation_names_listing_and_canonical_changes() {
+        let tree = VfsSnapshot::dir([
+            ("a", VfsSnapshot::empty_file()),
+            ("b", VfsSnapshot::empty_file()),
+        ]);
+        let (mut backend, vfs) = observed(tree.clone(), |vfs| {
+            vfs.read_dir("root").unwrap();
+        });
+        let observation = vfs.finish_observation().unwrap();
+        backend.remove_file(Path::new("root/b")).unwrap();
+        backend.write(Path::new("root/c"), b"").unwrap();
+        assert_refusal(
+            observation.validate(&vfs).unwrap_err(),
+            io::ErrorKind::WouldBlock,
+            "Filesystem observation changed at \"root\" (directory listing changed; added \"c\"; \
+             missing \"b\"; expected 2 entries, found 2 entries).",
+        );
+
+        let (mut backend, vfs) = observed(tree, |vfs| {
+            vfs.canonicalize("root/a").unwrap();
+        });
+        let observation = vfs.finish_observation().unwrap();
+        backend.remove_file(Path::new("root/a")).unwrap();
+        assert_refusal(
+            observation.validate(&vfs).unwrap_err(),
+            io::ErrorKind::WouldBlock,
+            "Filesystem observation changed at \"root/a\" (canonical path changed; expected \
+             present, found absent).",
+        );
+    }
+
+    #[test]
+    fn large_listing_refusals_bound_retained_names_and_report_exact_counts() {
+        let paths = (0..10_000)
+            .map(|index| Path::new("root").join(format!("child{index:05}")))
+            .collect::<Vec<_>>();
+        let names = names(&paths, &[]);
+        assert_eq!(names.samples().len(), 8);
+        assert_eq!(names.total(), 10_000);
+        assert_eq!(
+            names.samples(),
+            (0..8)
+                .map(|index| format!("child{index:05}"))
+                .collect::<Vec<_>>()
+        );
+        assert!(names.to_string().ends_with(" and 9992 more"));
+        let tree = VfsSnapshot::dir(
+            (0..10_000).map(|index| (format!("old{index:05}"), VfsSnapshot::empty_file())),
+        );
+        let (mut backend, vfs) = observed(tree, |vfs| {
+            vfs.read_dir("root").unwrap();
+        });
+        let observation = vfs.finish_observation().unwrap();
+        for index in 0..10_000 {
+            backend
+                .remove_file(&Path::new("root").join(format!("old{index:05}")))
+                .unwrap();
+            backend
+                .write(&Path::new("root").join(format!("new{index:05}")), b"")
+                .unwrap();
+        }
+        let error = observation.validate(&vfs).unwrap_err();
+        let list = |prefix: &str| {
+            (0..8)
+                .map(|index| format!("\"{prefix}{index:05}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        assert_refusal(
+            error,
+            io::ErrorKind::WouldBlock,
+            &format!(
+                "Filesystem observation changed at \"root\" (directory listing changed; added \
+                 {} and 9992 more; missing {} and 9992 more; expected 10000 entries, found \
+                 10000 entries).",
+                list("new"),
+                list("old")
+            ),
+        );
+    }
+
+    #[test]
+    fn listing_diagnostics_bound_oversized_names_and_keep_valid_escaping() {
+        let name = "quote\" café";
+        let paths = [
+            Path::new("root").join(name),
+            Path::new("root").join(format!("{}SENTINEL-RAW-KEY", "x".repeat(4096))),
+        ];
+        let names = names(&paths, &[]);
+        assert_eq!(names.samples(), [name, "<invalid>"]);
+        assert_eq!(names.total(), 2);
+        assert_eq!(names.to_string(), format!("{name:?}, \"<invalid>\""));
+        assert!(!names.to_string().contains("SENTINEL"));
+    }
+
+    #[test]
+    fn sealing_names_cross_read_contradictions() {
+        let tree = VfsSnapshot::dir([("a", VfsSnapshot::empty_file())]);
+        let (mut backend, vfs) = observed(tree.clone(), |vfs| {
+            vfs.read_dir("root").unwrap();
+        });
+        backend.write(Path::new("root/b"), b"").unwrap();
+        vfs.read("root/b").unwrap();
+        assert_refusal(
+            vfs.finish_observation().unwrap_err(),
+            io::ErrorKind::WouldBlock,
+            "Filesystem observation changed at \"root/b\" (observed present, but missing from \
+             its parent's listing).",
+        );
+
+        let (mut backend, vfs) = observed(tree.clone(), |vfs| {
+            vfs.read_dir("root").unwrap();
+        });
+        backend.remove_file(Path::new("root/a")).unwrap();
+        assert!(vfs.read("root/a").is_err());
+        assert_refusal(
+            vfs.finish_observation().unwrap_err(),
+            io::ErrorKind::WouldBlock,
+            "Filesystem observation changed at \"root/a\" (listed by its parent directory, but \
+             observed absent).",
+        );
+
+        let (mut backend, vfs) = observed(VfsSnapshot::file("x"), |vfs| {
+            vfs.read("root").unwrap();
+        });
+        backend.remove_file(Path::new("root")).unwrap();
+        backend
+            .load_snapshot("root", VfsSnapshot::dir([("a", VfsSnapshot::empty_file())]))
+            .unwrap();
+        vfs.read("root/a").unwrap();
+        assert_refusal(
+            vfs.finish_observation().unwrap_err(),
+            io::ErrorKind::WouldBlock,
+            "Filesystem observation changed at \"root\" (observed as a file, but a descendant \
+             was observed present).",
+        );
+    }
+
+    #[test]
+    fn insufficient_evidence_names_the_missing_read() {
+        let (_, vfs) = observed(
+            VfsSnapshot::dir([("a", VfsSnapshot::empty_file())]),
+            |vfs| {
+                vfs.metadata("root").unwrap();
+                vfs.metadata("root/a").unwrap();
+            },
+        );
+        let observation = vfs.finish_observation().unwrap();
+        assert_refusal(
+            observation.file_bytes(Path::new("root/a")).unwrap_err(),
+            io::ErrorKind::InvalidInput,
+            "Insufficient filesystem evidence for \"root/a\" (file bytes were not recorded).",
+        );
+        assert_refusal(
+            observation.snapshot_tree(Path::new("root")).unwrap_err(),
+            io::ErrorKind::InvalidInput,
+            "Insufficient filesystem evidence for \"root\" (directory listing was not recorded).",
+        );
+        let (_, vfs) = observed(VfsSnapshot::empty_file(), |vfs| {
+            assert!(vfs.exists("root").unwrap());
+        });
+        let observation = vfs.finish_observation().unwrap();
+        assert_refusal(
+            observation.metadata(Path::new("root")).unwrap_err(),
+            io::ErrorKind::InvalidInput,
+            "Insufficient filesystem evidence for \"root\" (entry kind was not recorded).",
+        );
+    }
+
+    #[test]
+    fn canonical_path_requires_captured_present_evidence_without_backend_reads() {
+        let (mut backend, vfs) = observed(
+            VfsSnapshot::dir([("read", VfsSnapshot::empty_file())]),
+            |vfs| {
+                vfs.read("root/read").unwrap();
+                assert!(vfs.canonicalize("root/absent").is_err());
+                assert!(!vfs.exists("root/missing").unwrap());
+            },
+        );
+        let observation = vfs.finish_observation().unwrap();
+        backend.remove_file(Path::new("root/read")).unwrap();
+        for name in ["absent", "missing", "unread"] {
+            // Later files cannot supply evidence missing from the sealed observation.
+            let path = Path::new("root").join(name);
+            backend.write(&path, b"secret").unwrap();
+            assert_refusal(
+                observation.canonical_path(&path).unwrap_err(),
+                io::ErrorKind::InvalidInput,
+                &format!(
+                    "Insufficient filesystem evidence for \"{}\" (canonical path for a \
+                     present entry was not recorded).",
+                    path.display()
+                ),
+            );
+        }
+        assert_eq!(
+            observation.canonical_path(Path::new("root/read")).unwrap(),
+            Path::new("root/read")
+        );
+    }
+
+    #[test]
+    fn refusals_never_disclose_planted_payloads() {
+        const SECRET: &str = "SENTINEL-PAYLOAD-7f3a";
+        let mut messages = Vec::new();
+        let (mut backend, vfs) = observed(VfsSnapshot::file(SECRET), |vfs| {
+            vfs.read("root").unwrap();
+        });
+        let observation = vfs.finish_observation().unwrap();
+        backend
+            .write(Path::new("root"), format!("{SECRET}{SECRET}").as_bytes())
+            .unwrap();
+        messages.push(observation.validate(&vfs).unwrap_err().to_string());
+        vfs.begin_observation().unwrap();
+        vfs.read("root").unwrap();
+        backend.write(Path::new("root"), SECRET.as_bytes()).unwrap();
+        messages.push(vfs.read("root").unwrap_err().to_string());
+        messages.push(vfs.finish_observation().unwrap_err().to_string());
+        messages.push(
+            backend
+                .write_atomic(Path::new("root"), b"new", Some(b"other"))
+                .unwrap_err()
+                .to_string(),
+        );
+        let expected = VfsSnapshot::dir([("leaf", VfsSnapshot::file("old"))]);
+        backend
+            .load_snapshot(
+                "box",
+                VfsSnapshot::dir([(
+                    "tree",
+                    VfsSnapshot::dir([("leaf", VfsSnapshot::file(SECRET))]),
+                )]),
+            )
+            .unwrap();
+        messages.push(
+            backend
+                .move_no_replace(Path::new("box/tree"), Path::new("box/moved"), &expected)
+                .unwrap_err()
+                .to_string(),
+        );
+        messages.push(
+            crate::persistence_changed(Path::new("root"), Some(b"old"), Some(SECRET.as_bytes()))
+                .to_string(),
+        );
+        assert_eq!(messages.len(), 6);
+        for message in messages {
+            assert!(!message.contains(SECRET), "{}", message);
+            assert!(!message.contains("SENTINEL"), "{}", message);
+        }
     }
 }
