@@ -7456,15 +7456,67 @@ mod tests {
 
     #[test]
     fn refusal_reasons_cap_child_names() {
-        let names = (0..12).map(|index| format!("Child{index:02}"));
+        let names = (0..10_000).map(|index| format!("Child{index:05}"));
         let (error, source) = move_refusal(&tree(names), VfsSnapshot::empty_dir());
         assert_conflict(
             &error,
             &source,
-            "directory tree changed; added \"Child00\", \"Child01\", \"Child02\", \"Child03\", \
-             \"Child04\", \"Child05\", \"Child06\", \"Child07\" and 4 more; expected directory \
-             with 0 files and 0 directories, found directory with 12 files and 0 directories",
+            "directory tree changed; added \"Child00000\", \"Child00001\", \"Child00002\", \
+             \"Child00003\", \"Child00004\", \"Child00005\", \"Child00006\", \"Child00007\" \
+             and 9992 more; expected directory with 0 files and 0 directories, found directory \
+             with 10000 files and 0 directories",
         );
+    }
+
+    #[test]
+    fn recovery_refusals_sanitize_unvalidated_child_keys_without_touching_evidence() {
+        for key in [
+            String::new(),
+            ".".into(),
+            "..".into(),
+            format!("../{SECRET}"),
+            format!("sub/{SECRET}"),
+            format!("sub\\{SECRET}"),
+            format!("\0{SECRET}"),
+            format!("\n{SECRET}"),
+            format!("\u{1b}{SECRET}"),
+            format!("{}{SECRET}", "x".repeat(4096)),
+        ] {
+            let (fs, _temp, root) = fixture(false);
+            let source = root.join("src/Entry");
+            let destination = root.join("dst/Entry");
+            let directory = root.join("cache/tx");
+            let on_disk = VfsSnapshot::dir([("leaf", VfsSnapshot::file("original"))]);
+            materialize(&mut fs.lock(), &source, &on_disk).unwrap();
+            execute(
+                &fs,
+                &directory,
+                vec![Relocation {
+                    source: source.clone(),
+                    destination: destination.clone(),
+                    expected: on_disk.clone(),
+                }],
+                Vec::new(),
+            )
+            .unwrap();
+            fs.remove_file(directory.join("commit")).unwrap();
+            edit_intent(&fs, &directory, |journal| {
+                journal["moves"][0]["expected"] =
+                    serde_json::to_value(VfsSnapshot::dir([(key, VfsSnapshot::file(SECRET))]))
+                        .unwrap();
+            });
+            let intent = fs.read(directory.join("intent.json")).unwrap();
+            let error = recover(&fs, &directory).unwrap_err();
+            let message = error.to_string();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(message.contains("missing \"<invalid>\""), "{message}");
+            assert!(!message.contains(SECRET), "{message}");
+            assert!(message.len() < 2048, "{message}");
+            assert_eq!(fs.read(directory.join("intent.json")).unwrap(), intent);
+            assert_eq!(fs.snapshot_tree(&destination).unwrap(), on_disk);
+            assert!(!fs.exists(&source).unwrap());
+            assert!(!fs.exists(directory.join("rollback")).unwrap());
+        }
     }
 
     #[test]

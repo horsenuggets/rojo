@@ -7,12 +7,17 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use crate::VfsSnapshot;
 
-/// Long name lists would bury the reason itself, so only this many are shown.
+const COMPONENT_LIMIT: usize = 255;
+/// Includes quoting and escaping, not just the raw UTF-8 path length.
+const DIAGNOSTIC_PATH_LIMIT: usize = 1024;
+const INVALID_COMPONENT: &str = "<invalid>";
+/// Bound retained names as well as their displayed inventory.
 const NAME_LIMIT: usize = 8;
+const TRUNCATED_PATH: &str = "...";
 
 /// One side of a refused comparison, described without its contents.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,26 +76,90 @@ impl fmt::Display for EntrySummary {
     }
 }
 
-/// Relative child names, displayed quoted and capped at `NAME_LIMIT`.
+/// Relative child names, retaining only the first `NAME_LIMIT` samples and a count.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct NameList(pub Vec<String>);
+pub struct NameList {
+    samples: Vec<String>,
+    total: usize,
+}
 
 impl NameList {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// Construct a diagnostic name only if it will be retained.
+    pub fn record(&mut self, name: impl FnOnce() -> String) {
+        self.total += 1;
+        if self.samples.len() < NAME_LIMIT {
+            self.samples.push(name());
+        }
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    pub fn samples(&self) -> &[String] {
+        &self.samples
+    }
+
+    pub fn total(&self) -> usize {
+        self.total
+    }
+}
+
+// Recovery snapshots may contain raw journal keys that materialization has not
+// validated yet. Sanitize only the diagnostic, leaving comparison inputs untouched.
+fn diagnostic_component(name: &str) -> &str {
+    if name.len() > COMPONENT_LIMIT
+        || name.contains(['/', '\\'])
+        || name.chars().any(char::is_control)
+    {
+        return INVALID_COMPONENT;
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => name,
+        _ => INVALID_COMPONENT,
+    }
+}
+
+pub(crate) fn diagnostic_path<'a>(components: impl IntoIterator<Item = &'a str>) -> String {
+    let mut path = String::new();
+    // Reserve space for quotes and a truncation marker even when escaping expands
+    // a valid name. No intermediate string ever contains an unbounded raw key.
+    let mut displayed = 2;
+    for component in components {
+        let component = diagnostic_component(component);
+        let separator = usize::from(!path.is_empty());
+        let length: usize = component
+            .chars()
+            .flat_map(char::escape_debug)
+            .map(char::len_utf8)
+            .sum();
+        if displayed + separator + length > DIAGNOSTIC_PATH_LIMIT - TRUNCATED_PATH.len() - 1 {
+            if separator != 0 {
+                path.push('/');
+            }
+            path.push_str(TRUNCATED_PATH);
+            break;
+        }
+        if separator != 0 {
+            path.push('/');
+        }
+        path.push_str(component);
+        displayed += separator + length;
+    }
+    path
 }
 
 impl fmt::Display for NameList {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, name) in self.0.iter().take(NAME_LIMIT).enumerate() {
+        for (index, name) in self.samples.iter().enumerate() {
             if index > 0 {
                 write!(f, ", ")?;
             }
             write!(f, "{name:?}")?;
         }
-        if self.0.len() > NAME_LIMIT {
-            write!(f, " and {} more", self.0.len() - NAME_LIMIT)?;
+        if self.total > self.samples.len() {
+            write!(f, " and {} more", self.total - self.samples.len())?;
         }
         Ok(())
     }
@@ -135,7 +204,7 @@ impl SnapshotMismatch {
                 Some(VfsSnapshot::Dir { children: after }),
             ) => {
                 let mut changes = TreeChanges::default();
-                changes.diff("", before, after);
+                changes.diff(&mut Vec::new(), before, after);
                 Self::Tree {
                     expected: expected_summary,
                     found: found_summary,
@@ -177,26 +246,35 @@ struct TreeChanges {
 impl TreeChanges {
     // Report the shallowest added or missing entry, and the leaves whose bytes or kind
     // changed, so a refusal names the edit without listing every descendant.
-    fn diff(
+    fn diff<'a>(
         &mut self,
-        prefix: &str,
-        before: &BTreeMap<String, VfsSnapshot>,
-        after: &BTreeMap<String, VfsSnapshot>,
+        components: &mut Vec<&'a str>,
+        before: &'a BTreeMap<String, VfsSnapshot>,
+        after: &'a BTreeMap<String, VfsSnapshot>,
     ) {
         for (name, expected) in before {
-            let path = format!("{prefix}{name}");
+            components.push(name);
             match (expected, after.get(name)) {
-                (_, None) => self.missing.0.push(path),
+                (_, None) => self
+                    .missing
+                    .record(|| diagnostic_path(components.iter().copied())),
                 (
                     VfsSnapshot::Dir { children: before },
                     Some(VfsSnapshot::Dir { children: after }),
-                ) => self.diff(&format!("{path}/"), before, after),
-                (expected, Some(found)) if expected != found => self.changed.0.push(path),
+                ) => self.diff(components, before, after),
+                (expected, Some(found)) if expected != found => {
+                    self.changed
+                        .record(|| diagnostic_path(components.iter().copied()));
+                }
                 _ => {}
             }
+            components.pop();
         }
         for name in after.keys().filter(|name| !before.contains_key(*name)) {
-            self.added.0.push(format!("{prefix}{name}"));
+            components.push(name);
+            self.added
+                .record(|| diagnostic_path(components.iter().copied()));
+            components.pop();
         }
     }
 }
@@ -337,8 +415,161 @@ mod tests {
             "added \"n00\", \"n01\", \"n02\", \"n03\", \"n04\", \"n05\", \"n06\", \"n07\" and 4 more;"
         ));
         assert!(!message.contains("n08"));
-        let list = NameList((0..8).map(|index| index.to_string()).collect());
+        let mut list = NameList::default();
+        for index in 0..NAME_LIMIT {
+            list.record(|| index.to_string());
+        }
         assert!(!list.to_string().contains("more"));
+    }
+
+    #[test]
+    fn omitted_names_never_invoke_their_formatting_closures() {
+        let mut names = NameList::default();
+        let mut calls = 0;
+        assert!(names.is_empty());
+        for index in 0..10_000 {
+            names.record(|| {
+                calls += 1;
+                index.to_string()
+            });
+        }
+        assert_eq!(calls, NAME_LIMIT);
+        assert_eq!(names.samples().len(), NAME_LIMIT);
+        assert_eq!(names.total(), 10_000);
+        assert!(!names.is_empty());
+        assert_eq!(names.clone(), names);
+        assert_eq!(
+            names.to_string(),
+            "\"0\", \"1\", \"2\", \"3\", \"4\", \"5\", \"6\", \"7\" and 9992 more"
+        );
+    }
+
+    #[test]
+    fn borrowed_directory_stack_keeps_changed_sibling_paths_exact() {
+        let before = VfsSnapshot::dir([
+            ("a", VfsSnapshot::dir([("leaf", VfsSnapshot::file("old"))])),
+            ("b", VfsSnapshot::dir([("leaf", VfsSnapshot::file("same"))])),
+            ("c", VfsSnapshot::file("old")),
+        ]);
+        let after = VfsSnapshot::dir([
+            ("a", VfsSnapshot::dir([("leaf", VfsSnapshot::file("new"))])),
+            ("b", VfsSnapshot::dir([("leaf", VfsSnapshot::file("same"))])),
+            ("c", VfsSnapshot::file("new")),
+        ]);
+        let SnapshotMismatch::Tree { changed, .. } =
+            SnapshotMismatch::between(Some(&before), Some(&after))
+        else {
+            panic!("Expected changed leaves.");
+        };
+        assert_eq!(changed.samples(), ["a/leaf", "c"]);
+        assert_eq!(changed.total(), 2);
+    }
+
+    #[test]
+    fn large_tree_differences_retain_only_the_first_eight_names_per_category() {
+        let before = VfsSnapshot::dir((0..10_000).flat_map(|index| {
+            [
+                (format!("changed{index:05}"), VfsSnapshot::file("old")),
+                (format!("missing{index:05}"), VfsSnapshot::empty_file()),
+                (format!("same{index:05}"), VfsSnapshot::empty_dir()),
+            ]
+        }));
+        let after = VfsSnapshot::dir((0..10_000).flat_map(|index| {
+            [
+                (format!("added{index:05}"), VfsSnapshot::empty_dir()),
+                (format!("changed{index:05}"), VfsSnapshot::file("new")),
+                (format!("same{index:05}"), VfsSnapshot::empty_dir()),
+            ]
+        }));
+        let reason = SnapshotMismatch::between(Some(&before), Some(&after));
+        let SnapshotMismatch::Tree {
+            added,
+            missing,
+            changed,
+            ..
+        } = &reason
+        else {
+            panic!("Expected tree differences.");
+        };
+        for (prefix, names) in [("added", added), ("missing", missing), ("changed", changed)] {
+            assert_eq!(names.samples().len(), NAME_LIMIT);
+            assert_eq!(names.total(), 10_000);
+            assert_eq!(
+                names.samples(),
+                (0..8)
+                    .map(|index| format!("{prefix}{index:05}"))
+                    .collect::<Vec<_>>()
+            );
+            assert!(names.to_string().ends_with(" and 9992 more"));
+        }
+        assert!(reason
+            .to_string()
+            .contains("expected directory with 20000 files and 10000 directories"));
+    }
+
+    #[test]
+    fn raw_child_components_are_sanitized_before_diagnostic_paths_are_built() {
+        const SECRET: &str = "SENTINEL-RAW-KEY";
+        for name in [
+            String::new(),
+            ".".into(),
+            "..".into(),
+            format!("../{SECRET}"),
+            format!("safe/{SECRET}"),
+            format!("safe\\{SECRET}"),
+            format!("\0{SECRET}"),
+            format!("\n{SECRET}"),
+            format!("\u{1b}{SECRET}"),
+            format!("{}{SECRET}", "x".repeat(256)),
+        ] {
+            let raw = VfsSnapshot::dir([(name.clone(), VfsSnapshot::empty_file())]);
+            let empty = VfsSnapshot::empty_dir();
+            for (before, after) in [(&raw, &empty), (&empty, &raw)] {
+                let message = SnapshotMismatch::between(Some(before), Some(after)).to_string();
+                assert!(message.contains("\"<invalid>\""), "{}", message);
+                assert!(!message.contains(SECRET), "{}", message);
+            }
+            let before = VfsSnapshot::dir([(
+                name.clone(),
+                VfsSnapshot::dir([("leaf", VfsSnapshot::file("old"))]),
+            )]);
+            let after =
+                VfsSnapshot::dir([(name, VfsSnapshot::dir([("leaf", VfsSnapshot::file("new"))]))]);
+            let message = SnapshotMismatch::between(Some(&before), Some(&after)).to_string();
+            assert!(
+                message.contains("changed \"<invalid>/leaf\""),
+                "{}",
+                message
+            );
+            assert!(!message.contains(SECRET), "{}", message);
+        }
+    }
+
+    #[test]
+    fn deep_diagnostic_paths_have_a_fixed_display_bound() {
+        let mut before = VfsSnapshot::file("old");
+        let mut after = VfsSnapshot::file("new");
+        for _ in 0..64 {
+            let name = "é\"".repeat(80);
+            before = VfsSnapshot::dir([(name.clone(), before)]);
+            after = VfsSnapshot::dir([(name, after)]);
+        }
+        let SnapshotMismatch::Tree { changed, .. } =
+            SnapshotMismatch::between(Some(&before), Some(&after))
+        else {
+            panic!("Expected a changed leaf.");
+        };
+        assert!(changed.to_string().len() <= 1024);
+        assert!(changed.to_string().ends_with("...\""));
+    }
+
+    #[test]
+    fn valid_child_names_remain_quoted_and_escaped() {
+        let name = "quote\" apostrophe' café";
+        let tree = VfsSnapshot::dir([(name, VfsSnapshot::empty_file())]);
+        let message =
+            SnapshotMismatch::between(Some(&VfsSnapshot::empty_dir()), Some(&tree)).to_string();
+        assert!(message.contains(&format!("added {name:?};")), "{}", message);
     }
 
     #[test]

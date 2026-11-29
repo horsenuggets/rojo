@@ -210,18 +210,17 @@ fn kind(metadata: Option<Metadata>) -> EntrySummary {
 
 // Both listings are sorted, so large directories stay cheap to compare on refusal.
 fn names(paths: &[PathBuf], others: &[PathBuf]) -> NameList {
-    NameList(
-        paths
-            .iter()
-            .filter(|path| others.binary_search(path).is_err())
-            .map(|path| {
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect(),
-    )
+    let mut names = NameList::default();
+    for path in paths
+        .iter()
+        .filter(|path| others.binary_search(path).is_err())
+    {
+        names.record(|| {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            crate::mismatch::diagnostic_path([name.to_str().unwrap_or("")])
+        });
+    }
+    names
 }
 
 fn merge<T: PartialEq>(target: &mut Option<T>, value: Option<T>) -> bool {
@@ -817,6 +816,70 @@ mod tests {
             "Filesystem observation changed at \"root/a\" (canonical path changed; expected \
              present, found absent).",
         );
+    }
+
+    #[test]
+    fn large_listing_refusals_bound_retained_names_and_report_exact_counts() {
+        let paths = (0..10_000)
+            .map(|index| Path::new("root").join(format!("child{index:05}")))
+            .collect::<Vec<_>>();
+        let names = names(&paths, &[]);
+        assert_eq!(names.samples().len(), 8);
+        assert_eq!(names.total(), 10_000);
+        assert_eq!(
+            names.samples(),
+            (0..8)
+                .map(|index| format!("child{index:05}"))
+                .collect::<Vec<_>>()
+        );
+        assert!(names.to_string().ends_with(" and 9992 more"));
+        let tree = VfsSnapshot::dir(
+            (0..10_000).map(|index| (format!("old{index:05}"), VfsSnapshot::empty_file())),
+        );
+        let (mut backend, vfs) = observed(tree, |vfs| {
+            vfs.read_dir("root").unwrap();
+        });
+        let observation = vfs.finish_observation().unwrap();
+        for index in 0..10_000 {
+            backend
+                .remove_file(&Path::new("root").join(format!("old{index:05}")))
+                .unwrap();
+            backend
+                .write(&Path::new("root").join(format!("new{index:05}")), b"")
+                .unwrap();
+        }
+        let error = observation.validate(&vfs).unwrap_err();
+        let list = |prefix: &str| {
+            (0..8)
+                .map(|index| format!("\"{prefix}{index:05}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        assert_refusal(
+            error,
+            io::ErrorKind::WouldBlock,
+            &format!(
+                "Filesystem observation changed at \"root\" (directory listing changed; added \
+                 {} and 9992 more; missing {} and 9992 more; expected 10000 entries, found \
+                 10000 entries).",
+                list("new"),
+                list("old")
+            ),
+        );
+    }
+
+    #[test]
+    fn listing_diagnostics_bound_oversized_names_and_keep_valid_escaping() {
+        let name = "quote\" café";
+        let paths = [
+            Path::new("root").join(name),
+            Path::new("root").join(format!("{}SENTINEL-RAW-KEY", "x".repeat(4096))),
+        ];
+        let names = names(&paths, &[]);
+        assert_eq!(names.samples(), [name, "<invalid>"]);
+        assert_eq!(names.total(), 2);
+        assert_eq!(names.to_string(), format!("{name:?}, \"<invalid>\""));
+        assert!(!names.to_string().contains("SENTINEL"));
     }
 
     #[test]
