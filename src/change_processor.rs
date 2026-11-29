@@ -13943,14 +13943,32 @@ mod tests {
                 for rename in [false, true] {
                     // Exercise unchanged parents, directories, and script promotion.
                     for target in ["Left", "Right", "Right/Target"] {
+                        let case = format!("{source} -> {destination}/{target}, rename {rename}");
+                        let started = std::time::Instant::now();
+                        let stage = |name: &str| {
+                            use std::io::Write as _;
+
+                            // Bypass test capture so a blocked case retains its last stage.
+                            let _ = writeln!(
+                                std::io::stderr().lock(),
+                                "[ownership matrix] installed {installed}, {case}, {name}, elapsed {:?}.",
+                                started.elapsed()
+                            );
+                        };
+                        stage("TempDir creation begin");
                         let temp = tempfile::tempdir().unwrap();
+                        stage("TempDir creation end");
+                        stage("Fixture creation begin");
                         let job = package_relocation_job(temp.path(), installed);
+                        stage("Fixture creation end");
                         let id = find(&job, &[source, "Left", "Code"]);
                         let destination_path: Vec<_> = std::iter::once(destination)
                             .chain(target.split('/'))
                             .collect();
                         let parent = find(&job, &destination_path);
+                        stage("Snapshot begin");
                         let before = job.vfs.snapshot_tree(temp.path()).unwrap();
+                        stage("Snapshot end");
                         let patch = PatchSet {
                             updated_instances: vec![PatchUpdate {
                                 changed_name: rename.then(|| "Renamed".into()),
@@ -13959,8 +13977,10 @@ mod tests {
                             }],
                             ..PatchSet::new()
                         };
+                        stage("studio_write begin");
                         let (accepted, conflicts, errors) = studio_write(&job, patch);
-                        let case = format!("{source} -> {destination}/{target}, rename {rename}");
+                        stage("studio_write end");
+                        stage("Assertions begin");
                         assert_eq!(conflicts, PatchSet::new(), "{case}");
                         if source != destination {
                             assert!(accepted.updated_instances.is_empty(), "{case}");
@@ -13988,6 +14008,13 @@ mod tests {
                             path.push(if rename { "Renamed" } else { "Code" });
                             assert_eq!(find(&job, &path), id, "{case}");
                         }
+                        stage("Assertions end");
+                        stage("Job drop begin");
+                        drop(job);
+                        stage("Job drop end");
+                        stage("TempDir drop begin");
+                        drop(temp);
+                        stage("TempDir drop end");
                     }
                 }
             }
