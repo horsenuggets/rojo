@@ -49,7 +49,8 @@ Making a new release? Simply add the new header with the version and date undern
 * Preserved captured script GUIDs, unknown-default empty values, typed unset Content,
   and explicit null references without letting stale target attributes restore them.
   Script Sources remain editable files, and marker-only reference updates still resolve.
-  Explicit clears also cancel earlier target rewrites queued in the same patch batch.
+  Explicit clears also cancel earlier target rewrites queued in the same patch batch
+  without reordering unrelated reference updates.
   Reference exclusions also protect captured nulls and existing project overrides.
 * Added directory `childOrder` metadata using physical filenames and inline child indexes,
   preserving captured sibling order through export and rebuild, including mounted roots.
