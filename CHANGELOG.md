@@ -31,6 +31,9 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Identified refused Studio-upload chunks by escaped tag, exact tag bytes, chunk index,
+  and decoded length without disclosing payloads or weakening preservation checks.
+
 ## `7.7.1-horse.2.16`
 
 * Refused inline-child materialization into ignored paths or trees before rewriting its

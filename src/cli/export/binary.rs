@@ -534,7 +534,7 @@ fn asset_content_maps(reader: &mut Reader<'_>, count: usize, xml: bool) -> anyho
 /// Other known types keep their existing upload behavior; maps use the bounded gate.
 pub(crate) fn ensure_upload_safe(bytes: &[u8]) -> anyhow::Result<()> {
     let model = Model::parse(bytes)?;
-    for chunk in &model.chunks {
+    for (chunk_index, chunk) in model.chunks.iter().enumerate() {
         match &chunk.name {
             b"PROP" => {
                 let (id, name, tag, mut reader) = property_header(&chunk.data)?;
@@ -552,7 +552,13 @@ pub(crate) fn ensure_upload_safe(bytes: &[u8]) -> anyhow::Result<()> {
                 }
             }
             b"INST" | b"PRNT" | b"SSTR" | b"END\0" => {}
-            _ => bail!("Typed upload cannot preserve an unsupported native chunk."),
+            _ => bail!(
+                "Typed upload cannot preserve native chunk {:?} (tag bytes {:02x?}, index {}, decoded length {}).",
+                String::from_utf8_lossy(&chunk.name),
+                chunk.name,
+                chunk_index,
+                chunk.data.len()
+            ),
         }
     }
     Ok(())
@@ -1604,6 +1610,44 @@ mod tests {
             None,
         )?
         .dom)
+    }
+
+    #[test]
+    fn upload_refusals_identify_exact_chunk_tags_without_exposing_payloads() {
+        let original = fixture(Scope::Model).model_contents;
+        ensure_upload_safe(&original).unwrap();
+        for tag in [*b"META", *b"FUTR", [0xff, b'\n', 0x1b, 0]] {
+            let bytes = inject(&original, &tag, b"private payload");
+            let model = Model::parse(&bytes).unwrap();
+            let index = model
+                .chunks
+                .iter()
+                .position(|chunk| chunk.name == tag)
+                .unwrap();
+            let error = ensure_upload_safe(&bytes).unwrap_err().to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "Typed upload cannot preserve native chunk {:?} (tag bytes {:02x?}, index {}, decoded length 15).",
+                    String::from_utf8_lossy(&tag),
+                    tag,
+                    index
+                )
+            );
+            assert!(!error.contains("private payload"));
+            assert!(!error.chars().any(char::is_control));
+        }
+    }
+
+    #[test]
+    fn studio_upload_preserves_unsupported_chunk_diagnostics_in_error_context() {
+        let capture = terrain_capture(Scope::Model, &[0]);
+        let bytes = inject(&capture.model_contents, b"FUTR", b"private payload");
+        let error = format!("{:#}", upload_terrain(&bytes).unwrap_err());
+        assert!(error.contains("Cannot preserve the serialized place from Studio"));
+        assert!(error.contains("native chunk \"FUTR\""));
+        assert!(error.contains("tag bytes [46, 55, 54, 52]"));
+        assert!(!error.contains("private payload"));
     }
 
     #[test]
