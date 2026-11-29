@@ -106,19 +106,35 @@ impl SyncbackCommand {
             "Finished opening project in {:0.02}s",
             project_start_timer.elapsed().as_secs_f32()
         );
-        // Refuse before waiting on Studio, which can take a while.
+        let input_path = self.input.as_deref().map(resolve_path).transpose()?;
+        // Resolve the local input before decoding, and retain this identity rather than
+        // rebuilding protection from files planning might later generate or reread.
+        let input_identity = if self.plan.is_some() {
+            input_path
+                .as_deref()
+                .map(fs_err::canonicalize)
+                .transpose()?
+        } else {
+            None
+        };
+        // Refuse before decoding or waiting on Studio, which can take a while.
         let plan_output = self
             .plan
             .as_deref()
             .map(|path| PlanOutput::acquire(path, session_old.root_project().folder_location()))
             .transpose()?;
+        if let Some(output) = &plan_output {
+            output.validate_inputs(
+                input_path.as_deref().zip(input_identity.as_deref()),
+                session_old.document_baseline(),
+            )?;
+        }
 
         let dom_start_timer = Instant::now();
-        let dom_new = match &self.input {
-            Some(input) => {
-                let path_new = resolve_path(input)?;
-                let input_kind = FileKind::from_path(&path_new).context(UNKNOWN_INPUT_KIND_ERR)?;
-                read_dom(&path_new, input_kind)?
+        let dom_new = match input_path.as_deref() {
+            Some(path_new) => {
+                let input_kind = FileKind::from_path(path_new).context(UNKNOWN_INPUT_KIND_ERR)?;
+                read_dom(path_new, input_kind)?
             }
             None => self.receive_from_studio(&session_old, global.color.into())?,
         };
@@ -166,8 +182,12 @@ impl SyncbackCommand {
 
         if let Some(output) = &plan_output {
             let preview = snapshot.preview_document_write(base_path, session_old.vfs())?;
-            let plan = SyncbackPlan::new(&preview)?;
-            output.write(&plan.to_json()?)?;
+            let plan = SyncbackPlan::new(&preview)?.to_json()?;
+            output.validate_inputs(
+                input_path.as_deref().zip(input_identity.as_deref()),
+                session_old.document_baseline(),
+            )?;
+            output.write(&plan)?;
             eprintln!(
                 "Wrote the syncback plan to \"{}\" without changing the project.",
                 output.path().display()
