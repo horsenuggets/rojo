@@ -47,6 +47,9 @@ Making a new release? Simply add the new header with the version and date undern
   a real syncback and writes a deterministic JSON plan of added, removed and replaced
   paths and byte lengths to a file outside the project without writing anything else. It
   refuses pending `.rojo` recovery state instead of recovering.
+* Prevented plan output from replacing the local input or initially read external project
+  files, including path aliases, while allowing distinct hard-link output entries. Restored
+  plan-versus-write coverage for the successful old-middleware fixture.
 * Made relocation, filesystem observation and persistence refusals name the check that
   failed, such as changed bytes, added or missing children, wrong kinds, leftover journal
   entries, contradicting markers or missing evidence. Reasons summarize only entry kinds,

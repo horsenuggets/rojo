@@ -390,6 +390,23 @@ impl VfsObservation {
             .ok_or_else(|| unobserved(path, Missing::Kind))
     }
 
+    /// Iterate the entry and canonical paths of files whose bytes were read in this
+    /// observation, without exposing contents or performing backend I/O. Shallow
+    /// listings, metadata-only reads and later backend changes add no read files.
+    pub fn read_file_paths(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.bytes.is_some())
+            .map(|(path, entry)| {
+                let canonical = entry
+                    .canonical
+                    .as_ref()
+                    .and_then(|path| path.as_deref())
+                    .expect("Read files have captured canonical paths.");
+                (path.as_path(), canonical)
+            })
+    }
+
     /// Return the canonical path recorded when an observed entry was read.
     pub fn canonical_path(&self, path: &Path) -> io::Result<PathBuf> {
         self.entries
@@ -954,6 +971,36 @@ mod tests {
             io::ErrorKind::InvalidInput,
             "Insufficient filesystem evidence for \"root\" (entry kind was not recorded).",
         );
+    }
+
+    #[test]
+    fn read_file_paths_use_only_sealed_reads_without_backend_io_or_contents() {
+        let (mut backend, vfs) = observed(
+            VfsSnapshot::dir([
+                ("read", VfsSnapshot::file("private payload")),
+                ("listed", VfsSnapshot::file("unread payload")),
+                ("metadata", VfsSnapshot::empty_file()),
+            ]),
+            |vfs| {
+                vfs.read_dir("root").unwrap().for_each(drop);
+                vfs.metadata("root/metadata").unwrap();
+                vfs.canonicalize("root/listed").unwrap();
+                vfs.read("root/read").unwrap();
+                assert!(!vfs.exists("root/missing").unwrap());
+            },
+        );
+        let observation = vfs.finish_observation().unwrap();
+        backend.remove_file(Path::new("root/read")).unwrap();
+        backend.write(Path::new("root/later"), b"later").unwrap();
+        drop(vfs);
+        drop(backend);
+        // The API borrows paths only, even after its entire backend has gone away.
+        for _ in 0..2 {
+            assert_eq!(
+                observation.read_file_paths().collect::<Vec<_>>(),
+                [(Path::new("root/read"), Path::new("root/read"))]
+            );
+        }
     }
 
     #[test]
