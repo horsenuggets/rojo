@@ -190,6 +190,57 @@ fn execute_prepared(fs: &mut VfsLock<'_>, journal_dir: &Path, journal: &Journal)
     Ok(())
 }
 
+/// A document transaction can have staged the root project itself. Its validated
+/// journal supplies only the bootstrap parser input; recovery revalidates it under
+/// the normal transaction locks before restoring anything.
+pub(crate) fn document_project_preimage(vfs: &Vfs, project: &Path) -> io::Result<Option<Vec<u8>>> {
+    let root = project.parent().ok_or_else(|| conflict(project))?;
+    let cache = root.join(".rojo/relocations");
+    let Some(entries) = vfs.read_dir(&cache).with_not_found()? else {
+        return Ok(None);
+    };
+    require_canonical_parent(&mut vfs.lock(), &cache.join("probe"))?;
+    let mut found = None;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Some(bytes) = vfs
+            .read(entry.path().join("intent.json"))
+            .with_not_found()?
+        else {
+            continue;
+        };
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if value.get("kind").and_then(serde_json::Value::as_str) != Some("document") {
+            continue;
+        }
+        let journal: ReplacementJournal =
+            serde_json::from_value(value).map_err(io::Error::other)?;
+        let mut fs = vfs.lock();
+        validate_replacements(&fs, entry.path(), &journal)?;
+        validate_document_ownership(&mut fs, entry.path(), &journal)?;
+        if let Some(VfsSnapshot::File { contents }) = journal
+            .entries
+            .iter()
+            .find(|entry| entry.path == project)
+            .and_then(|entry| entry.expected.as_ref())
+        {
+            if found.is_some() {
+                return Err(conflict(project));
+            }
+            found = Some(contents.clone());
+        }
+    }
+    Ok(found)
+}
+
 /// The files an unfinished script rename journal would write outside its project
 /// folder, or an empty list. Only the process that wrote such a journal can vouch for
 /// that authority, so startup recovery refuses these instead of trusting a journal that
@@ -235,7 +286,10 @@ pub fn recover(vfs: &Vfs, journal_dir: &Path) -> io::Result<Recovery> {
     require_canonical_parent(&mut vfs.lock(), &journal_dir.join("intent.json"))?;
     let bytes = read_file(&vfs.lock(), &journal_dir.join("intent.json"))?;
     let intent: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if intent.get("kind").and_then(serde_json::Value::as_str) == Some("replacement") {
+    if matches!(
+        intent.get("kind").and_then(serde_json::Value::as_str),
+        Some("replacement" | "document")
+    ) {
         let journal: ReplacementJournal =
             serde_json::from_value(intent).map_err(io::Error::other)?;
         if let Some(ownership) = &journal.ownership {
@@ -250,7 +304,7 @@ pub fn recover(vfs: &Vfs, journal_dir: &Path) -> io::Result<Recovery> {
                     return Err(recovery_refused(journal_dir, &reason));
                 }
             }
-        } else if journal.script.is_none() {
+        } else if journal.script.is_none() && journal.kind != "document" {
             return Err(recovery_refused(
                 journal_dir,
                 "Legacy package journal has no durable ownership evidence",
@@ -304,7 +358,10 @@ pub fn recover(vfs: &Vfs, journal_dir: &Path) -> io::Result<Recovery> {
 fn recover_locked(fs: &mut VfsLock<'_>, journal_dir: &Path) -> io::Result<Recovery> {
     let bytes = read_file(fs, &journal_dir.join("intent.json"))?;
     let intent: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if intent.get("kind").and_then(serde_json::Value::as_str) == Some("replacement") {
+    if matches!(
+        intent.get("kind").and_then(serde_json::Value::as_str),
+        Some("replacement" | "document")
+    ) {
         let journal: ReplacementJournal =
             serde_json::from_value(intent).map_err(io::Error::other)?;
         return recover_replacement(fs, journal_dir, &journal);
@@ -756,6 +813,8 @@ struct ReplacementJournal {
     #[serde(default)]
     ownership: Option<ReplacementOwnership>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    document_project: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     script: Option<ScriptReplacementEvidence>,
 }
 
@@ -988,11 +1047,81 @@ fn validate_script_project_guards(
     Ok(())
 }
 
+fn validate_document_ownership(
+    fs: &mut VfsLock<'_>,
+    directory: &Path,
+    journal: &ReplacementJournal,
+) -> io::Result<()> {
+    let root = directory
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .ok_or_else(|| conflict(directory))?;
+    if directory.parent() != Some(root.join(".rojo/relocations").as_path())
+        || journal.script.is_some()
+    {
+        return Err(conflict(directory));
+    }
+    let project_path = journal
+        .document_project
+        .as_ref()
+        .ok_or_else(|| conflict(root))?;
+    if project_path.parent() != Some(root) || !crate::Project::is_project_file(project_path) {
+        return Err(conflict(project_path));
+    }
+    let project = journal
+        .entries
+        .iter()
+        .find(|entry| entry.path == *project_path)
+        .ok_or_else(|| conflict(project_path))?;
+    let read_project = |snapshot: &Option<VfsSnapshot>| -> io::Result<crate::Project> {
+        let Some(VfsSnapshot::File { contents }) = snapshot else {
+            return Err(conflict(&project.path));
+        };
+        crate::json::from_slice(contents).map_err(|_| conflict(&project.path))
+    };
+    read_project(&project.expected)?;
+    read_project(&project.desired)?;
+    for entry in &journal.entries {
+        if !entry.path.starts_with(root)
+            || entry.path == root
+            || entry.path.starts_with(root.join(".rojo"))
+            || entry.path.starts_with(root.join(".git"))
+        {
+            return Err(conflict(&entry.path));
+        }
+        require_canonical_parent(fs, &entry.path)?;
+    }
+    if let Some(ownership) = &journal.ownership {
+        validate_ownership_evidence(fs, directory, ownership)?;
+        if ownership.policy.root != root {
+            return Err(conflict(root));
+        }
+    } else {
+        for ancestor in root.ancestors() {
+            if fs
+                .metadata(ancestor.join("wally.toml"))
+                .with_not_found()?
+                .is_some()
+            {
+                return Err(recovery_refused(
+                    directory,
+                    "Package ownership appeared during document syncback",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_replacement_ownership(
     fs: &mut VfsLock<'_>,
     directory: &Path,
     journal: &ReplacementJournal,
 ) -> io::Result<()> {
+    if journal.kind == "document" {
+        return validate_document_ownership(fs, directory, journal);
+    }
     if let Some(script) = &journal.script {
         let root = script
             .project
@@ -1225,7 +1354,10 @@ fn validate_replacements(
     directory: &Path,
     journal: &ReplacementJournal,
 ) -> io::Result<()> {
-    if journal.version != JOURNAL_VERSION || journal.kind != "replacement" {
+    if journal.version != JOURNAL_VERSION
+        || !matches!(journal.kind.as_str(), "replacement" | "document")
+        || (journal.kind == "document") != journal.document_project.is_some()
+    {
         return Err(io::Error::other("Unknown replacement journal"));
     }
     for (index, entry) in journal.entries.iter().enumerate() {
@@ -1260,6 +1392,31 @@ pub(crate) fn execute_replacements(
         kind: "replacement".into(),
         entries,
         ownership: Some(ReplacementOwnership::capture(vfs, directory)?),
+        document_project: None,
+        script: None,
+    };
+    execute_replacement_journal(vfs, directory, journal, &Default::default())
+}
+
+pub(crate) fn execute_document_replacements(
+    vfs: &Vfs,
+    directory: &Path,
+    project: &Path,
+    entries: Vec<Replacement>,
+) -> io::Result<()> {
+    let has_packages = directory.ancestors().skip(1).any(|ancestor| {
+        vfs.metadata(ancestor.join("wally.toml"))
+            .with_not_found()
+            .is_ok_and(|value| value.is_some())
+    });
+    let journal = ReplacementJournal {
+        version: JOURNAL_VERSION,
+        kind: "document".into(),
+        entries,
+        ownership: has_packages
+            .then(|| ReplacementOwnership::capture(vfs, directory))
+            .transpose()?,
+        document_project: Some(project.to_owned()),
         script: None,
     };
     execute_replacement_journal(vfs, directory, journal, &Default::default())
@@ -1327,6 +1484,7 @@ pub(crate) fn execute_script_replacements_guarded(
         ownership: has_packages
             .then(|| ReplacementOwnership::capture(vfs, directory))
             .transpose()?,
+        document_project: None,
         script: Some(ScriptReplacementEvidence {
             project: project.file_location.clone(),
             expected: VfsSnapshot::file(root_expected.clone()),
@@ -1484,6 +1642,32 @@ fn recover_replacement(
         fs.sync_path(&directory.join("rollback"))?;
         fs.sync_path(directory)?;
         return Ok(Recovery::RolledBack);
+    }
+    // Refuse every known destination conflict before any rollback transfer. Retain
+    // mutation-time checks below because these reads are not a filesystem CAS.
+    for (index, entry) in journal.entries.iter().enumerate() {
+        let staged = fs
+            .snapshot_tree(&stage(directory, index))
+            .with_not_found()?;
+        let at_source = fs.snapshot_tree(&entry.path).with_not_found()?;
+        let output_present = fs
+            .snapshot_tree(&directory.join(format!("output-{index}")))
+            .with_not_found()?
+            .is_some();
+        let reclaimed_present = fs
+            .snapshot_tree(&directory.join(format!("reclaimed-{index}")))
+            .with_not_found()?
+            .is_some();
+        if staged.is_some() || entry.expected.is_none() {
+            // An installed postimage is reclaimed below, vacating the real destination.
+            if at_source.is_some()
+                && (reclaimed_present || output_present || at_source != entry.desired)
+            {
+                return Err(conflict(&entry.path));
+            }
+        } else if at_source != entry.expected {
+            return Err(conflict(&entry.path));
+        }
     }
     for (index, entry) in journal.entries.iter().enumerate().rev() {
         let backup = stage(directory, index);
@@ -1926,6 +2110,7 @@ mod tests {
                 })
                 .collect(),
             ownership: None,
+            document_project: None,
             script: Some(ScriptReplacementEvidence {
                 project: guards[0].0.clone(),
                 expected: VfsSnapshot::file(guards[0].1.clone().unwrap()),
@@ -2198,6 +2383,7 @@ mod tests {
                 },
             ],
             ownership: None,
+            document_project: None,
             script: Some(ScriptReplacementEvidence {
                 expected: VfsSnapshot::file(ownership.declarations[&project].clone().unwrap()),
                 project,
@@ -2576,6 +2762,7 @@ mod tests {
                 desired: None,
             }],
             ownership: None,
+            document_project: None,
             script: None,
         };
         let memory = Vfs::new(InMemoryFs::new());
@@ -3313,6 +3500,387 @@ mod tests {
     }
 
     #[test]
+    fn native_document_transactions_recover_project_and_sources_together_after_restart() {
+        for (committed, concurrent, missing_project) in [
+            (true, false, false),
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            // Journals record the session's VFS spelling, which never carries the
+            // Windows `\\?\` prefix that `std::fs::canonicalize` adds. A mismatched
+            // spelling is a foreign journal and correctly refuses recovery.
+            let root = dunce::canonicalize(temp.path()).unwrap();
+            let fs = Vfs::new(StdBackend::new().unwrap());
+            fs.set_watch_enabled(false);
+            fs.create_dir_all(root.join("src")).unwrap();
+            fs.create_dir_all(root.join(".rojo/relocations")).unwrap();
+            let project = root.join("test.project.json");
+            let source = root.join("src/Code.luau");
+            let before = br#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#;
+            let after = br#"{"name":"Test","servePort":34567,"tree":{"$className":"Folder","$path":"src"}}"#;
+            fs.write(&project, before).unwrap();
+            fs.write(&source, "return 1").unwrap();
+            let directory = root.join(".rojo/relocations/document-batch");
+            execute_document_replacements(
+                &fs,
+                &directory,
+                &project,
+                vec![
+                    Replacement {
+                        path: project.clone(),
+                        expected: Some(VfsSnapshot::file(before)),
+                        desired: Some(VfsSnapshot::file(after)),
+                    },
+                    Replacement {
+                        path: source.clone(),
+                        expected: Some(VfsSnapshot::file("return 1")),
+                        desired: Some(VfsSnapshot::file("return 2")),
+                    },
+                ],
+            )
+            .unwrap();
+            if !committed {
+                fs.remove_file(directory.join("commit")).unwrap();
+            }
+            if missing_project {
+                fs.remove_file(&project).unwrap();
+            }
+            if concurrent {
+                fs.write(&source, "return 'editor'").unwrap();
+            }
+            let evidence = fs.snapshot_tree(&directory).unwrap();
+            let restarted = Vfs::new(StdBackend::new().unwrap());
+            restarted.set_watch_enabled(false);
+            let result = crate::serve_session::ServeSession::new(restarted, &project);
+            if concurrent {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(&project).unwrap(), after);
+                assert_eq!(std::fs::read(&source).unwrap(), b"return 'editor'");
+                assert_eq!(fs.snapshot_tree(&directory).unwrap(), evidence);
+            } else {
+                let session = result.unwrap();
+                assert_eq!(session.root_project().serve_port.is_some(), committed);
+                assert_eq!(
+                    std::fs::read(&project).unwrap(),
+                    if committed {
+                        after.as_slice()
+                    } else {
+                        before.as_slice()
+                    }
+                );
+                assert_eq!(
+                    std::fs::read(&source).unwrap(),
+                    if committed { b"return 2" } else { b"return 1" }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_document_rollback_preflights_all_destinations_before_restoring_any_entry() {
+        for committed in [false, true] {
+            for project_first in [false, true] {
+                for source_directory in [false, true] {
+                    for edited in ["none", "project", "source"] {
+                        let temp = tempfile::tempdir().unwrap();
+                        let root = temp.path().canonicalize().unwrap();
+                        let fs = Vfs::new(StdBackend::new().unwrap());
+                        fs.set_watch_enabled(false);
+                        fs.create_dir_all(root.join("src")).unwrap();
+                        fs.create_dir_all(root.join(".rojo/relocations")).unwrap();
+                        let project = root.join("test.project.json");
+                        let source = root.join(if source_directory {
+                            "src/Tree"
+                        } else {
+                            "src/Code.luau"
+                        });
+                        let before =
+                            br#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#;
+                        let after = br#"{"name":"Test","servePort":34567,"tree":{"$className":"Folder","$path":"src"}}"#;
+                        let editor = br#"{"name":"Editor","servePort":34567,"tree":{"$className":"Folder","$path":"src"}}"#;
+                        let source_snapshot = |contents| {
+                            let file = VfsSnapshot::file(contents);
+                            if source_directory {
+                                VfsSnapshot::dir([("Code.luau", file)])
+                            } else {
+                                file
+                            }
+                        };
+                        let mut entries = vec![
+                            Replacement {
+                                path: project.clone(),
+                                expected: Some(VfsSnapshot::file(before)),
+                                desired: Some(VfsSnapshot::file(after)),
+                            },
+                            Replacement {
+                                path: source.clone(),
+                                expected: Some(source_snapshot("return 1")),
+                                desired: Some(source_snapshot("return 2")),
+                            },
+                        ];
+                        fs.write(&project, before).unwrap();
+                        materialize(
+                            &mut fs.lock(),
+                            &source,
+                            entries[1].expected.as_ref().unwrap(),
+                        )
+                        .unwrap();
+                        if !project_first {
+                            entries.reverse();
+                        }
+                        let directory = root.join(".rojo/relocations/document-batch");
+                        execute_document_replacements(&fs, &directory, &project, entries.clone())
+                            .unwrap();
+                        for entry in &entries {
+                            assert_eq!(
+                                fs.snapshot_tree(&entry.path).unwrap(),
+                                *entry.desired.as_ref().unwrap()
+                            );
+                        }
+                        if !committed {
+                            fs.remove_file(directory.join("commit")).unwrap();
+                        }
+                        match edited {
+                            "project" => fs.write(&project, editor).unwrap(),
+                            "source" => fs
+                                .write(
+                                    if source_directory {
+                                        source.join("Code.luau")
+                                    } else {
+                                        source.clone()
+                                    },
+                                    "return 'editor'",
+                                )
+                                .unwrap(),
+                            _ => {}
+                        }
+                        let restarted = Vfs::new(StdBackend::new().unwrap());
+                        restarted.set_watch_enabled(false);
+                        let project_before = restarted.snapshot_tree(&project).unwrap();
+                        let source_before = restarted.snapshot_tree(&source).unwrap();
+                        let journal_before = restarted.snapshot_tree(&directory).unwrap();
+                        let result = recover(&restarted, &directory);
+                        let observed = Vfs::new(StdBackend::new().unwrap());
+                        observed.set_watch_enabled(false);
+                        let refuses = !committed && edited != "none";
+                        let expected_result = if committed {
+                            Recovery::Committed
+                        } else {
+                            Recovery::RolledBack
+                        };
+                        if refuses {
+                            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                        } else {
+                            assert_eq!(result.unwrap(), expected_result);
+                        }
+                        if committed || refuses {
+                            assert_eq!(observed.snapshot_tree(&project).unwrap(), project_before);
+                            assert_eq!(observed.snapshot_tree(&source).unwrap(), source_before);
+                            assert_eq!(observed.snapshot_tree(&directory).unwrap(), journal_before);
+                        } else {
+                            for entry in &entries {
+                                assert_eq!(
+                                    observed.snapshot_tree(&entry.path).unwrap(),
+                                    *entry.expected.as_ref().unwrap()
+                                );
+                            }
+                        }
+                        // A second fresh VFS must either refuse identically or accept
+                        // the terminal journal without changing any saved bytes.
+                        let recovered = observed.snapshot_tree(&root).unwrap();
+                        let retried = recover(&observed, &directory);
+                        if refuses {
+                            assert_eq!(retried.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                        } else {
+                            assert_eq!(retried.unwrap(), expected_result);
+                        }
+                        let final_fs = Vfs::new(StdBackend::new().unwrap());
+                        final_fs.set_watch_enabled(false);
+                        assert_eq!(final_fs.snapshot_tree(&root).unwrap(), recovered);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_document_rollback_resumes_reclaimed_and_restored_destinations() {
+        for added in [false, true] {
+            for restored in [false, true] {
+                let (fs, _temp, root) = fixture(true);
+                fs.create_dir_all(root.join(".rojo/relocations")).unwrap();
+                let project = root.join("test.project.json");
+                let source = root.join("src/Code.luau");
+                let before = br#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#;
+                let after = br#"{"name":"Test","servePort":34567,"tree":{"$className":"Folder","$path":"src"}}"#;
+                fs.write(&project, before).unwrap();
+                if !added {
+                    fs.write(&source, "return 1").unwrap();
+                }
+                let entries = vec![
+                    Replacement {
+                        path: project.clone(),
+                        expected: Some(VfsSnapshot::file(before)),
+                        desired: Some(VfsSnapshot::file(after)),
+                    },
+                    Replacement {
+                        path: source.clone(),
+                        expected: (!added).then(|| VfsSnapshot::file("return 1")),
+                        desired: Some(VfsSnapshot::file("return 2")),
+                    },
+                ];
+                let directory = root.join(".rojo/relocations/document-batch");
+                execute_document_replacements(&fs, &directory, &project, entries.clone()).unwrap();
+                fs.remove_file(directory.join("commit")).unwrap();
+                {
+                    let mut lock = fs.lock();
+                    transfer(
+                        &mut lock,
+                        &source,
+                        &directory.join("reclaimed-1"),
+                        entries[1].desired.as_ref().unwrap(),
+                    )
+                    .unwrap();
+                    if restored {
+                        if let Some(expected) = &entries[1].expected {
+                            transfer(&mut lock, &stage(&directory, 1), &source, expected).unwrap();
+                        }
+                    }
+                }
+                let restarted = Vfs::new(StdBackend::new().unwrap());
+                restarted.set_watch_enabled(false);
+                assert_eq!(
+                    recover(&restarted, &directory).unwrap(),
+                    Recovery::RolledBack
+                );
+                for entry in &entries {
+                    assert_eq!(
+                        restarted
+                            .snapshot_tree(&entry.path)
+                            .with_not_found()
+                            .unwrap(),
+                        entry.expected
+                    );
+                }
+                // Completed rollback must ignore later legitimate destination edits.
+                restarted.write(&project, after).unwrap();
+                restarted.write(&source, "return 'editor'").unwrap();
+                let before_restart = restarted.snapshot_tree(&root).unwrap();
+                let observed = Vfs::new(StdBackend::new().unwrap());
+                observed.set_watch_enabled(false);
+                assert_eq!(
+                    recover(&observed, &directory).unwrap(),
+                    Recovery::RolledBack
+                );
+                assert_eq!(observed.snapshot_tree(&root).unwrap(), before_restart);
+            }
+        }
+    }
+
+    #[test]
+    fn native_document_transaction_scope_refuses_missing_project_or_external_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let fs = Vfs::new(StdBackend::new().unwrap());
+        fs.set_watch_enabled(false);
+        fs.create_dir_all(root.join(".rojo/relocations")).unwrap();
+        let project = root.join("test.project.json");
+        let before = br#"{"name":"Test","tree":{"$className":"Folder"}}"#;
+        fs.write(&project, before).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().canonicalize().unwrap().join("untouched");
+        fs.write(&target, "untouched").unwrap();
+        for external in [false, true] {
+            let after = if external {
+                br#"{"name":"Test","servePort":34567,"tree":{"$className":"Folder"}}"#.as_slice()
+            } else {
+                before.as_slice()
+            };
+            let mut entries = vec![Replacement {
+                path: project.clone(),
+                expected: Some(VfsSnapshot::file(before)),
+                desired: Some(VfsSnapshot::file(after)),
+            }];
+            if external {
+                entries.push(Replacement {
+                    path: target.clone(),
+                    expected: Some(VfsSnapshot::file("untouched")),
+                    desired: Some(VfsSnapshot::file("changed")),
+                });
+            } else {
+                // The document journal must bind an owning root project even when
+                // the operation leaves that project unchanged.
+                entries[0].path = root.join("state.json");
+                fs.write(&entries[0].path, before).unwrap();
+            }
+            assert!(execute_document_replacements(
+                &fs,
+                &root.join(".rojo/relocations/refused"),
+                &project,
+                entries
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&project).unwrap(), before);
+            assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        }
+    }
+
+    #[test]
+    fn native_document_recovery_refuses_missing_or_out_of_scope_owner_carriers() {
+        for owner in ["missing", "outside", "nested", "unbound", "non-project"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let fs = Vfs::new(StdBackend::new().unwrap());
+            fs.set_watch_enabled(false);
+            fs.create_dir_all(root.join(".rojo/relocations")).unwrap();
+            let project = root.join("selected.project.json");
+            let before = br#"{"name":"Selected","tree":{"$className":"Folder"}}"#;
+            let after = br#"{"name":"Selected","tree":{"$className":"Folder"},"servePort":34567}"#;
+            fs.write(&project, before).unwrap();
+            let directory = root.join(".rojo/relocations/document");
+            execute_document_replacements(
+                &fs,
+                &directory,
+                &project,
+                vec![Replacement {
+                    path: project.clone(),
+                    expected: Some(VfsSnapshot::file(before)),
+                    desired: Some(VfsSnapshot::file(after)),
+                }],
+            )
+            .unwrap();
+            fs.remove_file(directory.join("commit")).unwrap();
+            let intent = directory.join("intent.json");
+            let mut journal: serde_json::Value =
+                serde_json::from_slice(&fs.read(&intent).unwrap()).unwrap();
+            if owner == "missing" {
+                journal.as_object_mut().unwrap().remove("document_project");
+            } else {
+                journal["document_project"] = serde_json::to_value(match owner {
+                    "outside" => root.parent().unwrap().join("outside.project.json"),
+                    "nested" => root.join("nested/selected.project.json"),
+                    "unbound" => root.join("other.project.json"),
+                    "non-project" => root.join("state.json"),
+                    _ => unreachable!(),
+                })
+                .unwrap();
+            }
+            fs.write(&intent, serde_json::to_vec(&journal).unwrap())
+                .unwrap();
+            let evidence = fs.snapshot_tree(&root).unwrap();
+            let restarted = Vfs::new(StdBackend::new().unwrap());
+            restarted.set_watch_enabled(false);
+            assert!(
+                recover(&restarted, &directory).is_err(),
+                "Accepted {owner} owner carrier"
+            );
+            assert_eq!(restarted.snapshot_tree(&root).unwrap(), evidence);
+        }
+    }
+
+    #[test]
     fn startup_preserves_interrupted_package_batch_after_valid_generation_change() {
         let (fs, _temp, root) = fixture(true);
         package_fixture(&fs, &root);
@@ -3522,6 +4090,7 @@ mod tests {
                     version: JOURNAL_VERSION,
                     kind: "replacement".into(),
                     ownership: None,
+                    document_project: None,
                     script: Some(ScriptReplacementEvidence {
                         project: project.clone(),
                         expected: fs.snapshot_tree(&project).unwrap(),
@@ -3766,6 +4335,7 @@ mod tests {
             kind: "replacement".into(),
             entries: entries.clone(),
             ownership: None,
+            document_project: None,
             script: Some(ScriptReplacementEvidence {
                 project: project_path.clone(),
                 expected: VfsSnapshot::file(project_bytes),
@@ -5313,6 +5883,7 @@ mod tests {
                     kind: "replacement".into(),
                     entries,
                     ownership: Some(ReplacementOwnership::capture(&fs, &directory).unwrap()),
+                    document_project: None,
                     script: None,
                 };
                 {

@@ -90,8 +90,49 @@ fn wait_for_info(client: &Client, base: &str, process: &mut KillOnDrop) -> Syncb
     panic!("rojo syncback --from-studio didn't start listening in time");
 }
 
+/// Insert an uncompressed leading META chunk with one entry, as Studio saves it.
+fn with_leading_metadata(bytes: &[u8], key: &str, value: &str) -> Vec<u8> {
+    let mut payload = 1_u32.to_le_bytes().to_vec();
+    for text in [key, value] {
+        payload.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        payload.extend_from_slice(text.as_bytes());
+    }
+    let mut output = bytes[..32].to_vec();
+    output.extend_from_slice(b"META");
+    output.extend_from_slice(&0_u32.to_le_bytes());
+    output.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    output.extend_from_slice(&0_u32.to_le_bytes());
+    output.extend_from_slice(&payload);
+    output.extend_from_slice(&bytes[32..]);
+    output
+}
+
+fn tree_contents(root: &std::path::Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+    walkdir::WalkDir::new(root)
+        .sort_by_file_name()
+        .into_iter()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let contents = entry
+                .file_type()
+                .is_file()
+                .then(|| fs_err::read(entry.path()).unwrap());
+            (entry.path().to_owned(), contents)
+        })
+        .collect()
+}
+
 #[test]
 fn syncback_from_studio_writes_the_uploaded_place() {
+    check_studio_upload(false);
+}
+
+#[test]
+fn syncback_from_studio_skips_generated_document_metadata() {
+    check_studio_upload(true);
+}
+
+fn check_studio_upload(generated_metadata: bool) {
     let dir = tempdir().unwrap();
     let project = dir.path().canonicalize().unwrap().join("project");
     fs_err::create_dir_all(project.join("src/ReplicatedStorage")).unwrap();
@@ -177,7 +218,10 @@ fn syncback_from_studio_writes_the_uploaded_place() {
     // Parts arrive out of order when the plugin uploads them in parallel.
     let retry = start();
     assert!(retry > failed);
-    let (bytes, manifest) = studio_upload();
+    let (mut bytes, manifest) = studio_upload();
+    if generated_metadata {
+        bytes = with_leading_metadata(&bytes, "ExplicitAutoJoints", "true");
+    }
     let parts: Vec<_> = bytes.chunks(bytes.len().div_ceil(3)).collect();
     for (index, part) in parts.iter().enumerate().rev() {
         assert_eq!(post_part(retry, index, part.to_vec()), StatusCode::OK);
@@ -249,7 +293,20 @@ fn syncback_from_studio_writes_the_uploaded_place() {
         .status()
         .unwrap();
     assert!(build.success());
-    let dom = rbx_binary::from_reader(fs_err::read(&built).unwrap().as_slice()).unwrap();
+    let mut built_bytes = fs_err::read(&built).unwrap();
+    // Generated document metadata is internal, so it is never stored in project or meta
+    // files, and Rojo's own builds never emit it.
+    assert_ne!(&built_bytes[32..36], b"META");
+    for (path, contents) in tree_contents(&project) {
+        if let Some(contents) = contents {
+            assert!(
+                !String::from_utf8_lossy(&contents).contains("ExplicitAutoJoints"),
+                "Stored generated metadata in {}",
+                path.display()
+            );
+        }
+    }
+    let dom = rbx_binary::from_reader(built_bytes.as_slice()).unwrap();
     let pointer = dom
         .descendants()
         .find(|inst| inst.name == "Pointer")
@@ -258,4 +315,57 @@ fn syncback_from_studio_writes_the_uploaded_place() {
         panic!("Pointer.Value should be a reference");
     };
     assert_eq!(dom.full_path_of(*value, "."), "Workspace.Target");
+
+    // Local binary inputs keep upstream decoding, which already ignores document
+    // metadata, so a Studio-saved file with the generated entry still syncs back.
+    if generated_metadata {
+        built_bytes = with_leading_metadata(&built_bytes, "ExplicitAutoJoints", "true");
+        fs_err::write(&built, &built_bytes).unwrap();
+    }
+
+    let reexport = Command::new(ROJO_PATH)
+        .args(["--color", "never", "syncback"])
+        .arg(&project)
+        .arg("--input")
+        .arg(&built)
+        .arg("--non-interactive")
+        .output()
+        .unwrap();
+    assert!(
+        reexport.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reexport.stderr)
+    );
+    assert_eq!(
+        fs_err::read_to_string(project.join("default.project.json")).unwrap(),
+        project_file
+    );
+    let rebuilt = dir.path().join("rebuilt.rbxl");
+    let build = Command::new(ROJO_PATH)
+        .args(["--color", "never", "build"])
+        .arg(&project)
+        .arg("--output")
+        .arg(&rebuilt)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let rebuilt_bytes = fs_err::read(&rebuilt).unwrap();
+    assert_ne!(&rebuilt_bytes[32..36], b"META");
+    let dom = rbx_binary::from_reader(rebuilt_bytes.as_slice()).unwrap();
+    let pointer = dom
+        .descendants()
+        .find(|instance| instance.name == "Pointer")
+        .unwrap();
+    let Some(Variant::Ref(target)) = pointer.properties.get(&ustr("Value")) else {
+        panic!("Missing reference")
+    };
+    assert_eq!(dom.full_path_of(*target, "."), "Workspace.Target");
+    assert_eq!(
+        fs_err::read_to_string(project.join("src/ReplicatedStorage/Shared.luau")).unwrap(),
+        "return 1"
+    );
 }

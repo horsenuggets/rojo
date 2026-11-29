@@ -435,6 +435,19 @@ pub(crate) fn execute_replacements(
     })
 }
 
+pub(crate) fn execute_document_replacements(
+    vfs: &memofs::Vfs,
+    journal: &Path,
+    project: &Path,
+    entries: Vec<super::relocation_transaction::Replacement>,
+    baseline: &memofs::VfsObservation,
+) -> std::io::Result<()> {
+    execute_transaction(vfs, journal, || {
+        baseline.validate(vfs)?;
+        super::relocation_transaction::execute_document_replacements(vfs, journal, project, entries)
+    })
+}
+
 pub(crate) fn execute_script_replacements(
     vfs: &memofs::Vfs,
     journal: &Path,

@@ -10,6 +10,8 @@ use rbx_dom_weak::{
 
 use crate::web::export::{CaptureReferenceTarget, CaptureResult, CaptureRoot, Scope};
 
+/// Studio's generated document metadata key. Only the key is matched, never its value.
+const GENERATED_DOCUMENT_METADATA: &str = "ExplicitAutoJoints";
 const MAGIC: &[u8; 14] = b"<roblox!\x89\xff\r\n\x1a\n";
 const HEADER_LEN: usize = 32;
 const MAX_ENCODED_BYTES: usize = 272 * 1024 * 1024;
@@ -532,8 +534,14 @@ fn asset_content_maps(reader: &mut Reader<'_>, count: usize, xml: bool) -> anyho
 /// Upload-only syncback does not pass through the XML export gate. In particular,
 /// never let the decoder's unknown-type skip turn a successful upload into data loss.
 /// Other known types keep their existing upload behavior; maps use the bounded gate.
+///
+/// Studio stamps a generated `ExplicitAutoJoints` entry into the leading META chunk of
+/// nearly every document it saves. It is internal state, not something a developer
+/// would edit, so it is skipped rather than stored. Any other document metadata, and
+/// any META chunk that is not exactly one well-formed leading chunk, is still refused.
 pub(crate) fn ensure_upload_safe(bytes: &[u8]) -> anyhow::Result<()> {
     let model = Model::parse(bytes)?;
+    let mut skipped_metadata = false;
     for (chunk_index, chunk) in model.chunks.iter().enumerate() {
         match &chunk.name {
             b"PROP" => {
@@ -552,6 +560,9 @@ pub(crate) fn ensure_upload_safe(bytes: &[u8]) -> anyhow::Result<()> {
                 }
             }
             b"INST" | b"PRNT" | b"SSTR" | b"END\0" => {}
+            b"META" if chunk_index == 0 && is_generated_document_metadata(&chunk.data) => {
+                skipped_metadata = true;
+            }
             _ => bail!(
                 "Typed upload cannot preserve native chunk {:?} (tag bytes {:02x?}, index {}, decoded length {}).",
                 String::from_utf8_lossy(&chunk.name),
@@ -561,7 +572,37 @@ pub(crate) fn ensure_upload_safe(bytes: &[u8]) -> anyhow::Result<()> {
             ),
         }
     }
+    if skipped_metadata {
+        log::info!("Skipped generated document metadata \"{GENERATED_DOCUMENT_METADATA}\".");
+    }
     Ok(())
+}
+
+/// True only for a well-formed META payload with at least one entry whose keys are all
+/// the generated key. Malformed payloads return false so they keep the payload-free
+/// chunk refusal, and values are never reported.
+fn is_generated_document_metadata(data: &[u8]) -> bool {
+    let parse = || -> anyhow::Result<bool> {
+        let mut reader = Reader::new(data);
+        let count = reader.u32()? as usize;
+        // Each entry needs two u32 lengths. Bound the count before iterating.
+        if count == 0 || count > reader.remaining.len() / 8 {
+            return Ok(false);
+        }
+        for _ in 0..count {
+            if reader.string()? != GENERATED_DOCUMENT_METADATA.as_bytes() {
+                return Ok(false);
+            }
+            // The decoder rejects non-UTF-8 values, so refuse them here with the same
+            // payload-free chunk diagnostic instead of accepting what cannot decode.
+            if std::str::from_utf8(reader.string()?).is_err() {
+                return Ok(false);
+            }
+        }
+        reader.finish()?;
+        Ok(true)
+    };
+    parse().unwrap_or(false)
 }
 
 fn xml_text(bytes: &[u8]) -> anyhow::Result<&str> {
@@ -1610,6 +1651,130 @@ mod tests {
             None,
         )?
         .dom)
+    }
+
+    fn metadata_entries(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut data = Vec::new();
+        write_u32(&mut data, entries.len() as u32);
+        for (key, value) in entries {
+            write_string(&mut data, key).unwrap();
+            write_string(&mut data, value).unwrap();
+        }
+        data
+    }
+
+    #[test]
+    fn upload_skips_only_generated_leading_document_metadata() {
+        let original = fixture(Scope::Model).model_contents;
+        let leading = |payload: &[u8]| {
+            let mut bytes = original[..HEADER_LEN].to_vec();
+            append_chunk(&mut bytes, b"META", payload).unwrap();
+            bytes.extend_from_slice(&original[HEADER_LEN..]);
+            bytes
+        };
+        let generated: &[u8] = b"ExplicitAutoJoints";
+        let mut trailing = metadata_payload();
+        trailing.push(0);
+        let mut truncated = metadata_payload();
+        truncated.pop();
+        let mut overflowing = metadata_payload();
+        overflowing[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        for (payload, accepted) in [
+            (metadata_payload(), true),
+            (metadata_entries(&[(generated, b"secret value")]), true),
+            (metadata_entries(&[(generated, b"")]), true),
+            (
+                metadata_entries(&[(generated, b"true"), (generated, b"second secret")]),
+                true,
+            ),
+            (metadata_entries(&[(generated, b"\xff secret")]), false),
+            (metadata_entries(&[]), false),
+            (metadata_entries(&[(b"SecretKey", b"secret value")]), false),
+            (metadata_entries(&[(b"explicitautojoints", b"true")]), false),
+            (
+                metadata_entries(&[(generated, b"true"), (b"SecretKey", b"secret value")]),
+                false,
+            ),
+            (trailing, false),
+            (truncated, false),
+            (overflowing, false),
+            (Vec::new(), false),
+        ] {
+            let bytes = leading(&payload);
+            let result = ensure_upload_safe(&bytes);
+            assert_eq!(result.is_ok(), accepted, "{payload:?}");
+            if accepted {
+                rbx_binary::from_reader(bytes.as_slice()).unwrap();
+            } else {
+                let error = format!("{:#}", result.unwrap_err());
+                assert_eq!(
+                    error,
+                    format!(
+                        "Typed upload cannot preserve native chunk \"META\" (tag bytes {:02x?}, index 0, decoded length {}).",
+                        b"META",
+                        payload.len()
+                    )
+                );
+                assert!(!error.contains("secret") && !error.contains("Secret"));
+            }
+        }
+
+        // Generated metadata must not hide a duplicate, a misplaced copy, or another chunk.
+        let valid = leading(&metadata_payload());
+        for (bytes, tag) in [
+            (inject(&valid, b"META", &metadata_payload()), *b"META"),
+            (inject(&original, b"META", &metadata_payload()), *b"META"),
+            (inject(&valid, b"FUTR", b"secret"), *b"FUTR"),
+        ] {
+            let index = Model::parse(&bytes)
+                .unwrap()
+                .chunks
+                .iter()
+                .rposition(|chunk| chunk.name == tag)
+                .unwrap();
+            assert_ne!(index, 0);
+            let error = ensure_upload_safe(&bytes).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("index {index},")),
+                "Refused the wrong chunk. {error}"
+            );
+            assert!(!error.contains("secret"));
+        }
+        let mut reserved = valid.clone();
+        reserved[HEADER_LEN + 12] = 1;
+        assert!(ensure_upload_safe(&reserved).is_err());
+        let mut truncated = valid;
+        truncated.pop();
+        assert!(ensure_upload_safe(&truncated).is_err());
+
+        // Studio may compress small chunks too. Both supported codecs must reach the same
+        // decision as an uncompressed chunk, after decoding the payload.
+        let compressed = |payload: &[u8], zstd: bool| {
+            let body = if zstd {
+                zstd::stream::encode_all(payload, 0).unwrap()
+            } else {
+                lz4_flex::block::compress(payload)
+            };
+            let mut bytes = original[..HEADER_LEN].to_vec();
+            bytes.extend_from_slice(b"META");
+            bytes.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend_from_slice(&body);
+            bytes.extend_from_slice(&original[HEADER_LEN..]);
+            bytes
+        };
+        for zstd in [false, true] {
+            let bytes = compressed(&metadata_payload(), zstd);
+            assert!(ensure_upload_safe(&bytes).is_ok(), "zstd {zstd}");
+            rbx_binary::from_reader(bytes.as_slice()).unwrap();
+            let payload = metadata_entries(&[(b"SecretKey", b"secret value")]);
+            let error = ensure_upload_safe(&compressed(&payload, zstd))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("native chunk \"META\""), "{error}");
+            assert!(!error.contains("secret") && !error.contains("Secret"));
+        }
     }
 
     #[test]

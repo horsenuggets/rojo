@@ -18,7 +18,7 @@ use crate::{
     serve_session::ServeSession,
     syncback::{
         from_studio::{inherit_service_properties, studio_services},
-        syncback_loop, FsSnapshot,
+        syncback_document, FsSnapshot,
     },
     web::studio_syncback,
 };
@@ -84,7 +84,7 @@ impl SyncbackCommand {
         vfs.set_watch_enabled(false);
 
         let project_start_timer = Instant::now();
-        let session_old = ServeSession::new(vfs, path_old.clone())?;
+        let session_old = ServeSession::new_for_document(vfs, path_old.clone())?;
         log::debug!(
             "Finished opening project in {:0.02}s",
             project_start_timer.elapsed().as_secs_f32()
@@ -124,11 +124,12 @@ impl SyncbackCommand {
 
         let syncback_timer = Instant::now();
         eprintln!("Beginning syncback...");
-        let snapshot = syncback_loop(
+        let snapshot = syncback_document(
             session_old.vfs(),
             &mut dom_old,
             dom_new,
             session_old.root_project(),
+            session_old.document_baseline(),
         )?;
         log::debug!(
             "Syncback finished in {:.02}s!",

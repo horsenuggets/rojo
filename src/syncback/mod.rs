@@ -1080,6 +1080,25 @@ pub(crate) fn package_source_conflict(vfs: &Vfs, tree: &RojoTree, id: Ref) -> an
     Ok(false)
 }
 
+/// Offline document syncback binds every planned write to the session's initial
+/// filesystem observations. Edits made while the upload or confirmation prompt was
+/// running refuse instead of being overwritten, and nothing is written outside the
+/// guarded transaction.
+pub fn syncback_document(
+    vfs: &Vfs,
+    old_tree: &mut RojoTree,
+    new_tree: WeakDom,
+    project: &Project,
+    baseline: &memofs::VfsObservation,
+) -> anyhow::Result<FsSnapshot> {
+    baseline.validate(vfs)?;
+    let mut snapshot = syncback_loop(vfs, old_tree, new_tree, project)?;
+    validate_write_targets(project, &snapshot)?;
+    baseline.validate(vfs)?;
+    snapshot.guard_document(project, baseline)?;
+    Ok(snapshot)
+}
+
 pub fn syncback_loop(
     vfs: &Vfs,
     old_tree: &mut RojoTree,
