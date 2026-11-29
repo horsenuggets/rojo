@@ -38,7 +38,8 @@ Making a new release? Simply add the new header with the version and date undern
 * Preserved Terrain `AssetContentMap` entries and signed bundle IDs through native and
   tagged JSON exports, equality checks, and persistence hashes. XML exports reject bundle
   references that XML cannot represent. Studio upload decoding rejects unsupported or
-  noncanonical map data instead of silently omitting serialized values.
+  noncanonical map data instead of silently omitting serialized values. Direct dependency
+  pins retain the coherent DOM revision when another workspace consumes `librojo`.
 * Kept large `Int64` values in explicit tagged form and rejected ambiguous numbers outside
   the exact integer range instead of accepting an already rounded value.
 * Preserved native finite numeric values in JSON exports, including tiny offsets and
