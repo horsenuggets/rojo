@@ -12,5 +12,11 @@ expression: default.project.json
             }
         },
         "$path": "src"
-    }
+    },
+    "nativeDocumentMetadata": [
+        [
+            "ExplicitAutoJoints",
+            "true"
+        ]
+    ]
 }

@@ -40,6 +40,14 @@ pub fn snapshot_project(
 ) -> anyhow::Result<Option<InstanceSnapshot>> {
     let project = Project::load_exact(vfs, path, Some(name))
         .with_context(|| format!("File was not a valid Rojo project: {}", path.display()))?;
+    anyhow::ensure!(
+        project.native_document_metadata.is_none()
+            || context
+                .active_projects
+                .as_ref()
+                .is_none_or(|projects| projects.is_empty()),
+        "Native document metadata cannot be imported from a nested project."
+    );
     let project_name = match project.name.as_deref() {
         Some(name) => name,
         None => panic!("Project is missing a name"),
@@ -104,6 +112,7 @@ pub fn snapshot_project(
             // conservative approach of snapshotting the project file if any
             // relevant paths changed.
             snapshot.metadata.instigating_source = Some(path.to_path_buf().into());
+            snapshot.metadata.native_document_metadata = project.native_document_metadata.clone();
 
             // Mark this snapshot (the root node of the project file) as being
             // related to the project file.

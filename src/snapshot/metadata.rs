@@ -71,6 +71,10 @@ pub struct InstanceMetadata {
     /// all non-JSON middleware.
     pub schema: Option<String>,
 
+    /// Server-only document data is never sent as live instance metadata.
+    #[serde(skip)]
+    pub native_document_metadata: Option<crate::NativeDocumentMetadata>,
+
     /// Physical source and emitted source remain distinct across syncback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_transform: Option<SourceTransform>,
@@ -101,6 +105,7 @@ impl InstanceMetadata {
             specified_id: None,
             middleware: None,
             schema: None,
+            native_document_metadata: None,
             source_transform: None,
             installed_paths: Vec::new(),
             package_file_contents: std::collections::BTreeMap::new(),
@@ -187,6 +192,7 @@ impl InstanceMetadata {
             && self.specified_id == other.specified_id
             && self.middleware == other.middleware
             && self.schema == other.schema
+            && self.native_document_metadata == other.native_document_metadata
             && self.installed_paths == other.installed_paths
             && self.eq_import_inputs(other)
     }

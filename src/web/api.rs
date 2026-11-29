@@ -78,6 +78,15 @@ pub async fn call(
     remote_addr: SocketAddr,
     mut request: Request<Body>,
 ) -> Response<Body> {
+    let is_live_write = request.method() == Method::POST && request.uri().path() == "/api/write";
+    if !is_live_write
+        && serve_session
+            .root_project()
+            .native_document_metadata
+            .is_some()
+    {
+        return document_live_refusal();
+    }
     let service = ApiService::new(serve_session, remote_addr);
 
     match (request.method(), request.uri().path()) {
@@ -100,6 +109,16 @@ pub async fn call(
             service.handle_api_read(request).await
         }
         (&Method::GET, path) if path.starts_with("/api/socket/") => {
+            if service
+                .serve_session
+                .tree()
+                .root()
+                .metadata()
+                .native_document_metadata
+                .is_some()
+            {
+                return document_live_refusal();
+            }
             if is_upgrade_request(&request) {
                 service.handle_api_socket(&mut request).await
             } else {
@@ -124,6 +143,13 @@ pub async fn call(
             StatusCode::NOT_FOUND,
         ),
     }
+}
+
+fn document_live_refusal() -> Response<Body> {
+    msgpack(
+        ErrorResponse::bad_request("Live synchronization cannot preserve native document metadata. Use an offline document round trip."),
+        StatusCode::CONFLICT,
+    )
 }
 
 // Keep diagnostics scalar-only. Debug-printing a response leaks script text, values,
@@ -426,6 +452,9 @@ impl ApiService {
     /// Get a summary of information about the server
     async fn handle_api_rojo(&self, request: Request<Body>) -> Response<Body> {
         let tree = self.serve_session.tree();
+        if tree.root().metadata().native_document_metadata.is_some() {
+            return document_live_refusal();
+        }
         let root_instance_id = tree.get_root_id();
         let sync_direction = self.serve_session.sync_direction();
 
@@ -521,6 +550,21 @@ impl ApiService {
                 ),
                 StatusCode::FORBIDDEN,
             );
+        }
+        if self
+            .serve_session
+            .root_project()
+            .native_document_metadata
+            .is_some()
+            || self
+                .serve_session
+                .tree()
+                .root()
+                .metadata()
+                .native_document_metadata
+                .is_some()
+        {
+            return document_live_refusal();
         }
         let session_id = self.serve_session.session_id();
         let tree_mutation_sender = self.serve_session.tree_mutation_sender();
@@ -686,6 +730,9 @@ impl ApiService {
 
         // Writers retain the tree lock until publishing the matching queue revision.
         let tree = self.serve_session.tree();
+        if tree.root().metadata().native_document_metadata.is_some() {
+            return document_live_refusal();
+        }
         let message_cursor = self.serve_session.message_queue().cursor();
 
         let mut instances = HashMap::new();
@@ -738,6 +785,9 @@ impl ApiService {
         let mut response_dom = WeakDom::new(InstanceBuilder::new("Folder"));
 
         let tree = self.serve_session.tree();
+        if tree.root().metadata().native_document_metadata.is_some() {
+            return document_live_refusal();
+        }
         for id in &request.ids {
             if let Some(instance) = tree.get_instance(*id) {
                 let clone = response_dom.insert(
@@ -807,6 +857,9 @@ impl ApiService {
         let mut instance_updates: HashMap<Ref, InstanceUpdate> = HashMap::new();
 
         let tree = self.serve_session.tree();
+        if tree.root().metadata().native_document_metadata.is_some() {
+            return document_live_refusal();
+        }
         for instance in tree.descendants(tree.get_root_id()) {
             for (prop_name, prop_value) in instance.properties() {
                 let Variant::Ref(prop_value) = prop_value else {
@@ -974,6 +1027,34 @@ fn pick_script_path(instance: InstanceWithMeta<'_>) -> Option<PathBuf> {
         .map(|path| path.to_owned())
 }
 
+fn serialize_subscription_messages(
+    session_id: crate::SessionId,
+    tree: &crate::snapshot::RojoTree,
+    cursor: u32,
+    messages: Vec<crate::snapshot::AppliedPatchSet>,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    anyhow::ensure!(
+        tree.root().metadata().native_document_metadata.is_none(),
+        "Live synchronization cannot apply native document metadata changes."
+    );
+    if messages.is_empty() {
+        return Ok(None);
+    }
+    let messages = messages
+        .into_iter()
+        .map(|patch| SubscribeMessage::from_patch_update(tree, patch))
+        .collect();
+    let response = SocketPacket {
+        session_id,
+        packet_type: SocketPacketType::Messages,
+        body: SocketPacketBody::Messages(MessagesPacket {
+            message_cursor: cursor,
+            messages,
+        }),
+    };
+    Ok(Some(serialize_msgpack(response)?))
+}
+
 /// Handle WebSocket connection for streaming subscription messages
 async fn handle_websocket_subscription(
     serve_session: Arc<ServeSession>,
@@ -1013,25 +1094,11 @@ async fn handle_websocket_subscription(
             result = receiver => {
                 match result {
                     Ok((new_cursor, messages)) => {
-                        if !messages.is_empty() {
-                            let msgpack_message = {
-                                let tree = tree_handle.lock().unwrap();
-                                let api_messages = messages
-                                    .into_iter()
-                                    .map(|patch| SubscribeMessage::from_patch_update(&tree, patch))
-                                    .collect();
-
-                                let response = SocketPacket {
-                                    session_id,
-                                    packet_type: SocketPacketType::Messages,
-                                    body: SocketPacketBody::Messages(MessagesPacket {
-                                        message_cursor: new_cursor,
-                                        messages: api_messages,
-                                    }),
-                                };
-
-                                serialize_msgpack(response)?
-                            };
+                        let msgpack_message = {
+                            let tree = tree_handle.lock().unwrap();
+                            serialize_subscription_messages(session_id, &tree, new_cursor, messages)?
+                        };
+                        if let Some(msgpack_message) = msgpack_message {
 
                             log::debug!("Sending batch of messages over WebSocket subscription");
 
@@ -1348,6 +1415,161 @@ mod tests {
         assert!(session.tree_mutation_sender().is_empty());
         drop(sender);
         drop(tree);
+    }
+
+    #[test]
+    fn subscription_serialization_uses_the_same_metadata_checked_tree_revision() {
+        use crate::snapshot::{AppliedPatchSet, InstanceSnapshot, RojoTree};
+        for metadata in [
+            None,
+            Some(crate::NativeDocumentMetadata::try_from(Vec::new()).unwrap()),
+            Some(
+                crate::NativeDocumentMetadata::try_from(vec![["key".into(), "value".into()]])
+                    .unwrap(),
+            ),
+        ] {
+            let mut snapshot = InstanceSnapshot::new().class_name("Folder");
+            snapshot.metadata.native_document_metadata = metadata.clone();
+            let tree = RojoTree::new(snapshot);
+            let session_id = crate::SessionId::new();
+            for has_messages in [false, true] {
+                let messages = if has_messages {
+                    vec![AppliedPatchSet::new()]
+                } else {
+                    Vec::new()
+                };
+                let result = serialize_subscription_messages(session_id, &tree, 7, messages);
+                if metadata.is_some() {
+                    assert!(result.is_err());
+                } else {
+                    let result = result.unwrap();
+                    assert_eq!(result.is_some(), has_messages);
+                    let messages = if has_messages {
+                        vec![AppliedPatchSet::new()]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(
+                        serialize_subscription_messages(session_id, &tree, 7, messages).unwrap(),
+                        result
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn document_metadata_refusal_preserves_direction_admission_and_live_output_guards() {
+        use crate::snapshot::{apply_patch_set, compute_patch_set, InstanceContext};
+        use futures::FutureExt;
+        use memofs::{InMemoryFs, Vfs, VfsSnapshot};
+
+        for direction in [None].into_iter().chain(SyncDirection::ALL.map(Some)) {
+            for dynamic in [false, true] {
+                let path = std::path::Path::new("/project/default.project.json");
+                let mut project =
+                    serde_json::json!({"name":"Document","tree":{"$className":"Folder"}});
+                if !dynamic {
+                    project["nativeDocumentMetadata"] = serde_json::json!([]);
+                }
+                let mut memory = InMemoryFs::new();
+                memory
+                    .load_snapshot(
+                        path,
+                        VfsSnapshot::file(serde_json::to_vec(&project).unwrap()),
+                    )
+                    .unwrap();
+                let vfs = Vfs::new(memory);
+                vfs.set_watch_enabled(false);
+                let session =
+                    Arc::new(ServeSession::new_with_sync_direction(vfs, path, direction).unwrap());
+                if dynamic {
+                    project["nativeDocumentMetadata"] = serde_json::json!([]);
+                    session
+                        .vfs()
+                        .write(path, serde_json::to_vec(&project).unwrap())
+                        .unwrap();
+                    let snapshot =
+                        crate::snapshot_from_vfs(&InstanceContext::default(), session.vfs(), path)
+                            .unwrap();
+                    let mut tree = session.tree();
+                    let root = tree.get_root_id();
+                    let patch = compute_patch_set(snapshot, &tree, root);
+                    apply_patch_set(&mut tree, patch);
+                    assert!(tree.root().metadata().native_document_metadata.is_some());
+                }
+                let held_tree = if !dynamic || direction == Some(SyncDirection::FsToStudio) {
+                    Some(session.tree())
+                } else {
+                    None
+                };
+                let (sender, unread) = Body::channel();
+                let response = call(
+                    session.clone(),
+                    "127.0.0.1:1".parse().unwrap(),
+                    Request::post("/api/write").body(unread).unwrap(),
+                )
+                .now_or_never()
+                .expect("Metadata admission polled the request body");
+                assert_eq!(
+                    response.status(),
+                    if direction == Some(SyncDirection::FsToStudio) {
+                        StatusCode::FORBIDDEN
+                    } else {
+                        StatusCode::CONFLICT
+                    }
+                );
+                assert!(session.tree_mutation_sender().is_empty());
+                drop(sender);
+                drop(held_tree);
+
+                let id = session.tree().get_root_id();
+                for (method, route, ids) in [
+                    (Method::GET, "/api/rojo".to_owned(), serde_json::json!([])),
+                    (
+                        Method::GET,
+                        format!("/api/read/{id}"),
+                        serde_json::json!([]),
+                    ),
+                    (
+                        Method::GET,
+                        "/api/socket/0".to_owned(),
+                        serde_json::json!([]),
+                    ),
+                    (
+                        Method::POST,
+                        "/api/serialize".to_owned(),
+                        serde_json::json!([id]),
+                    ),
+                    (
+                        Method::POST,
+                        "/api/ref-patch".to_owned(),
+                        serde_json::json!([id]),
+                    ),
+                ] {
+                    let body = serialize_msgpack(
+                        serde_json::json!({"sessionId":session.session_id(),"ids":ids}),
+                    )
+                    .unwrap();
+                    let response = call(
+                        session.clone(),
+                        "127.0.0.1:1".parse().unwrap(),
+                        Request::builder()
+                            .method(method)
+                            .uri(&route)
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await;
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::CONFLICT,
+                        "Accepted metadata through {route}"
+                    );
+                }
+                assert!(session.tree_mutation_sender().is_empty());
+            }
+        }
     }
 
     #[tokio::test]

@@ -26,9 +26,162 @@ pub struct FsSnapshot {
     shared_error: Option<String>,
     package_sources: Option<crate::package_sources::PackageSources>,
     pub(super) package_expected: HashMap<PathBuf, Option<Vec<u8>>>,
+    document_guard: Option<DocumentGuard>,
+}
+
+struct DocumentGuard {
+    root: PathBuf,
+    project: PathBuf,
+    entries: Vec<super::relocation_transaction::Replacement>,
+    baseline: memofs::VfsObservation,
 }
 
 impl FsSnapshot {
+    pub(crate) fn guard_document(
+        &mut self,
+        project: &crate::Project,
+        baseline: &memofs::VfsObservation,
+    ) -> anyhow::Result<()> {
+        use super::relocation_transaction::Replacement;
+        let base = project.folder_location();
+        let mut roots = std::collections::BTreeSet::new();
+        for path in self
+            .added_paths()
+            .into_iter()
+            .chain(self.removed_paths())
+            .chain(self.shared_edits.keys().map(PathBuf::as_path))
+        {
+            let mut path = base.join(path);
+            if self.added_dirs.contains(&path)
+                && !self.removed_dirs.contains(&path)
+                && !self.removed_files.contains(&path)
+                && baseline
+                    .metadata(&path)?
+                    .is_some_and(|metadata| metadata.is_dir())
+            {
+                continue;
+            }
+            while let Some(parent) = path.parent() {
+                if baseline.metadata(parent)?.is_some() {
+                    break;
+                }
+                path = parent.to_path_buf();
+            }
+            anyhow::ensure!(
+                path.starts_with(base) && path != base && !path.starts_with(base.join(".rojo")),
+                "Document syncback cannot replace the project root, private cache, or an external path."
+            );
+            roots.insert(path);
+        }
+        // Even metadata-unchanged captures must not overwrite a project edited while
+        // the upload or confirmation prompt was running.
+        roots.insert(project.file_location.clone());
+        let roots: Vec<_> = roots
+            .iter()
+            .filter(|path| {
+                !roots
+                    .iter()
+                    .any(|ancestor| ancestor != *path && path.starts_with(ancestor))
+            })
+            .cloned()
+            .collect();
+        let mut entries = Vec::new();
+        for path in roots {
+            entries.push(Replacement {
+                expected: baseline.snapshot_tree(&path)?,
+                desired: None,
+                path,
+            });
+        }
+        self.package_expected.insert(
+            project.file_location.clone(),
+            Some(
+                baseline
+                    .file_bytes(&project.file_location)?
+                    .as_ref()
+                    .clone(),
+            ),
+        );
+        self.document_guard = Some(DocumentGuard {
+            root: base.to_owned(),
+            project: project.file_location.clone(),
+            entries,
+            baseline: baseline.clone(),
+        });
+        Ok(())
+    }
+
+    fn write_document_batch(&self, base: &Path, vfs: &Vfs) -> io::Result<bool> {
+        use super::{
+            relocation::execute_document_replacements, relocation_transaction::Replacement,
+        };
+        use memofs::{InMemoryFs, VfsSnapshot};
+        let Some(guard) = &self.document_guard else {
+            return Ok(false);
+        };
+        if vfs.canonicalize(base)? != guard.root {
+            return Err(io::Error::other(
+                "Document syncback cannot be rebased after staging",
+            ));
+        }
+        let base = guard.root.as_path();
+        let mut memory = InMemoryFs::new();
+        memory.load_snapshot(base, VfsSnapshot::empty_dir())?;
+        let mut entries = Vec::new();
+        for entry in &guard.entries {
+            if let Some(expected) = &entry.expected {
+                memory.load_snapshot(&entry.path, expected.clone())?;
+            }
+            entries.push(Replacement {
+                path: entry.path.clone(),
+                expected: entry.expected.clone(),
+                desired: None,
+            });
+        }
+        for path in self
+            .added_files
+            .keys()
+            .chain(&self.removed_files)
+            .chain(&self.removed_dirs)
+            .chain(self.shared_edits.keys())
+        {
+            let path = base.join(path);
+            if !entries.iter().any(|entry| path.starts_with(&entry.path)) {
+                return Err(io::Error::other(
+                    "Document write set changed after preimage capture",
+                ));
+            }
+        }
+        let staged = Vfs::new(memory);
+        let writes = Self {
+            added_files: self.added_files.clone(),
+            added_dirs: self.added_dirs.clone(),
+            removed_files: self.removed_files.clone(),
+            removed_dirs: self.removed_dirs.clone(),
+            shared_edits: self.shared_edits.clone(),
+            shared_error: self.shared_error.clone(),
+            ..Self::new()
+        };
+        writes.write_to_vfs(base, &staged)?;
+        for entry in &mut entries {
+            entry.desired = staged.lock().snapshot_tree(&entry.path).with_not_found()?;
+        }
+        self.check_packages(vfs)?;
+        guard.baseline.validate(vfs)?;
+        if entries.iter().all(|entry| entry.expected == entry.desired) {
+            return Ok(true);
+        }
+        let cache = base.join(".rojo/relocations");
+        execute_document_replacements(
+            vfs,
+            &cache.join(uuid::Uuid::new_v4().to_string()),
+            &guard.project,
+            entries,
+            &guard.baseline,
+        )?;
+        Ok(true)
+    }
+
     /// Filter all operation kinds together, before any persistence. A protected
     /// removal cancels the batch because its replacement may be elsewhere.
     pub(crate) fn guard_packages(
@@ -169,6 +322,7 @@ impl FsSnapshot {
             shared_error: self.shared_error.clone(),
             package_sources: None,
             package_expected: HashMap::new(),
+            document_guard: None,
         };
         writes.write_to_vfs(base, &staged)?;
         for entry in &mut entries {
@@ -256,6 +410,7 @@ impl FsSnapshot {
             shared_error: None,
             package_sources: None,
             package_expected: HashMap::new(),
+            document_guard: None,
         }
     }
 
@@ -458,6 +613,9 @@ impl FsSnapshot {
     /// This includes removals, but makes no effort to minimize work done.
     pub fn write_to_vfs<P: AsRef<Path>>(&self, base: P, vfs: &Vfs) -> io::Result<()> {
         self.check_packages(vfs)?;
+        if self.write_document_batch(base.as_ref(), vfs)? {
+            return Ok(());
+        }
         if self.write_package_batch(base.as_ref(), vfs)? {
             return Ok(());
         }
@@ -848,6 +1006,130 @@ mod tests {
             );
             assert!(vfs.metadata("/project/Twin/stale").is_err());
         }
+    }
+
+    #[test]
+    fn document_directory_replacements_capture_the_removed_root() {
+        for file_to_directory in [false, true] {
+            let vfs = Vfs::new(InMemoryFs::new());
+            vfs.set_watch_enabled(false);
+            vfs.create_dir_all("/project").unwrap();
+            vfs.write(
+                "/project/default.project.json",
+                br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+            )
+            .unwrap();
+            if file_to_directory {
+                vfs.write("/project/Twin", b"old file").unwrap();
+            } else {
+                vfs.create_dir_all("/project/Twin").unwrap();
+                vfs.write("/project/Twin/stale", b"stale").unwrap();
+            }
+            vfs.begin_observation().unwrap();
+            let project =
+                crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+            vfs.read_dir("/project")
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.metadata("/project/Twin").unwrap();
+            if file_to_directory {
+                vfs.read("/project/Twin").unwrap();
+            } else {
+                vfs.read_dir("/project/Twin")
+                    .unwrap()
+                    .collect::<io::Result<Vec<_>>>()
+                    .unwrap();
+                vfs.read("/project/Twin/stale").unwrap();
+            }
+            let baseline = vfs
+                .finish_observation()
+                .unwrap()
+                .excluding_validation_subtree(PathBuf::from("/project/.rojo"));
+            let mut snapshot = FsSnapshot::new()
+                .with_added_dir("/project/Twin")
+                .with_added_file("/project/Twin/new", b"incoming".to_vec());
+            if file_to_directory {
+                snapshot.remove_file("/project/Twin");
+            } else {
+                snapshot.remove_dir("/project/Twin");
+            }
+            snapshot.guard_document(&project, &baseline).unwrap();
+            let root = snapshot
+                .document_guard
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .find(|entry| entry.path == Path::new("/project/Twin"))
+                .expect("The removed root must be in the guarded write set");
+            assert_eq!(root.expected, baseline.snapshot_tree(&root.path).unwrap());
+            snapshot.write_to_vfs("/project", &vfs).unwrap();
+            assert_eq!(
+                vfs.read("/project/Twin/new").unwrap().as_slice(),
+                b"incoming"
+            );
+            assert!(vfs.metadata("/project/Twin/stale").is_err());
+        }
+    }
+
+    #[test]
+    fn document_batch_binds_the_selected_project_among_sibling_project_writes() {
+        let vfs = Vfs::new(InMemoryFs::new());
+        vfs.set_watch_enabled(false);
+        vfs.create_dir_all("/project").unwrap();
+        vfs.write(
+            "/project/selected.project.json",
+            br#"{"name":"Selected","tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        vfs.write(
+            "/project/nested.project.json",
+            br#"{"name":"Nested","tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        vfs.begin_observation().unwrap();
+        let project =
+            crate::Project::load_initial_project(&vfs, Path::new("/project/selected.project.json"))
+                .unwrap();
+        vfs.read_dir("/project")
+            .unwrap()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        vfs.read("/project/nested.project.json").unwrap();
+        let baseline = vfs
+            .finish_observation()
+            .unwrap()
+            .excluding_validation_subtree(PathBuf::from("/project/.rojo"));
+        let selected =
+            br#"{"name":"Selected","tree":{"$className":"Folder"},"nativeDocumentMetadata":[]}"#;
+        let nested = br#"{"name":"Nested","tree":{"$className":"Folder","$properties":{"Archivable":false}}}"#;
+        let mut snapshot = FsSnapshot::new()
+            .with_added_file("/project/selected.project.json", selected.to_vec())
+            .with_added_file("/project/nested.project.json", nested.to_vec());
+        snapshot.guard_document(&project, &baseline).unwrap();
+        snapshot.write_to_vfs("/project", &vfs).unwrap();
+        assert_eq!(
+            vfs.read("/project/selected.project.json")
+                .unwrap()
+                .as_slice(),
+            selected
+        );
+        assert_eq!(
+            vfs.read("/project/nested.project.json").unwrap().as_slice(),
+            nested
+        );
+        let reloaded =
+            crate::Project::load_initial_project(&vfs, Path::new("/project/selected.project.json"))
+                .unwrap();
+        assert_eq!(
+            reloaded.native_document_metadata.unwrap().entries(),
+            &[] as &[[String; 2]]
+        );
+        let reloaded =
+            crate::Project::load_initial_project(&vfs, Path::new("/project/nested.project.json"))
+                .unwrap();
+        assert!(reloaded.native_document_metadata.is_none());
     }
 
     #[test]

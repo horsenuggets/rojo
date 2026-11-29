@@ -20,7 +20,10 @@ pub fn snapshot_rbxmx(
     let options = rbx_xml::DecodeOptions::new()
         .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown);
 
-    let temp_tree = rbx_xml::from_reader(vfs.read(path)?.as_slice(), options)
+    let bytes = vfs.read(path)?;
+    crate::native_document::ensure_xml_without_metadata(bytes.as_slice())
+        .with_context(|| format!("Could not inspect rbxmx document at {}", path.display()))?;
+    let temp_tree = rbx_xml::from_reader(bytes.as_slice(), options)
         .with_context(|| format!("Malformed rbxmx file: {}", path.display()))?;
 
     let root_instance = temp_tree.root();
@@ -83,6 +86,30 @@ mod test {
     use super::*;
 
     use memofs::{InMemoryFs, VfsSnapshot};
+
+    #[test]
+    fn document_metadata_refusal_reports_path_without_payload() {
+        let mut imfs = InMemoryFs::new();
+        imfs.load_snapshot(
+            "/foo.rbxmx",
+            VfsSnapshot::file(
+                r#"<roblox version="4"><Meta name="key">private-payload</Meta></roblox>"#,
+            ),
+        )
+        .unwrap();
+        let vfs = Vfs::new(imfs);
+        let error = snapshot_rbxmx(
+            &InstanceContext::default(),
+            &vfs,
+            Path::new("/foo.rbxmx"),
+            "foo",
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("/foo.rbxmx"));
+        assert!(message.contains("XML document metadata cannot be preserved"));
+        assert!(!message.contains("private-payload"));
+    }
 
     #[test]
     fn plain_folder() {

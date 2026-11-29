@@ -3134,6 +3134,10 @@ impl JobThreadContext {
             tree.get_instance(addition.parent).is_some(),
             "The parent is no longer known"
         );
+        anyhow::ensure!(
+            crate::cli::read_document_metadata(addition.model.as_slice())?.is_none(),
+            "Scoped live additions cannot preserve native document metadata."
+        );
         let mut model = rbx_binary::from_reader(addition.model.as_slice())
             .context("Could not read the created instances")?;
         // Moved instances keep what their files hold, but new ones leave out

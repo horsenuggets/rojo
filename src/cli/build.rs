@@ -198,6 +198,7 @@ fn write_model(
     writeln!(buffer, "...")?;
     writer.print(&buffer)?;
 
+    validate_document_output(&session.tree(), output_kind)?;
     log::trace!("Opening output file for write");
     let mut file = BufWriter::new(File::create(output)?);
     write_tree(&session.tree(), &mut file, output_kind)?;
@@ -219,6 +220,27 @@ fn write_model(
     Ok(())
 }
 
+fn validate_document_output(tree: &RojoTree, output_kind: OutputKind) -> anyhow::Result<()> {
+    let metadata = &tree.root().metadata().native_document_metadata;
+    anyhow::ensure!(
+        metadata.is_none() || matches!(output_kind, OutputKind::Rbxm | OutputKind::Rbxl),
+        "XML output cannot preserve native document metadata."
+    );
+    for instance in tree.inner().descendants() {
+        if instance.referent() != tree.get_root_id() {
+            anyhow::ensure!(
+                tree.get_instance(instance.referent())
+                    .unwrap()
+                    .metadata()
+                    .native_document_metadata
+                    .is_none(),
+                "Native document metadata cannot be merged from a nested document."
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Serializes the tree in the given format. Place formats leave out the DataModel
 /// itself, while model formats include the root instance and its descendants.
 pub(super) fn write_tree(
@@ -226,7 +248,22 @@ pub(super) fn write_tree(
     output: &mut impl Write,
     output_kind: OutputKind,
 ) -> anyhow::Result<()> {
+    validate_document_output(tree, output_kind)?;
     let root_id = tree.get_root_id();
+    if let Some(metadata) = &tree.root().metadata().native_document_metadata {
+        let roots = if output_kind == OutputKind::Rbxm {
+            vec![root_id]
+        } else {
+            tree.root().children().to_vec()
+        };
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, tree.inner(), &roots)?;
+        output.write_all(&crate::cli::write_document_metadata(
+            &bytes,
+            Some(metadata),
+        )?)?;
+        return Ok(());
+    }
 
     match output_kind {
         OutputKind::Rbxm => {
@@ -251,6 +288,364 @@ pub(super) fn write_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_document_upload_directory_reload_build_and_reexport_preserve_metadata() {
+        use crate::{
+            syncback::from_studio::{assemble_place, ManifestEntry, StudioService},
+            NativeDocumentMetadata,
+        };
+        use rbx_dom_weak::{types::Variant, ustr, InstanceBuilder, WeakDom};
+        let temp = tempfile::tempdir().unwrap();
+        let project_path = temp.path().join("test.project.json");
+        std::fs::create_dir_all(temp.path().join("src/Workspace")).unwrap();
+        std::fs::write(&project_path, r#"{"name":"Test","tree":{"$className":"DataModel","Workspace":{"$className":"Workspace","$path":"src/Workspace"}},"syncbackRules":{"instancesAsDirectories":true}}"#).unwrap();
+        let ordered = NativeDocumentMetadata::try_from(vec![
+            ["key".into(), "first".into()],
+            ["é".into(), "\0\r\n".into()],
+            ["key".into(), "last".into()],
+        ])
+        .unwrap();
+        let empty = NativeDocumentMetadata::try_from(Vec::new()).unwrap();
+        let incoming = WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("ModuleScript")
+                    .with_name("Payload")
+                    .with_property("Source", "return 42"),
+            ),
+        );
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &incoming, incoming.root().children()).unwrap();
+        let bytes = crate::cli::write_document_metadata(&bytes, Some(&ordered)).unwrap();
+        let place = assemble_place(
+            &bytes,
+            &[StudioService {
+                name: "Workspace".into(),
+                class_name: "Workspace".into(),
+            }],
+            &[ManifestEntry {
+                service: "Workspace".into(),
+                name: "Payload".into(),
+                class_name: "ModuleScript".into(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(place.metadata.as_ref(), Some(&ordered));
+        let session =
+            ServeSession::new_for_document(Vfs::new_default().unwrap(), &project_path).unwrap();
+        let preimage = std::fs::read(&project_path).unwrap();
+        let staged = crate::syncback_document(
+            session.vfs(),
+            &mut session.tree(),
+            crate::NativeDocument {
+                dom: place.dom,
+                metadata: place.metadata,
+            },
+            session.root_project(),
+            session.document_baseline(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&project_path).unwrap(), preimage);
+        staged.write_to_vfs(temp.path(), session.vfs()).unwrap();
+        drop(session);
+
+        for metadata in [Some(ordered), Some(empty), None] {
+            let session =
+                ServeSession::new_for_document(Vfs::new_default().unwrap(), &project_path).unwrap();
+            let mut encoded = Vec::new();
+            write_tree(&session.tree(), &mut encoded, OutputKind::Rbxl).unwrap();
+            let mut document = crate::NativeDocument::from_binary(&encoded).unwrap();
+            assert_eq!(
+                document.metadata,
+                session.root_project().native_document_metadata
+            );
+            let payload = document
+                .dom
+                .descendants()
+                .find(|instance| instance.name == "Payload")
+                .unwrap();
+            assert_eq!(payload.class, "ModuleScript");
+            assert_eq!(
+                payload.properties[&ustr("Source")],
+                Variant::String("return 42".into())
+            );
+            document.metadata = metadata.clone();
+            let staged = crate::syncback_document(
+                session.vfs(),
+                &mut session.tree(),
+                document,
+                session.root_project(),
+                session.document_baseline(),
+            )
+            .unwrap();
+            staged.write_to_vfs(temp.path(), session.vfs()).unwrap();
+            drop(session);
+            let fresh = ServeSession::new(Vfs::new_default().unwrap(), &project_path).unwrap();
+            assert_eq!(fresh.root_project().native_document_metadata, metadata);
+            assert_eq!(
+                fresh.tree().root().metadata().native_document_metadata,
+                metadata
+            );
+            let mut rebuilt = Vec::new();
+            write_tree(&fresh.tree(), &mut rebuilt, OutputKind::Rbxl).unwrap();
+            assert_eq!(
+                crate::cli::read_document_metadata(&rebuilt).unwrap(),
+                metadata
+            );
+            let mut xml = Vec::new();
+            assert_eq!(
+                write_tree(&fresh.tree(), &mut xml, OutputKind::Rbxlx).is_err(),
+                metadata.is_some()
+            );
+            if metadata.is_some() {
+                assert!(xml.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn native_document_conflicts_do_not_write_other_files() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let temp = tempfile::tempdir().unwrap();
+        let project_path = temp.path().join("test.project.json");
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(&project_path, r#"{"name":"Test","tree":{"$className":"Folder","$path":"src"},"syncbackRules":{"instancesAsDirectories":true}}"#).unwrap();
+        std::fs::write(temp.path().join("src/Code.luau"), "return 1").unwrap();
+        let session =
+            ServeSession::new_for_document(Vfs::new_default().unwrap(), &project_path).unwrap();
+        let document = crate::NativeDocument {
+            dom: WeakDom::new(
+                InstanceBuilder::new("Folder").with_name("Test").with_child(
+                    InstanceBuilder::new("ModuleScript")
+                        .with_name("Code")
+                        .with_property("Source", "return 2"),
+                ),
+            ),
+            metadata: Some(crate::NativeDocumentMetadata::try_from(Vec::new()).unwrap()),
+        };
+        let staged = crate::syncback_document(
+            session.vfs(),
+            &mut session.tree(),
+            document,
+            session.root_project(),
+            session.document_baseline(),
+        )
+        .unwrap();
+        session
+            .vfs()
+            .write(&project_path, b"concurrent project bytes")
+            .unwrap();
+        assert!(staged.write_to_vfs(temp.path(), session.vfs()).is_err());
+        assert_eq!(
+            std::fs::read(temp.path().join("src/Code.luau")).unwrap(),
+            b"return 1"
+        );
+        assert_eq!(
+            std::fs::read(&project_path).unwrap(),
+            b"concurrent project bytes"
+        );
+    }
+
+    #[test]
+    fn native_document_refuses_source_drift_before_planning_and_after_confirmation() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        for (change, has_metadata) in [
+            "edit",
+            "delete",
+            "new-destination",
+            "new-child",
+            "lfs-policy",
+        ]
+        .into_iter()
+        .flat_map(|change| [false, true].map(move |metadata| (change, metadata)))
+        {
+            for after_planning in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let project_path = temp.path().join("test.project.json");
+                let source = temp.path().join("src/Code.luau");
+                std::fs::create_dir(temp.path().join("src")).unwrap();
+                std::fs::write(&project_path, r#"{"name":"Test","tree":{"$className":"Folder","$path":"src"},"syncbackRules":{"instancesAsDirectories":true}}"#).unwrap();
+                if change != "new-destination" {
+                    std::fs::write(&source, "return 1").unwrap();
+                }
+                if change == "lfs-policy" {
+                    std::fs::write(temp.path().join(".gitattributes"), "original policy").unwrap();
+                }
+                let vfs = Vfs::new_default().unwrap();
+                vfs.set_watch_enabled(false);
+                let session = ServeSession::new_for_document(vfs, &project_path).unwrap();
+                let preimage = std::fs::read(&project_path).unwrap();
+                let document = crate::NativeDocument {
+                    dom: WeakDom::new(
+                        InstanceBuilder::new("Folder").with_name("Test").with_child(
+                            InstanceBuilder::new("ModuleScript")
+                                .with_name("Code")
+                                .with_property("Source", "return 2"),
+                        ),
+                    ),
+                    metadata: has_metadata
+                        .then(|| crate::NativeDocumentMetadata::try_from(Vec::new()).unwrap()),
+                };
+                let mutate = || match change {
+                    "edit" | "new-destination" => std::fs::write(&source, "return 99").unwrap(),
+                    "delete" => std::fs::remove_file(&source).unwrap(),
+                    "new-child" => {
+                        std::fs::write(temp.path().join("src/Extra.luau"), "return 99").unwrap()
+                    }
+                    "lfs-policy" => {
+                        std::fs::write(temp.path().join(".gitattributes"), "concurrent policy")
+                            .unwrap()
+                    }
+                    _ => unreachable!(),
+                };
+                if !after_planning {
+                    mutate();
+                }
+                let staged = crate::syncback_document(
+                    session.vfs(),
+                    &mut session.tree(),
+                    document,
+                    session.root_project(),
+                    session.document_baseline(),
+                );
+                if after_planning {
+                    let staged = staged.unwrap();
+                    mutate();
+                    assert!(
+                        staged.write_to_vfs(temp.path(), session.vfs()).is_err(),
+                        "Accepted {change} after planning"
+                    );
+                } else {
+                    assert!(staged.is_err(), "Accepted {change} before planning");
+                }
+                assert_eq!(std::fs::read(&project_path).unwrap(), preimage);
+                match change {
+                    "delete" => assert!(!source.exists()),
+                    "edit" | "new-destination" => {
+                        assert_eq!(std::fs::read(&source).unwrap(), b"return 99")
+                    }
+                    "new-child" => {
+                        assert_eq!(std::fs::read(&source).unwrap(), b"return 1");
+                        assert_eq!(
+                            std::fs::read(temp.path().join("src/Extra.luau")).unwrap(),
+                            b"return 99"
+                        );
+                    }
+                    "lfs-policy" => {
+                        assert_eq!(std::fs::read(&source).unwrap(), b"return 1");
+                        assert_eq!(
+                            std::fs::read(temp.path().join(".gitattributes")).unwrap(),
+                            b"concurrent policy"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_document_explicit_files_observe_managed_parent_membership() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let source = root.join("src/nested/Code.luau");
+        let project = root.join("default.project.json");
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "return 1").unwrap();
+        std::fs::write(root.join("src/private.bin"), b"unread").unwrap();
+        std::fs::write(&project, r#"{"name":"Test","tree":{"$className":"Folder","Code":{"$path":"src/nested/Code.luau"}}}"#).unwrap();
+        let vfs = Vfs::new_default().unwrap();
+        vfs.set_watch_enabled(false);
+        let session = ServeSession::new_for_document(vfs, &project).unwrap();
+        let baseline = session.document_baseline();
+        assert!(baseline
+            .metadata(&root.join("src"))
+            .unwrap()
+            .unwrap()
+            .is_dir());
+        assert!(baseline
+            .metadata(source.parent().unwrap())
+            .unwrap()
+            .unwrap()
+            .is_dir());
+        assert_eq!(
+            baseline
+                .snapshot_tree(&root.join("src/nested/Code.server.luau"))
+                .unwrap(),
+            None
+        );
+        assert!(baseline.file_bytes(&root.join("src/private.bin")).is_err());
+        assert!(baseline.snapshot_tree(&root.join("src")).is_err());
+        baseline.validate(session.vfs()).unwrap();
+        std::fs::write(root.join("src/nested/concurrent.luau"), "return 99").unwrap();
+        assert!(baseline.validate(session.vfs()).is_err());
+        assert_eq!(std::fs::read(source).unwrap(), b"return 1");
+    }
+
+    #[test]
+    fn native_document_unchanged_round_trip_does_not_create_transaction_state() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        for has_metadata in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("test.project.json");
+            let mut project = serde_json::json!({"name":"Test","tree":{"$className":"Folder"}});
+            if has_metadata {
+                project["nativeDocumentMetadata"] = serde_json::json!([]);
+            }
+            let original = serde_json::to_vec(&project).unwrap();
+            std::fs::write(&path, &original).unwrap();
+            let vfs = Vfs::new_default().unwrap();
+            vfs.set_watch_enabled(false);
+            let session = ServeSession::new_for_document(vfs, &path).unwrap();
+            let staged = crate::syncback_document(
+                session.vfs(),
+                &mut session.tree(),
+                crate::NativeDocument {
+                    dom: WeakDom::new(InstanceBuilder::new("Folder").with_name("Test")),
+                    metadata: session.root_project().native_document_metadata.clone(),
+                },
+                session.root_project(),
+                session.document_baseline(),
+            )
+            .unwrap();
+            assert!(staged.added_paths().is_empty());
+            assert!(staged.removed_paths().is_empty());
+            staged.write_to_vfs(temp.path(), session.vfs()).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn native_document_metadata_is_not_silently_merged_or_converted() {
+        let temp = tempfile::tempdir().unwrap();
+        let project_path = temp.path().join("test.project.json");
+        std::fs::write(
+            &project_path,
+            r#"{"name":"Test","nativeDocumentMetadata":[],"tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        let session = ServeSession::new(Vfs::new_default().unwrap(), &project_path).unwrap();
+        let output = temp.path().join("existing.rbxmx");
+        std::fs::write(&output, "existing output").unwrap();
+        assert!(write_model(&session, &output, OutputKind::Rbxmx, ColorChoice::Never).is_err());
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "existing output");
+        let incoming = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("Folder"));
+        assert!(crate::syncback_loop(
+            session.vfs(),
+            &mut session.tree(),
+            incoming,
+            session.root_project()
+        )
+        .is_err());
+        std::fs::write(temp.path().join("outer.project.json"), r#"{"name":"Outer","tree":{"$className":"Folder","Child":{"$path":"test.project.json"}}}"#).unwrap();
+        assert!(ServeSession::new(
+            Vfs::new_default().unwrap(),
+            temp.path().join("outer.project.json")
+        )
+        .is_err());
+    }
 
     #[test]
     fn non_watching_build_releases_worker_pool() {

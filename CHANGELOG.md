@@ -31,6 +31,11 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Preserved ordered native document metadata, including duplicate keys and empty-chunk
+  presence, through root Studio uploads, guarded directory syncback, project reloads and
+  binary builds. Unsupported nested, XML and live conversions fail before discarding it.
+  Syncback binds writes to the initial managed filesystem observations, refusing concurrent
+  edits and directory replacements whose existing contents were not completely observed.
 * Identified refused Studio-upload chunks by escaped tag, exact tag bytes, chunk index,
   and decoded length without disclosing payloads or weakening preservation checks.
 

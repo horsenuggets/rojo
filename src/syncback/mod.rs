@@ -1083,6 +1083,63 @@ pub(crate) fn package_source_conflict(vfs: &Vfs, tree: &RojoTree, id: Ref) -> an
 pub fn syncback_loop(
     vfs: &Vfs,
     old_tree: &mut RojoTree,
+    new_tree: WeakDom,
+    project: &Project,
+) -> anyhow::Result<FsSnapshot> {
+    anyhow::ensure!(
+        old_tree
+            .root()
+            .metadata()
+            .native_document_metadata
+            .is_none()
+            && project.native_document_metadata.is_none(),
+        "Tree-only syncback cannot preserve native document metadata."
+    );
+    syncback_loop_inner(vfs, old_tree, new_tree, project)
+}
+
+pub fn syncback_document(
+    vfs: &Vfs,
+    old_tree: &mut RojoTree,
+    document: crate::NativeDocument,
+    project: &Project,
+    baseline: &memofs::VfsObservation,
+) -> anyhow::Result<FsSnapshot> {
+    baseline.validate(vfs)?;
+    let project_bytes = baseline.file_bytes(&project.file_location)?;
+    let project_preimage = project_bytes.as_slice();
+    let baseline_project: Project = crate::json::from_slice(project_preimage)?;
+    anyhow::ensure!(
+        baseline_project.native_document_metadata == project.native_document_metadata,
+        "The root document metadata baseline changed. No files were written."
+    );
+    let metadata_changed = document.metadata != project.native_document_metadata;
+    let mut snapshot = syncback_loop_inner(vfs, old_tree, document.dom, project)?;
+    if metadata_changed {
+        let staged = snapshot
+            .file_changes()
+            .into_iter()
+            .find_map(|(path, contents)| {
+                (path == project.file_location)
+                    .then_some(contents)
+                    .flatten()
+            });
+        let mut updated: Project = crate::json::from_slice(staged.unwrap_or(project_preimage))?;
+        updated.native_document_metadata = document.metadata;
+        snapshot.add_file(
+            &project.file_location,
+            crate::json::to_vec_pretty(&updated)?,
+        );
+    }
+    validate_write_targets(project, &snapshot)?;
+    baseline.validate(vfs)?;
+    snapshot.guard_document(project, baseline)?;
+    Ok(snapshot)
+}
+
+fn syncback_loop_inner(
+    vfs: &Vfs,
+    old_tree: &mut RojoTree,
     mut new_tree: WeakDom,
     project: &Project,
 ) -> anyhow::Result<FsSnapshot> {

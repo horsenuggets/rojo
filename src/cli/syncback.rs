@@ -1,5 +1,5 @@
 use std::{
-    io::{self, BufReader, Write as _},
+    io::{self, Write as _},
     mem::forget,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -8,7 +8,6 @@ use std::{
 
 use anyhow::Context;
 use clap::Parser;
-use fs_err::File;
 use memofs::Vfs;
 use rbx_dom_weak::WeakDom;
 use termcolor::{BufferWriter, Color, ColorChoice, ColorSpec, WriteColor};
@@ -18,7 +17,7 @@ use crate::{
     serve_session::ServeSession,
     syncback::{
         from_studio::{inherit_service_properties, studio_services},
-        syncback_loop, FsSnapshot,
+        syncback_document, FsSnapshot,
     },
     web::studio_syncback,
 };
@@ -84,18 +83,18 @@ impl SyncbackCommand {
         vfs.set_watch_enabled(false);
 
         let project_start_timer = Instant::now();
-        let session_old = ServeSession::new(vfs, path_old.clone())?;
+        let session_old = ServeSession::new_for_document(vfs, path_old.clone())?;
         log::debug!(
             "Finished opening project in {:0.02}s",
             project_start_timer.elapsed().as_secs_f32()
         );
 
         let dom_start_timer = Instant::now();
-        let dom_new = match &self.input {
+        let document = match &self.input {
             Some(input) => {
                 let path_new = resolve_path(input)?;
                 let input_kind = FileKind::from_path(&path_new).context(UNKNOWN_INPUT_KIND_ERR)?;
-                read_dom(&path_new, input_kind)?
+                read_document(&path_new, input_kind)?
             }
             None => self.receive_from_studio(&session_old, global.color.into())?,
         };
@@ -107,7 +106,7 @@ impl SyncbackCommand {
         let mut dom_old = session_old.tree();
 
         log::debug!("Old root: {}", dom_old.inner().root().class);
-        log::debug!("New root: {}", dom_new.root().class);
+        log::debug!("New root: {}", document.dom.root().class);
 
         if log::log_enabled!(log::Level::Trace) {
             log::trace!("Children of old root:");
@@ -116,19 +115,20 @@ impl SyncbackCommand {
                 log::trace!("{} (class: {})", inst.name(), inst.class_name());
             }
             log::trace!("Children of new root:");
-            for child in dom_new.root().children() {
-                let inst = dom_new.get_by_ref(*child).unwrap();
+            for child in document.dom.root().children() {
+                let inst = document.dom.get_by_ref(*child).unwrap();
                 log::trace!("{} (class: {})", inst.name, inst.class);
             }
         }
 
         let syncback_timer = Instant::now();
         eprintln!("Beginning syncback...");
-        let snapshot = syncback_loop(
+        let snapshot = syncback_document(
             session_old.vfs(),
             &mut dom_old,
-            dom_new,
+            document,
             session_old.root_project(),
+            session_old.document_baseline(),
         )?;
         log::debug!(
             "Syncback finished in {:.02}s!",
@@ -183,7 +183,7 @@ impl SyncbackCommand {
         &self,
         session: &ServeSession,
         color: ColorChoice,
-    ) -> anyhow::Result<WeakDom> {
+    ) -> anyhow::Result<crate::NativeDocument> {
         let services = studio_services(session.tree().inner())?;
         let (ip, port) = resolve_bind_address(session, self.address, self.port)?;
 
@@ -219,7 +219,10 @@ impl SyncbackCommand {
         }
 
         inherit_service_properties(&mut dom, session.tree().inner());
-        Ok(dom)
+        Ok(crate::NativeDocument {
+            dom,
+            metadata: place.metadata,
+        })
     }
 }
 
@@ -254,35 +257,34 @@ fn show_waiting_message(ip: IpAddr, port: u16, color: ColorChoice) -> io::Result
     writer.print(&buffer)
 }
 
-fn read_dom(path: &Path, file_kind: FileKind) -> anyhow::Result<WeakDom> {
-    let content = BufReader::new(File::open(path)?);
-    match file_kind {
-        FileKind::Rbxl => rbx_binary::from_reader(content).with_context(|| {
-            format!(
-                "Could not deserialize binary place file at {}",
-                path.display()
-            )
-        }),
-        FileKind::Rbxlx => rbx_xml::from_reader(content, xml_decode_config())
-            .with_context(|| format!("Could not deserialize XML place file at {}", path.display())),
-        FileKind::Rbxm => {
-            let temp_tree = rbx_binary::from_reader(content).with_context(|| {
-                format!(
-                    "Could not deserialize binary place file at {}",
-                    path.display()
+fn read_document(path: &Path, file_kind: FileKind) -> anyhow::Result<crate::NativeDocument> {
+    let content = fs_err::read(path)?;
+    let mut document = match file_kind {
+        FileKind::Rbxl | FileKind::Rbxm => {
+            let metadata = crate::cli::read_document_metadata(&content)?;
+            if metadata.is_some() {
+                crate::NativeDocument::from_binary(&content)?
+            } else {
+                crate::NativeDocument::without_metadata(
+                    rbx_binary::from_reader(content.as_slice()).with_context(|| {
+                        format!("Could not deserialize binary file at {}", path.display())
+                    })?,
                 )
-            })?;
-
-            process_model_dom(temp_tree)
+            }
         }
-        FileKind::Rbxmx => {
-            let temp_tree =
-                rbx_xml::from_reader(content, xml_decode_config()).with_context(|| {
-                    format!("Could not deserialize XML model file at {}", path.display())
-                })?;
-            process_model_dom(temp_tree)
+        FileKind::Rbxlx | FileKind::Rbxmx => {
+            crate::native_document::ensure_xml_without_metadata(&content)?;
+            crate::NativeDocument::without_metadata(
+                rbx_xml::from_reader(content.as_slice(), xml_decode_config()).with_context(
+                    || format!("Could not deserialize XML file at {}", path.display()),
+                )?,
+            )
         }
+    };
+    if matches!(file_kind, FileKind::Rbxm | FileKind::Rbxmx) {
+        document.dom = process_model_dom(document.dom)?;
     }
+    Ok(document)
 }
 
 fn process_model_dom(mut dom: WeakDom) -> anyhow::Result<WeakDom> {

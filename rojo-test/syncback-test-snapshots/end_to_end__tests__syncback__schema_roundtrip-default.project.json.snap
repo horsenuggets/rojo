@@ -16,5 +16,11 @@ expression: default.project.json
                 "Value": true
             }
         }
-    }
+    },
+    "nativeDocumentMetadata": [
+        [
+            "ExplicitAutoJoints",
+            "true"
+        ]
+    ]
 }

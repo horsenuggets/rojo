@@ -5,7 +5,9 @@ use rbx_dom_weak::{types::Variant, ustr, WeakDom};
 
 use crate::rojo_test::{
     io_util::{ROJO_PATH, SYNCBACK_TESTS_PATH},
-    syncback_util::{run_syncback_test, snapshot_rbxm},
+    syncback_util::{
+        run_syncback_refusal_test, run_syncback_test, run_syncback_test_with_setup, snapshot_rbxm,
+    },
 };
 
 #[test]
@@ -1814,11 +1816,208 @@ fn package_sources_cli_additions_and_renames_leave_installed_outputs_untouched()
     );
 }
 
+/// Check the fixture's actual wire payload without using the production META reader.
+fn fixture_metadata_chunk_end(bytes: &[u8]) -> usize {
+    assert_eq!(&bytes[..8], b"<roblox!");
+    assert_eq!(&bytes[32..36], b"META");
+    let word = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let compressed = word(36) as usize;
+    let decoded = word(40) as usize;
+    assert_eq!(word(44), 0);
+    assert!(compressed <= 4096 && decoded <= 4096);
+    let end = 48 + if compressed == 0 { decoded } else { compressed };
+    let payload = if compressed == 0 {
+        bytes[48..end].to_vec()
+    } else {
+        lz4_flex::block::decompress(&bytes[48..end], decoded).unwrap()
+    };
+    assert_eq!(payload.len(), decoded);
+    assert_eq!(
+        payload.as_slice(),
+        b"\x01\0\0\0\x12\0\0\0ExplicitAutoJoints\x04\0\0\0true"
+    );
+    end
+}
+
+fn assert_fixture_metadata_preserved(name: &str, project: &Path) {
+    let input = fs_err::read(Path::new(SYNCBACK_TESTS_PATH).join(name).join("input.rbxm")).unwrap();
+    fixture_metadata_chunk_end(&input);
+    let project: serde_json::Value =
+        serde_json::from_slice(&fs_err::read(project.join("default.project.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        project["nativeDocumentMetadata"],
+        serde_json::json!([["ExplicitAutoJoints", "true"]])
+    );
+}
+
+/// Preserve all instance chunks verbatim; only the leading document META is removed.
+fn without_fixture_metadata(bytes: &[u8]) -> Vec<u8> {
+    let end = fixture_metadata_chunk_end(bytes);
+    let mut offset = end;
+    while offset < bytes.len() {
+        let header = &bytes[offset..offset + 16];
+        assert_ne!(&header[..4], b"META");
+        let compressed = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+        let decoded = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        offset += 16 + if compressed == 0 { decoded } else { compressed };
+        assert!(offset <= bytes.len());
+    }
+    assert_eq!(offset, bytes.len());
+    let stripped = [&bytes[..32], &bytes[end..]].concat();
+    assert_eq!(&stripped[..32], &bytes[..32]);
+    assert_eq!(&stripped[32..], &bytes[end..]);
+    assert_eq!(stripped.len() + end - 32, bytes.len());
+    stripped
+}
+
+fn without_fixture_xml_metadata(bytes: &[u8]) -> Vec<u8> {
+    let xml = std::str::from_utf8(bytes).unwrap();
+    let metadata = r#"<Meta name="ExplicitAutoJoints">true</Meta>"#;
+    assert_eq!(xml.matches(metadata).count(), 1);
+    let (prefix, suffix) = xml.split_once(metadata).unwrap();
+    assert!(!prefix.contains("<Meta") && !suffix.contains("<Meta"));
+    let stripped = [prefix.as_bytes(), suffix.as_bytes()].concat();
+    assert_eq!(stripped.len() + metadata.len(), bytes.len());
+    stripped
+}
+
+#[test]
+fn fixture_metadata_removal_keeps_all_other_bytes_and_the_original_input() {
+    let model =
+        Path::new(SYNCBACK_TESTS_PATH).join("respect_old_middleware/input-project/src/rbxm.rbxm");
+    let original = fs_err::read(&model).unwrap();
+    let end = fixture_metadata_chunk_end(&original);
+    let stripped = without_fixture_metadata(&original);
+    assert_eq!(
+        [&stripped[..32], &original[32..end], &stripped[32..]].concat(),
+        original
+    );
+    rbx_binary::from_reader(stripped.as_slice()).unwrap();
+    assert_eq!(fs_err::read(model).unwrap(), original);
+
+    let model =
+        Path::new(SYNCBACK_TESTS_PATH).join("respect_old_middleware/input-project/src/rbxmx.rbxmx");
+    let original = fs_err::read(&model).unwrap();
+    let stripped = without_fixture_xml_metadata(&original);
+    let xml = std::str::from_utf8(&original).unwrap();
+    let metadata = r#"<Meta name="ExplicitAutoJoints">true</Meta>"#;
+    let offset = xml.find(metadata).unwrap();
+    assert_eq!(
+        [
+            &stripped[..offset],
+            metadata.as_bytes(),
+            &stripped[offset..]
+        ]
+        .concat(),
+        original
+    );
+    rbx_xml::from_reader(stripped.as_slice(), rbx_xml::DecodeOptions::new()).unwrap();
+    assert_eq!(fs_err::read(model).unwrap(), original);
+}
+
+#[test]
+fn respect_old_middleware_metadata_refuses_without_writes() {
+    let model =
+        Path::new(SYNCBACK_TESTS_PATH).join("respect_old_middleware/input-project/src/rbxm.rbxm");
+    fixture_metadata_chunk_end(&fs_err::read(model).unwrap());
+    run_syncback_refusal_test(
+        "respect_old_middleware",
+        &[
+            "Native document metadata cannot be imported from a model subtree",
+            "src/rbxm.rbxm",
+        ],
+    );
+}
+
+/// Keep legacy middleware and native graph coverage on metadata-free subtree copies.
+#[test]
+fn respect_old_middleware() {
+    run_syncback_test_with_setup(
+        "respect_old_middleware",
+        |path| {
+            let model = path.join("src/rbxm.rbxm");
+            let original = fs_err::read(&model).unwrap();
+            let stripped = without_fixture_metadata(&original);
+            fs_err::write(&model, &stripped).unwrap();
+            assert_eq!(fs_err::read(&model).unwrap(), stripped);
+
+            // XML has the same document-only metadata and must not bypass its guard.
+            let model = path.join("src/rbxmx.rbxmx");
+            let original = fs_err::read(&model).unwrap();
+            let stripped = without_fixture_xml_metadata(&original);
+            fs_err::write(&model, &stripped).unwrap();
+            assert_eq!(fs_err::read(&model).unwrap(), stripped);
+        },
+        |path| {
+            assert_fixture_metadata_preserved("respect_old_middleware", path);
+            for name in [
+                "default.project.json",
+                "src/model_json.model.json",
+                "src/rbxm.rbxm",
+                "src/rbxmx.rbxmx",
+            ] {
+                let snapshot_name = format!("respect_old_middleware-{name}");
+                let new = path.join(name);
+                if name.ends_with(".rbxm") {
+                    snapshot_rbxm(&snapshot_name, fs_err::read(new).unwrap(), name);
+                } else {
+                    assert_snapshot!(snapshot_name, fs_err::read_to_string(new).unwrap(), name);
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn rbxm_fallback_ignored_placeholder_refuses_without_writes() {
+    run_syncback_refusal_test(
+        "rbxm_fallback",
+        &[
+            "Insufficient filesystem evidence",
+            "src/ChildWithDuplicates/.gitkeep",
+        ],
+    );
+}
+
+/// Duplicate children still fall back to a native graph when removal is fully observed.
+#[test]
+fn rbxm_fallback() {
+    run_syncback_test_with_setup(
+        "rbxm_fallback",
+        |path| {
+            let placeholder = path.join("src/ChildWithDuplicates/.gitkeep");
+            assert!(placeholder.is_file());
+            fs_err::remove_file(&placeholder).unwrap();
+            assert!(!placeholder.exists());
+            assert!(placeholder.parent().unwrap().is_dir());
+        },
+        |path| {
+            assert_fixture_metadata_preserved("rbxm_fallback", path);
+            assert!(!path.join("src/ChildWithDuplicates").exists());
+            let name = "src/ChildWithDuplicates.rbxm";
+            snapshot_rbxm(
+                "rbxm_fallback-src/ChildWithDuplicates.rbxm",
+                fs_err::read(path.join(name)).unwrap(),
+                name,
+            );
+        },
+    );
+}
+
 macro_rules! syncback_tests {
     ($($test_name:ident => $list:expr$(,)?),*) => {$(
         #[test]
         fn $test_name() {
             run_syncback_test(stringify!($test_name), |path| {
+                if matches!(
+                    stringify!($test_name),
+                    "csv" | "ignore_paths_adding" | "ignore_paths_init" | "json_middlewares"
+                        | "ref_properties_duplicate" | "schema_roundtrip" | "string_value_project"
+                        | "sync_rules" | "unscriptable_properties"
+                ) {
+                    assert_fixture_metadata_preserved(stringify!($test_name), path);
+                }
                 for name in $list {
                     let snapshot_name = format!(concat!(stringify!($test_name), "-{}"), name);
                     let new = path.join::<&str>(name);
@@ -1894,8 +2093,6 @@ syncback_tests! {
     // Ensures that projects can be reserialized by syncback and that
     // default.project.json doesn't change unexpectedly.
     project_reserialize => ["attribute_mismatch.luau", "property_mismatch.project.json"],
-    // Confirms that Instances that cannot serialize as directories serialize as rbxms
-    rbxm_fallback => ["src/ChildWithDuplicates.rbxm"],
     // Ensures that ref properties are linked properly on the file system
     ref_properties => ["src/pointer.model.json", "src/target.model.json"],
     // Ensures that ref properties are linked when no attributes are manually
@@ -1908,8 +2105,6 @@ syncback_tests! {
     // Ensures that ref properties that point to nothing after the prune both
     // do not leave any trace of themselves
     ref_properties_pruned => ["src/Pointer1.model.json", "src/Pointer2.model.json", "src/Pointer3.model.json"],
-    // Ensures that the old middleware is respected during syncback
-    respect_old_middleware => ["default.project.json", "src/model_json.model.json", "src/rbxm.rbxm", "src/rbxmx.rbxmx"],
     // Ensures that the `$schema` field roundtrips with syncback
     schema_roundtrip => ["default.project.json", "src/model.model.json", "src/init/init.meta.json", "src/adjacent.meta.json"],
     // Ensures that StringValues inside project files are written to the

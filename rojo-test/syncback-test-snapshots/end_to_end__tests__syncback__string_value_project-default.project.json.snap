@@ -18,5 +18,11 @@ expression: default.project.json
             },
             "$path": "string_value.txt"
         }
-    }
+    },
+    "nativeDocumentMetadata": [
+        [
+            "ExplicitAutoJoints",
+            "true"
+        ]
+    ]
 }

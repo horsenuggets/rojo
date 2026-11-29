@@ -92,6 +92,16 @@ fn wait_for_info(client: &Client, base: &str, process: &mut KillOnDrop) -> Syncb
 
 #[test]
 fn syncback_from_studio_writes_the_uploaded_place() {
+    check_studio_document_roundtrip(None);
+}
+
+#[test]
+fn native_document_metadata_survives_upload_and_fresh_cli_processes() {
+    check_studio_document_roundtrip(Some(&[]));
+    check_studio_document_roundtrip(Some(&[["key", "first"], ["é", "\0\r\n"], ["key", "last"]]));
+}
+
+fn check_studio_document_roundtrip(metadata: Option<&[[&str; 2]]>) {
     let dir = tempdir().unwrap();
     let project = dir.path().canonicalize().unwrap().join("project");
     fs_err::create_dir_all(project.join("src/ReplicatedStorage")).unwrap();
@@ -177,7 +187,25 @@ fn syncback_from_studio_writes_the_uploaded_place() {
     // Parts arrive out of order when the plugin uploads them in parallel.
     let retry = start();
     assert!(retry > failed);
-    let (bytes, manifest) = studio_upload();
+    let (mut bytes, manifest) = studio_upload();
+    let expected_metadata = metadata.map(|entries| {
+        let mut payload = (entries.len() as u32).to_le_bytes().to_vec();
+        for entry in entries {
+            for value in entry {
+                payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                payload.extend_from_slice(value.as_bytes());
+            }
+        }
+        let mut with_metadata = bytes[..32].to_vec();
+        with_metadata.extend_from_slice(b"META");
+        with_metadata.extend_from_slice(&0_u32.to_le_bytes());
+        with_metadata.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        with_metadata.extend_from_slice(&0_u32.to_le_bytes());
+        with_metadata.extend_from_slice(&payload);
+        with_metadata.extend_from_slice(&bytes[32..]);
+        bytes = with_metadata;
+        payload
+    });
     let parts: Vec<_> = bytes.chunks(bytes.len().div_ceil(3)).collect();
     for (index, part) in parts.iter().enumerate().rev() {
         assert_eq!(post_part(retry, index, part.to_vec()), StatusCode::OK);
@@ -249,7 +277,13 @@ fn syncback_from_studio_writes_the_uploaded_place() {
         .status()
         .unwrap();
     assert!(build.success());
-    let dom = rbx_binary::from_reader(fs_err::read(&built).unwrap().as_slice()).unwrap();
+    let built_bytes = fs_err::read(&built).unwrap();
+    assert_eq!(leading_metadata_payload(&built_bytes), expected_metadata);
+    assert_eq!(
+        project_json.get("nativeDocumentMetadata").cloned(),
+        metadata.map(|entries| serde_json::to_value(entries).unwrap())
+    );
+    let dom = rbx_binary::from_reader(built_bytes.as_slice()).unwrap();
     let pointer = dom
         .descendants()
         .find(|inst| inst.name == "Pointer")
@@ -258,4 +292,75 @@ fn syncback_from_studio_writes_the_uploaded_place() {
         panic!("Pointer.Value should be a reference");
     };
     assert_eq!(dom.full_path_of(*value, "."), "Workspace.Target");
+
+    let reexport = Command::new(ROJO_PATH)
+        .args(["--color", "never", "syncback"])
+        .arg(&project)
+        .arg("--input")
+        .arg(&built)
+        .arg("--non-interactive")
+        .output()
+        .unwrap();
+    assert!(
+        reexport.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reexport.stderr)
+    );
+    let rebuilt = dir.path().join("rebuilt.rbxl");
+    let build = Command::new(ROJO_PATH)
+        .args(["--color", "never", "build"])
+        .arg(&project)
+        .arg("--output")
+        .arg(&rebuilt)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let rebuilt_bytes = fs_err::read(&rebuilt).unwrap();
+    assert_eq!(leading_metadata_payload(&rebuilt_bytes), expected_metadata);
+    let document = librojo::NativeDocument::from_binary(&rebuilt_bytes).unwrap();
+    let pointer = document
+        .dom
+        .descendants()
+        .find(|instance| instance.name == "Pointer")
+        .unwrap();
+    let Some(Variant::Ref(target)) = pointer.properties.get(&ustr("Value")) else {
+        panic!("Missing reference")
+    };
+    assert_eq!(document.dom.full_path_of(*target, "."), "Workspace.Target");
+    assert_eq!(
+        fs_err::read_to_string(project.join("src/ReplicatedStorage/Shared.luau")).unwrap(),
+        "return 1"
+    );
+
+    if metadata.is_some() {
+        let xml = dir.path().join("unchanged.rbxlx");
+        fs_err::write(&xml, "unchanged output").unwrap();
+        let build = Command::new(ROJO_PATH)
+            .args(["--color", "never", "build"])
+            .arg(&project)
+            .arg("--output")
+            .arg(&xml)
+            .output()
+            .unwrap();
+        assert!(!build.status.success());
+        assert_eq!(fs_err::read_to_string(&xml).unwrap(), "unchanged output");
+    }
+}
+
+fn leading_metadata_payload(bytes: &[u8]) -> Option<Vec<u8>> {
+    if &bytes[32..36] != b"META" {
+        return None;
+    }
+    let compressed = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
+    let decoded = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+    assert_eq!(&bytes[44..48], &[0; 4]);
+    if compressed == 0 {
+        Some(bytes[48..48 + decoded].to_vec())
+    } else {
+        Some(lz4_flex::block::decompress(&bytes[48..48 + compressed], decoded).unwrap())
+    }
 }
