@@ -19,6 +19,7 @@ memofs is currently an unstable minimum viable library. Its primary consumer is
 
 mod in_memory_fs;
 mod noop_backend;
+mod observation;
 mod relocation;
 mod snapshot;
 mod std_backend;
@@ -27,11 +28,12 @@ pub mod test_support;
 mod watch_batch;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::{io, str};
 
 pub use in_memory_fs::InMemoryFs;
 pub use noop_backend::NoopBackend;
+pub use observation::VfsObservation;
 pub use snapshot::VfsSnapshot;
 pub use std_backend::StdBackend;
 
@@ -210,7 +212,7 @@ impl Iterator for ReadDir {
 /// Vfs equivalent to [`std::fs::Metadata`][std::fs::Metadata].
 ///
 /// [std::fs::Metadata]: https://doc.rust-lang.org/stable/std/fs/struct.Metadata.html
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Metadata {
     pub(crate) is_file: bool,
 }
@@ -250,19 +252,20 @@ pub enum VfsEvent {
 /// the public interfaces to this type.
 struct VfsInner {
     backend: Box<dyn VfsBackend>,
+    observer: Option<Mutex<observation::ObservationRecorder>>,
     watch_enabled: bool,
 }
 
 impl VfsInner {
     fn read<P: AsRef<Path>>(&mut self, path: P) -> io::Result<Arc<Vec<u8>>> {
         let path = path.as_ref();
-        let contents = self.backend.read(path)?;
+        let contents = self.read_contents(path)?;
 
         if self.watch_enabled {
             self.backend.watch(path)?;
         }
 
-        Ok(Arc::new(contents))
+        Ok(contents)
     }
 
     fn string_from_contents(path: &Path, contents: &[u8]) -> io::Result<Arc<String>> {
@@ -278,7 +281,7 @@ impl VfsInner {
 
     fn exists<P: AsRef<Path>>(&self, path: P) -> io::Result<bool> {
         let path = path.as_ref();
-        self.backend.exists(path)
+        self.observed_exists(path)
     }
 
     fn write<P: AsRef<Path>, C: AsRef<[u8]>>(&mut self, path: P, contents: C) -> io::Result<()> {
@@ -289,7 +292,7 @@ impl VfsInner {
 
     fn read_dir<P: AsRef<Path>>(&mut self, path: P) -> io::Result<ReadDir> {
         let path = path.as_ref();
-        let dir = self.backend.read_dir(path)?;
+        let dir = self.read_directory(path)?;
 
         if self.watch_enabled {
             self.backend.watch(path)?;
@@ -322,12 +325,12 @@ impl VfsInner {
 
     fn metadata<P: AsRef<Path>>(&self, path: P) -> io::Result<Metadata> {
         let path = path.as_ref();
-        self.backend.metadata(path)
+        self.observed_metadata(path)
     }
 
     fn canonicalize<P: AsRef<Path>>(&self, path: P) -> io::Result<PathBuf> {
         let path = path.as_ref();
-        self.backend.canonicalize(path)
+        self.observed_canonicalize(path)
     }
 
     fn event_receiver(&self) -> crossbeam_channel::Receiver<VfsEvent> {
@@ -374,6 +377,7 @@ impl Vfs {
     pub fn new<B: VfsBackend>(backend: B) -> Self {
         let lock = VfsInner {
             backend: Box::new(backend),
+            observer: None,
             watch_enabled: true,
         };
 
@@ -387,16 +391,16 @@ impl Vfs {
     fn read_with_watch<T>(
         &self,
         path: &Path,
-        read: impl FnOnce(&dyn VfsBackend, &Path) -> io::Result<T>,
+        read: impl FnOnce(&VfsInner, &Path) -> io::Result<T>,
     ) -> io::Result<T> {
         let inner = self.inner.read().unwrap();
         if !inner.watch_enabled {
-            return read(inner.backend.as_ref(), path);
+            return read(&inner, path);
         }
         drop(inner);
 
         let mut inner = self.inner.write().unwrap();
-        let result = read(inner.backend.as_ref(), path)?;
+        let result = read(&inner, path)?;
         if inner.watch_enabled {
             inner.backend.watch(path)?;
         }
@@ -434,8 +438,7 @@ impl Vfs {
     #[inline]
     pub fn read<P: AsRef<Path>>(&self, path: P) -> io::Result<Arc<Vec<u8>>> {
         let path = path.as_ref();
-        self.read_with_watch(path, |backend, path| backend.read(path))
-            .map(Arc::new)
+        self.read_with_watch(path, |inner, path| inner.read_contents(path))
     }
 
     /// Read a file from the VFS (or from the underlying backend if it isn't
@@ -447,7 +450,8 @@ impl Vfs {
     #[inline]
     pub fn read_to_string<P: AsRef<Path>>(&self, path: P) -> io::Result<Arc<String>> {
         let path = path.as_ref();
-        let contents = self.read_with_watch(path, |backend, path| backend.read(path))?;
+        let contents =
+            self.read_with_watch(path, |inner, path| inner.read_string_contents(path))?;
         VfsInner::string_from_contents(path, &contents)
     }
 
@@ -524,7 +528,7 @@ impl Vfs {
     #[inline]
     pub fn read_dir<P: AsRef<Path>>(&self, path: P) -> io::Result<ReadDir> {
         let path = path.as_ref();
-        self.read_with_watch(path, |backend, path| backend.read_dir(path))
+        self.read_with_watch(path, |inner, path| inner.read_directory(path))
     }
 
     /// Return whether the given path exists.
@@ -640,6 +644,12 @@ pub struct VfsLock<'a> {
 }
 
 impl VfsLock<'_> {
+    /// Return whether the given path exists, recording it in an active observation.
+    #[inline]
+    pub fn exists<P: AsRef<Path>>(&self, path: P) -> io::Result<bool> {
+        self.inner.exists(path)
+    }
+
     /// Turns automatic file watching on or off. Enabled by default.
     ///
     /// Turning off file watching may be useful for single-use cases, especially
@@ -834,6 +844,9 @@ mod test {
             crossbeam_channel::Receiver<()>,
         )>,
         calls: Arc<Mutex<Vec<String>>>,
+        canonical_override: Arc<Mutex<Option<PathBuf>>>,
+        directory_error: Option<io::ErrorKind>,
+        read_paths: Arc<Mutex<Vec<PathBuf>>>,
         watch_error: bool,
     }
 
@@ -852,6 +865,9 @@ mod test {
                 fs,
                 gate: None,
                 calls: Arc::new(Mutex::new(Vec::new())),
+                canonical_override: Arc::new(Mutex::new(None)),
+                directory_error: None,
+                read_paths: Arc::new(Mutex::new(Vec::new())),
                 watch_error: false,
             }
         }
@@ -870,6 +886,7 @@ mod test {
     impl VfsBackend for ReadProbe {
         fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
             self.record("read");
+            self.read_paths.lock().unwrap().push(path.to_owned());
             self.fs.read(path)
         }
 
@@ -880,7 +897,16 @@ mod test {
 
         fn read_dir(&self, path: &Path) -> io::Result<ReadDir> {
             self.record("read_dir");
-            self.fs.read_dir(path)
+            let dir = self.fs.read_dir(path)?;
+            if let Some(kind) = self.directory_error {
+                return Ok(ReadDir {
+                    inner: Box::new(dir.chain(std::iter::once(Err(io::Error::new(
+                        kind,
+                        "Directory iteration failed.",
+                    ))))),
+                });
+            }
+            Ok(dir)
         }
 
         fn metadata(&self, path: &Path) -> io::Result<Metadata> {
@@ -890,6 +916,9 @@ mod test {
 
         fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
             self.record("canonicalize");
+            if let Some(canonical) = self.canonical_override.lock().unwrap().as_ref() {
+                return Ok(canonical.clone());
+            }
             self.fs.canonicalize(path)
         }
 
@@ -954,7 +983,11 @@ mod test {
 
     #[test]
     fn read_only_operations_share_lock_during_backend_io() {
-        for watch_enabled in [false, true] {
+        for (watch_enabled, capture) in [false, true]
+            .iter()
+            .copied()
+            .flat_map(|watch| [false, true].map(|capture| (watch, capture)))
+        {
             let (entered_tx, entered_rx) = crossbeam_channel::unbounded();
             let (release_tx, release_rx) = crossbeam_channel::unbounded();
             let mut backend = ReadProbe::new();
@@ -962,6 +995,9 @@ mod test {
             backend.gate = Some((entered_tx, release_rx));
             let vfs = Arc::new(Vfs::new(backend));
             vfs.set_watch_enabled(watch_enabled);
+            if capture {
+                vfs.begin_observation().unwrap();
+            }
             let operations = if watch_enabled { 4..7 } else { 0..7 };
             let count = operations.len();
 
@@ -978,7 +1014,8 @@ mod test {
                 (0..count).all(|_| entered_rx.recv_timeout(Duration::from_secs(5)).is_ok());
             let read_locked = vfs.inner.try_read().is_ok();
             let write_blocked = vfs.inner.try_write().is_err();
-            for _ in 0..count {
+            // Captured reads also bind a canonical path after their initial I/O.
+            for _ in 0..count * 2 {
                 release_tx.send(()).unwrap();
             }
             for worker in threads {
@@ -991,6 +1028,9 @@ mod test {
                 "Mutations must be excluded during backend I/O"
             );
             assert!(!calls.lock().unwrap().iter().any(|call| call == "watch"));
+            if capture {
+                vfs.finish_observation().unwrap();
+            }
         }
     }
 
@@ -1189,6 +1229,513 @@ mod test {
                 .lock()
                 .is_absolute_path(Path::new(r"C:\project\file.lua")));
         }
+    }
+
+    #[test]
+    fn observation_keeps_exact_raw_bytes_before_string_transformations() {
+        for watch in [false, true] {
+            let backend = ReadProbe::new();
+            let reads = Arc::clone(&backend.read_paths);
+            let vfs = Vfs::new(backend);
+            vfs.set_watch_enabled(watch);
+            vfs.begin_observation().unwrap();
+            let bytes = vfs.read("file").unwrap();
+            assert_eq!(vfs.read_to_string("file").unwrap().as_str(), "hello\r\n");
+            assert_eq!(
+                vfs.read_to_string_lf_normalized("file").unwrap().as_str(),
+                "hello\n"
+            );
+            assert_eq!(
+                vfs.read_to_string("invalid").unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let observation = vfs.finish_observation().unwrap();
+            let captured = observation.file_bytes(Path::new("file")).unwrap();
+            assert!(Arc::ptr_eq(&bytes, &captured));
+            assert_eq!(captured.as_slice(), b"hello\r\n");
+            assert_eq!(
+                observation
+                    .file_bytes(Path::new("invalid"))
+                    .unwrap()
+                    .as_slice(),
+                &[0xff]
+            );
+            assert_eq!(reads.lock().unwrap().len(), 4);
+            observation.validate(&vfs).unwrap();
+        }
+    }
+
+    #[test]
+    fn observation_retains_observed_case_aliases_in_complete_parent_listings() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let original = root.join("UPPER.meta.jsonc");
+        let alias = root.join("Upper.meta.jsonc");
+        std::fs::write(&original, b"original").unwrap();
+        let alias_exists = std::fs::metadata(&alias).is_ok();
+        let vfs = Vfs::new_default().unwrap();
+        vfs.set_watch_enabled(false);
+        vfs.begin_observation().unwrap();
+        vfs.read_dir(&root)
+            .unwrap()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        vfs.read(&original).unwrap();
+        if alias_exists {
+            vfs.read(&alias).unwrap();
+        } else {
+            assert_eq!(
+                vfs.read(&alias).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        let observation = vfs.finish_observation().unwrap();
+        observation.validate(&vfs).unwrap();
+        assert_eq!(
+            observation.snapshot_tree(&alias).unwrap(),
+            alias_exists.then(|| VfsSnapshot::file(b"original".to_vec()))
+        );
+        std::fs::write(&original, b"concurrent").unwrap();
+        assert!(observation.validate(&vfs).is_err());
+    }
+
+    #[test]
+    fn observation_refuses_repeated_byte_drift_and_ends_failed_scopes() {
+        let mut backend = InMemoryFs::new();
+        backend
+            .load_snapshot("file", VfsSnapshot::file("first"))
+            .unwrap();
+        let vfs = Vfs::new(backend.clone());
+        vfs.set_watch_enabled(false);
+        vfs.begin_observation().unwrap();
+        assert_eq!(
+            vfs.begin_observation().unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        vfs.read("file").unwrap();
+        backend.write(Path::new("file"), b"second").unwrap();
+        assert_eq!(
+            vfs.read("file").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        backend.write(Path::new("file"), b"first").unwrap();
+        assert_eq!(
+            vfs.read("file").unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            vfs.finish_observation().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            vfs.finish_observation().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        vfs.begin_observation().unwrap();
+        vfs.read("file").unwrap();
+        vfs.finish_observation().unwrap().validate(&vfs).unwrap();
+    }
+
+    #[test]
+    fn observation_finish_does_not_reread_or_validate_later_state() {
+        let backend = ReadProbe::new();
+        let calls = Arc::clone(&backend.calls);
+        let mut external = backend.fs.clone();
+        let vfs = Vfs::new(backend);
+        vfs.set_watch_enabled(false);
+        vfs.begin_observation().unwrap();
+        vfs.read("file").unwrap();
+        external.write(Path::new("file"), b"changed").unwrap();
+        calls.lock().unwrap().clear();
+        let observation = vfs.finish_observation().unwrap();
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(
+            observation
+                .file_bytes(Path::new("file"))
+                .unwrap()
+                .as_slice(),
+            b"hello\r\n"
+        );
+        assert_eq!(
+            observation.validate(&vfs).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        vfs.read("invalid").unwrap();
+        assert_eq!(
+            observation
+                .metadata(Path::new("invalid"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn observation_captures_kinds_and_rejects_kind_drift() {
+        for repeated in [false, true] {
+            let mut backend = InMemoryFs::new();
+            backend
+                .load_snapshot("entry", VfsSnapshot::file("data"))
+                .unwrap();
+            let vfs = Vfs::new(backend.clone());
+            vfs.set_watch_enabled(false);
+            vfs.begin_observation().unwrap();
+            vfs.metadata("entry").unwrap();
+            backend.remove_file(Path::new("entry")).unwrap();
+            backend.create_dir(Path::new("entry")).unwrap();
+            if repeated {
+                assert_eq!(
+                    vfs.read_dir("entry").err().unwrap().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                assert!(vfs.finish_observation().is_err());
+            } else {
+                let observation = vfs.finish_observation().unwrap();
+                assert!(observation
+                    .metadata(Path::new("entry"))
+                    .unwrap()
+                    .unwrap()
+                    .is_file());
+                assert!(observation.snapshot_tree(Path::new("entry")).is_err());
+                assert_eq!(
+                    observation.validate(&vfs).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn observation_proves_absence_only_from_reads_or_complete_parent_listings() {
+        let mut backend = InMemoryFs::new();
+        backend
+            .load_snapshot(
+                "root",
+                VfsSnapshot::dir([
+                    ("present", VfsSnapshot::file("data")),
+                    ("nested", VfsSnapshot::empty_dir()),
+                ]),
+            )
+            .unwrap();
+        let vfs = Vfs::new(backend.clone());
+        vfs.set_watch_enabled(false);
+        vfs.begin_observation().unwrap();
+        // Deliberately do not consume the returned iterator.
+        drop(vfs.read_dir("root").unwrap());
+        assert!(vfs.exists("root/present").unwrap());
+        assert!(!vfs.exists("missing_exists").unwrap());
+        assert!(vfs.metadata("missing_metadata").is_err());
+        assert!(vfs.read("missing_read").is_err());
+        assert!(vfs.read_dir("missing_directory").is_err());
+        assert!(vfs.canonicalize("missing_canonical").is_err());
+        let observation = vfs.finish_observation().unwrap();
+        for path in [
+            "root/missing",
+            "root/missing/deep/file",
+            "missing_exists",
+            "missing_metadata",
+            "missing_read",
+            "missing_directory",
+            "missing_canonical",
+        ] {
+            assert_eq!(observation.metadata(Path::new(path)).unwrap(), None);
+            assert_eq!(observation.snapshot_tree(Path::new(path)).unwrap(), None);
+            assert_eq!(
+                observation.file_bytes(Path::new(path)).unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        }
+        for path in [
+            "unobserved",
+            "root/present",
+            "root/nested/missing",
+            "root/../outside",
+            "missing_exists/unobserved",
+        ] {
+            assert_eq!(
+                observation.metadata(Path::new(path)).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        observation.validate(&vfs).unwrap();
+        backend
+            .write(Path::new("missing_exists"), b"created")
+            .unwrap();
+        assert!(observation.validate(&vfs).is_err());
+    }
+
+    #[test]
+    fn validation_excludes_only_owned_state_without_granting_unread_tree_evidence() {
+        let mut backend = InMemoryFs::new();
+        backend
+            .load_snapshot(
+                "root",
+                VfsSnapshot::dir([
+                    ("code", VfsSnapshot::file("source")),
+                    (
+                        ".rojo",
+                        VfsSnapshot::dir([("unread", VfsSnapshot::file("private"))]),
+                    ),
+                ]),
+            )
+            .unwrap();
+        let vfs = Vfs::new(backend.clone());
+        vfs.set_watch_enabled(false);
+        vfs.begin_observation().unwrap();
+        drop(vfs.read_dir("root").unwrap());
+        vfs.read("root/code").unwrap();
+        assert_eq!(
+            vfs.observation_directories().unwrap(),
+            [PathBuf::from("root")]
+        );
+        let observation = vfs
+            .finish_observation()
+            .unwrap()
+            .excluding_validation_subtree(PathBuf::from("root/.rojo"));
+        assert!(vfs.observation_directories().is_err());
+        backend.remove_dir_all(Path::new("root/.rojo")).unwrap();
+        observation.validate(&vfs).unwrap();
+        backend.create_dir(Path::new("root/.rojo")).unwrap();
+        backend
+            .write(Path::new("root/.rojo/journal"), b"owned state")
+            .unwrap();
+        observation.validate(&vfs).unwrap();
+        assert!(observation.snapshot_tree(Path::new("root")).is_err());
+        assert!(observation
+            .file_bytes(Path::new("root/.rojo/unread"))
+            .is_err());
+        backend
+            .write(Path::new("root/other"), b"concurrent")
+            .unwrap();
+        assert!(observation.validate(&vfs).is_err());
+    }
+
+    #[test]
+    fn observation_detects_sibling_creation_deletion_and_repeated_listing_drift() {
+        for create in [false, true] {
+            for repeated in [false, true] {
+                let mut backend = InMemoryFs::new();
+                backend
+                    .load_snapshot(
+                        "root",
+                        VfsSnapshot::dir([("child", VfsSnapshot::file("data"))]),
+                    )
+                    .unwrap();
+                let vfs = Vfs::new(backend.clone());
+                vfs.set_watch_enabled(false);
+                vfs.begin_observation().unwrap();
+                drop(vfs.read_dir("root").unwrap());
+                if create {
+                    backend.write(Path::new("root/sibling"), b"new").unwrap();
+                } else {
+                    backend.remove_file(Path::new("root/child")).unwrap();
+                }
+                if repeated {
+                    assert_eq!(
+                        vfs.read_dir("root").err().unwrap().kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                    assert!(vfs.finish_observation().is_err());
+                } else {
+                    assert_eq!(
+                        vfs.finish_observation()
+                            .unwrap()
+                            .validate(&vfs)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::WouldBlock
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn observation_refuses_cross_operation_listing_inconsistency() {
+        for listing_first in [false, true] {
+            let mut backend = InMemoryFs::new();
+            backend
+                .load_snapshot("root", VfsSnapshot::empty_dir())
+                .unwrap();
+            let vfs = Vfs::new(backend.clone());
+            vfs.set_watch_enabled(false);
+            vfs.begin_observation().unwrap();
+            if listing_first {
+                drop(vfs.read_dir("root").unwrap());
+                backend.write(Path::new("root/child"), b"new").unwrap();
+                vfs.read("root/child").unwrap();
+            } else {
+                assert!(!vfs.exists("root/child").unwrap());
+                backend.write(Path::new("root/child"), b"new").unwrap();
+                drop(vfs.read_dir("root").unwrap());
+            }
+            assert_eq!(
+                vfs.finish_observation().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+    }
+
+    #[test]
+    fn observation_never_reads_ignored_files_or_synthesizes_incomplete_trees() {
+        let mut backend = ReadProbe::new();
+        let tree = VfsSnapshot::dir([
+            ("known", VfsSnapshot::file("known\r\n")),
+            ("ignored", VfsSnapshot::file("private")),
+            (
+                "nested",
+                VfsSnapshot::dir([("child", VfsSnapshot::file("nested"))]),
+            ),
+        ]);
+        backend.fs.load_snapshot("root", tree.clone()).unwrap();
+        let mut external = backend.fs.clone();
+        let reads = Arc::clone(&backend.read_paths);
+        let vfs = Vfs::new(backend);
+        vfs.set_watch_enabled(false);
+        vfs.begin_observation().unwrap();
+        drop(vfs.read_dir("root").unwrap());
+        vfs.read("root/known").unwrap();
+        vfs.metadata("root/ignored").unwrap();
+        vfs.metadata("root/nested").unwrap();
+        let incomplete = vfs.finish_observation().unwrap();
+        assert!(incomplete.snapshot_tree(Path::new("root")).is_err());
+        assert!(incomplete.snapshot_tree(Path::new("root/nested")).is_err());
+        external
+            .write(Path::new("root/ignored"), b"changed")
+            .unwrap();
+        incomplete.validate(&vfs).unwrap();
+        assert_eq!(
+            *reads.lock().unwrap(),
+            [PathBuf::from("root/known"), PathBuf::from("root/known")]
+        );
+        external
+            .write(Path::new("root/ignored"), b"private")
+            .unwrap();
+        vfs.begin_observation().unwrap();
+        drop(vfs.read_dir("root").unwrap());
+        drop(vfs.read_dir("root/nested").unwrap());
+        for path in ["root/known", "root/ignored", "root/nested/child"] {
+            vfs.read(path).unwrap();
+        }
+        let complete = vfs.finish_observation().unwrap();
+        assert_eq!(
+            complete.clone().snapshot_tree(Path::new("root")).unwrap(),
+            Some(tree)
+        );
+        complete.validate(&vfs).unwrap();
+    }
+
+    #[test]
+    fn observation_covers_explicit_vfs_lock_routes() {
+        let vfs = Vfs::new(ReadProbe::new());
+        vfs.begin_observation().unwrap();
+        {
+            let mut locked = vfs.lock();
+            locked.set_watch_enabled(false);
+            locked.read("file").unwrap();
+            locked.metadata("invalid").unwrap();
+            drop(locked.read_dir("dir").unwrap());
+            assert!(!locked.exists("missing").unwrap());
+            assert_eq!(locked.normalize("file").unwrap(), PathBuf::from("file"));
+        }
+        let observation = vfs.finish_observation().unwrap();
+        assert_eq!(
+            observation
+                .file_bytes(Path::new("file"))
+                .unwrap()
+                .as_slice(),
+            b"hello\r\n"
+        );
+        assert!(observation
+            .metadata(Path::new("invalid"))
+            .unwrap()
+            .unwrap()
+            .is_file());
+        assert_eq!(
+            observation.snapshot_tree(Path::new("dir")).unwrap(),
+            Some(VfsSnapshot::empty_dir())
+        );
+        assert_eq!(observation.metadata(Path::new("missing")).unwrap(), None);
+        observation.validate(&vfs).unwrap();
+    }
+
+    #[test]
+    fn observation_checks_canonical_results_for_drift() {
+        let vfs = Vfs::new(ReadProbe::new());
+        vfs.begin_observation().unwrap();
+        assert_eq!(
+            vfs.canonicalize("dir/../file").unwrap(),
+            PathBuf::from("file")
+        );
+        vfs.finish_observation().unwrap().validate(&vfs).unwrap();
+
+        for repeated in [false, true] {
+            let backend = ReadProbe::new();
+            let canonical = Arc::clone(&backend.canonical_override);
+            let vfs = Vfs::new(backend);
+            vfs.set_watch_enabled(false);
+            vfs.begin_observation().unwrap();
+            vfs.canonicalize("file").unwrap();
+            *canonical.lock().unwrap() = Some(PathBuf::from("different"));
+            if repeated {
+                assert_eq!(
+                    vfs.canonicalize("file").unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                assert!(vfs.finish_observation().is_err());
+            } else {
+                assert_eq!(
+                    vfs.finish_observation()
+                        .unwrap()
+                        .validate(&vfs)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn observation_materializes_listings_but_disabled_mode_keeps_iterator_errors_lazy() {
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::NotFound] {
+            for locked in [false, true] {
+                let mut backend = ReadProbe::new();
+                backend.directory_error = Some(kind);
+                let vfs = Vfs::new(backend);
+                vfs.set_watch_enabled(false);
+                let mut dir = if locked {
+                    vfs.lock().read_dir("dir")
+                } else {
+                    vfs.read_dir("dir")
+                }
+                .unwrap();
+                assert_eq!(dir.next().unwrap().err().unwrap().kind(), kind);
+                vfs.begin_observation().unwrap();
+                let result = if locked {
+                    vfs.lock().read_dir("dir")
+                } else {
+                    vfs.read_dir("dir")
+                };
+                assert_eq!(result.err().unwrap().kind(), kind);
+                let observation = vfs.finish_observation().unwrap();
+                assert_eq!(
+                    observation.metadata(Path::new("dir")).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+        }
+        let vfs = Vfs::new(NoopBackend::new());
+        vfs.begin_observation().unwrap();
+        assert_eq!(
+            vfs.metadata("file").unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        assert!(vfs
+            .finish_observation()
+            .unwrap()
+            .metadata(Path::new("file"))
+            .is_err());
     }
 
     /// https://github.com/rojo-rbx/rojo/issues/899
