@@ -14,5 +14,10 @@ expression: src/Revert/init.meta.json
                 }
             ]
         }
+    ],
+    "childOrder": [
+        {
+            "inline": 0
+        }
     ]
 }

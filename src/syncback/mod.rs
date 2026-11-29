@@ -34,7 +34,7 @@ use crate::{
     project::DEFAULT_PROJECT_NAMES,
     resolution::canonical_property_name,
     snapshot::{InstanceWithMeta, RojoTree},
-    snapshot_middleware::{dir_init_files, Middleware},
+    snapshot_middleware::{dir_init_files, DirectoryChildOrder, Middleware},
     syncback::ref_properties::{attribute_ids, collect_referents, ids_on_disk, link_referents},
     Project, REF_POINTER_ATTRIBUTE_PREFIX,
 };
@@ -56,6 +56,7 @@ pub(crate) use property_filter::{can_write_property, is_unset_value};
 pub use property_filter::{
     filter_json_properties_preallocated, filter_properties, filter_properties_preallocated,
 };
+pub(crate) use ref_properties::get_existing_id as rojo_id_attribute;
 pub use snapshot::{SyncbackData, SyncbackSnapshot};
 pub use write_decision::{decide_property_write, same_value, PropertyWriteDecision};
 
@@ -1120,8 +1121,9 @@ pub fn syncback_loop(
 
     // TODO: Add a better way to tell if the root of a project is a directory
     let skip_pruning = if let Some(path) = &project.tree.path {
+        let root_path = project.folder_location().join(path.path());
         let middleware =
-            Middleware::middleware_for_path(vfs, &project.sync_rules, path.path()).unwrap();
+            Middleware::middleware_for_path(vfs, &project.sync_rules, &root_path).unwrap();
         if let Some(middleware) = middleware {
             middleware.is_dir()
         } else {
@@ -1139,8 +1141,6 @@ pub fn syncback_loop(
         strip_unknown_root_children(&mut new_tree, old_tree);
     }
 
-    log::debug!("Collecting referents for new DOM...");
-    let deferred_referents = collect_referents(&new_tree);
     let ids_on_disk = ids_on_disk(&new_tree, old_tree.inner());
 
     // Remove any properties that are manually blocked from syncback via the
@@ -1163,6 +1163,11 @@ pub fn syncback_loop(
             }
         }
     }
+
+    // Excluded reference properties cannot grant authority to rewrite target markers.
+    // Collect before pruning targets so permitted dangling links can still be cleared.
+    log::debug!("Collecting referents for new DOM...");
+    let deferred_referents = collect_referents(&new_tree);
 
     // Handle removing the current camera.
     if let Some(syncback_rules) = &project.syncback_rules {
@@ -1286,6 +1291,8 @@ pub fn syncback_loop(
 
     let mut fs_snapshot = FsSnapshot::new();
     let mut file_owners = HashMap::new();
+    let mut directory_orders = Vec::new();
+    let mut completed_paths = HashMap::new();
 
     while let Some(snapshot) = snapshots.pop() {
         let inst_path = snapshot.get_new_inst_path(snapshot.new);
@@ -1307,15 +1314,37 @@ pub fn syncback_loop(
             }
         }
 
-        if let Some((children, _)) = syncback_snapshot(
+        let referent = snapshot.new;
+        if let Some((children, written_path)) = syncback_snapshot_with_order(
             snapshot,
             &ignore_patterns,
             project,
             &relayout,
             &mut fs_snapshot,
             &mut file_owners,
+            Some(&mut directory_orders),
         )? {
+            completed_paths.insert(referent, written_path);
             snapshots.extend(children);
+        }
+    }
+
+    for order in directory_orders {
+        if let Some((path, contents)) = order.finalize(&completed_paths, &fs_snapshot)? {
+            // Required metadata must not be silently dropped by the merge filter.
+            if !is_valid_path(&ignore_patterns, project.folder_location(), &path) {
+                return Err(IgnoreConflict(format!(
+                    "Cannot exclude required directory child order metadata at {}",
+                    path.display()
+                ))
+                .into());
+            }
+            fs_snapshot.merge_with_filter(
+                FsSnapshot::new().with_added_file(path, contents),
+                |path| is_valid_path(&ignore_patterns, project.folder_location(), path),
+                order.owner(),
+                &mut file_owners,
+            )?;
         }
     }
 
@@ -1363,12 +1392,32 @@ pub fn syncback_loop(
 /// when the project's rules leave the instance out, or a model file already
 /// holds exactly this subtree. Instances in `relayout` are always rewritten.
 fn syncback_snapshot<'sync>(
+    snapshot: SyncbackSnapshot<'sync>,
+    ignore_patterns: &Option<Vec<IgnorableGlob>>,
+    project: &Project,
+    relayout: &HashSet<Ref>,
+    fs_snapshot: &mut FsSnapshot,
+    file_owners: &mut HashMap<PathBuf, Ref>,
+) -> anyhow::Result<Option<(Vec<SyncbackSnapshot<'sync>>, PathBuf)>> {
+    syncback_snapshot_with_order(
+        snapshot,
+        ignore_patterns,
+        project,
+        relayout,
+        fs_snapshot,
+        file_owners,
+        None,
+    )
+}
+
+fn syncback_snapshot_with_order<'sync>(
     mut snapshot: SyncbackSnapshot<'sync>,
     ignore_patterns: &Option<Vec<IgnorableGlob>>,
     project: &Project,
     relayout: &HashSet<Ref>,
     fs_snapshot: &mut FsSnapshot,
     file_owners: &mut HashMap<PathBuf, Ref>,
+    directory_orders: Option<&mut Vec<DirectoryChildOrder<'sync>>>,
 ) -> anyhow::Result<Option<(Vec<SyncbackSnapshot<'sync>>, PathBuf)>> {
     if let Some(old) = snapshot
         .old_inst()
@@ -1550,11 +1599,10 @@ fn syncback_snapshot<'sync>(
                     "{file_name}.{}",
                     extension_for_middleware(new_middleware)
                 ));
-                // The model file is named by its own middleware, not by the
-                // directory that could not be written.
-                let new_snapshot = snapshot
-                    .with_new_path(path, snapshot.new, snapshot.old)
-                    .middleware(new_middleware);
+                // Retarget this same instance, preserving fresh identity provenance
+                // without granting it an old source, middleware or hash authority.
+                let mut new_snapshot = snapshot.clone().middleware(new_middleware);
+                new_snapshot.path = path;
                 log::warn!(
                     "Could not syncback {inst_path} as a Directory because: {err}.\n\
                     It will instead be synced back as a {new_middleware:?}."
@@ -1634,6 +1682,16 @@ fn syncback_snapshot<'sync>(
 
         // TODO provide replacement snapshots for e.g. two way sync
 
+        if middleware.is_dir() && written_path == snapshot.path {
+            if let Some(order) = DirectoryChildOrder::new(&snapshot, &syncback)? {
+                order.validate_staged(&syncback.fs_snapshot, |path| {
+                    is_valid_path(ignore_patterns, project_path, path)
+                })?;
+                if let Some(orders) = directory_orders {
+                    orders.push(order);
+                }
+            }
+        }
         fs_snapshot.merge_with_filter(
             syncback.fs_snapshot,
             |path| is_valid_path(ignore_patterns, project_path, path),
@@ -3433,7 +3491,10 @@ mod test {
             snapshot.write_to_vfs(&root, session.vfs()).unwrap();
             let saved: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-            assert_eq!(saved["attributes"]["Amount"].as_f64(), Some(value.max(0.0)));
+            assert_eq!(
+                saved["attributes"]["Amount"].as_f64().unwrap().to_bits(),
+                value.to_bits()
+            );
         }
     }
 

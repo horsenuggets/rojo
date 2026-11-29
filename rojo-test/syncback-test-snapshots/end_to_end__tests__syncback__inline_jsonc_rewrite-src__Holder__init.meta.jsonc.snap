@@ -14,5 +14,13 @@ expression: src/Holder/init.meta.jsonc
             "className": "Folder",
             "name": "Second"
         }
+    ],
+    "childOrder": [
+        {
+            "inline": 0
+        },
+        {
+            "inline": 1
+        }
     ]
 }

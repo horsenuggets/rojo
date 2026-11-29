@@ -9,20 +9,16 @@ use anyhow::Context as _;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::ser::{Formatter, PrettyFormatter};
 
-const INTEGER_TOLERANCE: f64 = 0.000001;
-
-/// An absolute tolerance avoids discarding meaningful fractions at large magnitudes.
-pub(crate) fn rounded_integer(value: f64) -> Option<f64> {
-    let rounded = value.round();
-    (value.is_finite() && (value - rounded).abs() <= INTEGER_TOLERANCE)
-        .then_some(if rounded == 0.0 { 0.0 } else { rounded })
+/// Only omit the decimal part when doing so preserves the native value.
+fn exact_integer(value: f64) -> Option<f64> {
+    (value.is_finite() && value.fract() == 0.0).then_some(if value == 0.0 { 0.0 } else { value })
 }
 
 struct FileFormatter(PrettyFormatter<'static>);
 
 impl Formatter for FileFormatter {
     fn write_f32<W: ?Sized + Write>(&mut self, writer: &mut W, value: f32) -> io::Result<()> {
-        if let Some(integer) = rounded_integer(f64::from(value)) {
+        if let Some(integer) = exact_integer(f64::from(value)) {
             write!(writer, "{integer:.0}")
         } else {
             self.0.write_f32(writer, value)
@@ -30,7 +26,7 @@ impl Formatter for FileFormatter {
     }
 
     fn write_f64<W: ?Sized + Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
-        if let Some(integer) = rounded_integer(value) {
+        if let Some(integer) = exact_integer(value) {
             write!(writer, "{integer:.0}")
         } else {
             self.0.write_f64(writer, value)
@@ -240,34 +236,60 @@ mod tests {
     }
 
     #[test]
-    fn floats_near_integers_are_normalized() {
+    fn only_exact_integers_are_formatted_as_integers() {
         for (input, expected) in [
             (2.0, "2"),
             (-2.0, "-2"),
             (-0.0, "0"),
-            (1.0000005, "1"),
-            (0.9999995, "1"),
-            (-1.0000005, "-1"),
-            (-0.9999995, "-1"),
-            (0.000001, "0"),
-            (-0.000001, "0"),
+            (1.0000005, "1.0000005"),
+            (0.9999995, "0.9999995"),
+            (-1.0000005, "-1.0000005"),
+            (-0.9999995, "-0.9999995"),
+            (0.000001, "1e-6"),
+            (-0.000001, "-1e-6"),
             (1.000002, "1.000002"),
             (0.999998, "0.999998"),
             (0.000002, "2e-6"),
             (0.25, "0.25"),
             (1_000_000_000.25, "1000000000.25"),
         ] {
-            let expected = format!("{expected}\n");
             let actual = to_string_pretty(&input).unwrap();
-            assert_eq!(actual, expected, "{input}");
-            assert_eq!(to_string_pretty(&input).unwrap(), actual);
+            assert_eq!(actual, format!("{expected}\n"), "{input}");
             let parsed: f64 = from_str(&actual).unwrap();
+            // JSON deliberately canonicalizes signed zero, but no nonzero value.
+            let expected = if input == 0.0 { 0.0_f64 } else { input };
+            assert_eq!(parsed.to_bits(), expected.to_bits(), "{input}");
             assert_eq!(to_string_pretty(&parsed).unwrap(), actual);
         }
         assert_eq!(to_string_pretty(&2.0_f32).unwrap(), "2\n");
-        assert_eq!(to_string_pretty(&1.0000005_f32).unwrap(), "1\n");
-        assert_eq!(to_string_pretty(&1.000002_f32).unwrap(), "1.000002\n");
+        assert_eq!(to_string_pretty(&1.0000005_f32).unwrap(), "1.0000005\n");
         assert_eq!(to_string_pretty(&0.6_f32).unwrap(), "0.6\n");
+    }
+
+    #[test]
+    fn native_neighbors_of_integers_and_old_threshold_round_trip() {
+        for base in [0.0_f64, 0.000001, 1.0, 2.0] {
+            for bits in base.to_bits().saturating_sub(1)..=base.to_bits() + 1 {
+                for value in [f64::from_bits(bits), -f64::from_bits(bits)] {
+                    let text = to_string_pretty(&value).unwrap();
+                    let parsed: f64 = from_str(&text).unwrap();
+                    let expected = if value == 0.0 { 0.0_f64 } else { value };
+                    assert_eq!(parsed.to_bits(), expected.to_bits(), "{text}");
+                    assert_eq!(to_string_pretty(&parsed).unwrap(), text);
+                }
+            }
+        }
+        for base in [0.0_f32, 0.000001, 1.0, 2.0] {
+            for bits in base.to_bits().saturating_sub(1)..=base.to_bits() + 1 {
+                for value in [f32::from_bits(bits), -f32::from_bits(bits)] {
+                    let text = to_string_pretty(&value).unwrap();
+                    let parsed: f32 = from_str(&text).unwrap();
+                    let expected = if value == 0.0 { 0.0_f32 } else { value };
+                    assert_eq!(parsed.to_bits(), expected.to_bits(), "{text}");
+                    assert_eq!(to_string_pretty(&parsed).unwrap(), text);
+                }
+            }
+        }
     }
 
     #[test]
@@ -284,7 +306,7 @@ mod tests {
                 "    \"array\": [\n",
                 "        1,\n",
                 "        {\n",
-                "            \"Float64\": -2\n",
+                "            \"Float64\": -2.0000005\n",
                 "        },\n",
                 "        [],\n",
                 "        {}\n",

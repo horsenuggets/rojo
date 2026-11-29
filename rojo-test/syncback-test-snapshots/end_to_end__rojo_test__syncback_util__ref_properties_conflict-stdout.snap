@@ -4,3 +4,4 @@ expression: "String::from_utf8_lossy(&output.stdout)"
 ---
 Writing src/Pointer_2.model.json
 Writing src/Target_2.model.json
+Writing src/init.meta.json

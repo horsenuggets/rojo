@@ -4,6 +4,7 @@ expression: "String::from_utf8_lossy(&output.stdout)"
 ---
 Writing src/ChildWithDuplicates.rbxm
 Writing src/ChildWithoutDuplicates/Child/.gitkeep
+Writing src/ChildWithoutDuplicates/init.meta.json
 Writing src/ChildWithoutDuplicates
 Writing src/ChildWithoutDuplicates/Child
 Removing src/ChildWithDuplicates

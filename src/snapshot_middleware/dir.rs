@@ -1,16 +1,13 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
 use anyhow::Context;
 use memofs::{DirEntry, IoResultExt as _, Vfs};
 use rayon::prelude::*;
-use rbx_dom_weak::{
-    types::{Ref, Variant},
-    ustr, Ustr,
-};
+use rbx_dom_weak::{types::Ref, Ustr};
 
 use crate::{
     snapshot::{
@@ -20,14 +17,15 @@ use crate::{
     syncback::{
         directory_middleware_for_instance, extension_for_middleware, filter_properties,
         free_child_stem, hash_json_instance, instances_as_directories, is_valid_path,
-        sibling_number, sibling_order_key, unique_child_stems, FsSnapshot, SyncbackReturn,
-        SyncbackSnapshot,
+        rojo_id_attribute, sibling_number, sibling_order_key, unique_child_stems, FsSnapshot,
+        SyncbackReturn, SyncbackSnapshot,
     },
-    REF_ID_ATTRIBUTE_NAME,
 };
 
 use super::{
-    meta_file::{serialize_values, DirectoryMetadata, InlineInstance},
+    meta_file::{
+        child_file_source, serialize_values, ChildSource, DirectoryMetadata, InlineInstance,
+    },
     snapshot_from_vfs, Middleware,
 };
 
@@ -178,9 +176,14 @@ fn order_duplicate_siblings(children: Vec<(u64, InstanceSnapshot)>) -> Vec<Insta
 pub fn syncback_dir<'sync>(
     snapshot: &SyncbackSnapshot<'sync>,
 ) -> anyhow::Result<SyncbackReturn<'sync>> {
+    let (meta_path, _) = super::meta_file::metadata_write_path(
+        snapshot.vfs(),
+        &snapshot.path.join("init.meta.json"),
+    )?;
     let new_inst = snapshot.new_inst();
 
     let mut meta = DirectoryMetadata::from_syncback_snapshot(snapshot, snapshot.path.clone())?;
+    let owns_instance_values = meta.is_some();
     // Inline children only exist in the metadata, so they need a file to land in.
     let inline = meta.is_some() && should_inline(snapshot);
     let mut dir_syncback = if inline {
@@ -196,24 +199,34 @@ pub fn syncback_dir<'sync>(
             .with_not_found()?
             .is_some_and(|metadata| metadata.is_file()))
     };
-    let json_path = snapshot.path.join("init.meta.json");
     let jsonc_path = snapshot.path.join("init.meta.jsonc");
-    // An existing JSONC file is rewritten in place. A second init.meta.json next
-    // to it would be read too and load its inline children twice.
-    let meta_path = if is_file(&jsonc_path)? && !is_file(&json_path)? {
-        jsonc_path.clone()
-    } else {
-        json_path
-    };
     let was_inline = has_inline_children(snapshot);
 
+    if !owns_instance_values {
+        meta = project_root_child_order(snapshot, &dir_syncback)?;
+    } else if !inline {
+        // Read the persisted owner, since ignored trees may be absent from the old tree.
+        if let Some(contents) = snapshot.vfs().read(&meta_path).with_not_found()? {
+            let existing = DirectoryMetadata::from_slice(&contents, meta_path.clone())?;
+            validate_inline_materialization(snapshot, &dir_syncback, &existing.children)?;
+        }
+    }
     let mut wrote_meta = false;
     if let Some(meta) = &mut meta {
-        if new_inst.class != "Folder" {
+        if owns_instance_values && new_inst.class != "Folder" {
             meta.class_name = Some(new_inst.class);
         }
         if inline {
-            meta.children = inline_children(snapshot, snapshot.new, snapshot.old);
+            meta.children = inline_children(
+                snapshot,
+                snapshot.new,
+                snapshot
+                    .old
+                    .or_else(|| materialized_inline_source(snapshot)),
+            );
+            if snapshot.is_scoped() {
+                meta.child_order = scoped_inline_child_order(snapshot);
+            }
         }
 
         // Metadata that used to hold inline children is rewritten even when it
@@ -266,6 +279,470 @@ pub fn syncback_dir<'sync>(
     }
 
     Ok(dir_syncback)
+}
+
+/// Project values stay in their declaration; physical ordering belongs to the directory.
+/// Validate actual allocated outputs before removing the only owner of inline children.
+pub(super) fn project_root_child_order(
+    snapshot: &SyncbackSnapshot,
+    output: &SyncbackReturn,
+) -> anyhow::Result<Option<DirectoryMetadata>> {
+    if snapshot.is_scoped() {
+        return Ok(None);
+    }
+    let mut existing = false;
+    for extension in ["json", "jsonc"] {
+        existing |= snapshot
+            .vfs()
+            .read(snapshot.path.join(format!("init.meta.{extension}")))
+            .with_not_found()?
+            .is_some();
+    }
+    let order = file_child_order(snapshot, output)?;
+    if file_child_order_is_default(
+        snapshot,
+        &output
+            .children
+            .iter()
+            .map(|child| child.new)
+            .zip(order.iter().cloned())
+            .collect::<Vec<_>>(),
+    ) && !existing
+    {
+        return Ok(None);
+    }
+    let mut ordering = DirectoryMetadata::from_child_order(snapshot, order)?;
+    validate_inline_materialization(snapshot, output, &ordering.children)?;
+    ordering.children.clear();
+    Ok(Some(ordering))
+}
+
+/// Validate allocated outputs before rewriting the only persisted owner of inline children.
+fn validate_inline_materialization(
+    snapshot: &SyncbackSnapshot,
+    output: &SyncbackReturn,
+    children: &[InlineInstance],
+) -> anyhow::Result<()> {
+    if children.is_empty() {
+        return Ok(());
+    }
+    // Excluded descendants may already be absent from the projected old tree.
+    let parent = snapshot.get_new_inst_path(snapshot.new);
+    let ignored_inline_tree = children.iter().any(|child| {
+        let name = child.name.as_deref().unwrap_or(child.class_name.as_str());
+        let path = if parent.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{parent}/{name}")
+        };
+        snapshot.ignore_tree().is_some_and(|ignored| {
+            ignored
+                .iter()
+                .any(|tree| path.starts_with(tree) || tree.starts_with(&format!("{path}/")))
+        })
+    });
+    if ignored_inline_tree || materialization_blocked_by_ignore_paths(snapshot, output)? {
+        return Err(crate::syncback::IgnoreConflict(
+            "Cannot materialize inline children across ignored paths or trees".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn materialization_blocked_by_ignore_paths(
+    snapshot: &SyncbackSnapshot,
+    output: &SyncbackReturn,
+) -> anyhow::Result<bool> {
+    let Some(rules) = &snapshot.project().syncback_rules else {
+        return Ok(false);
+    };
+    let globs = Some(rules.compile_globs()?);
+    let base = snapshot.project().folder_location();
+    let allowed = |path: &Path| is_valid_path(&globs, base, path);
+    if !allowed(&snapshot.path.join("init.meta.json"))
+        || !allowed(&snapshot.path.join("init.meta.jsonc"))
+    {
+        return Ok(true);
+    }
+    // Middleware staging bypasses the traversal's ignoreTrees check. Validate incoming
+    // logical paths too, including descendants absorbed by an inline or model carrier.
+    if !rules.ignore_trees.is_empty() {
+        let mut incoming: Vec<_> = output.children.iter().map(|child| child.new).collect();
+        while let Some(referent) = incoming.pop() {
+            let path = snapshot.get_new_inst_path(referent);
+            if rules
+                .ignore_trees
+                .iter()
+                .any(|ignored| path.starts_with(ignored.as_str()))
+            {
+                return Ok(true);
+            }
+            incoming.extend(snapshot.get_new_instance(referent).unwrap().children());
+        }
+    }
+    let mut pending: Vec<_> = output
+        .children
+        .iter()
+        .map(|child| SyncbackSnapshot {
+            data: child.data,
+            old: child.old,
+            metadata_source: child.metadata_source,
+            new: child.new,
+            path: child.path.clone(),
+            middleware: child.middleware,
+        })
+        .collect();
+    while let Some(child) = pending.pop() {
+        if !allowed(&child.path) {
+            return Ok(true);
+        }
+        let staged = crate::syncback::get_best_middleware(&child)
+            .syncback(&child)
+            .map_err(|error| {
+                crate::syncback::IgnoreConflict(format!(
+                    "Cannot validate inline materialization at {}. {error:#}",
+                    child.path.display()
+                ))
+            })?;
+        if staged
+            .fs_snapshot
+            .added_paths()
+            .iter()
+            .any(|path| !allowed(path))
+        {
+            return Ok(true);
+        }
+        pending.extend(staged.children);
+    }
+    Ok(false)
+}
+
+/// Raw inline indices change when their serialized array is rewritten. Keep surviving
+/// inline slots among physical siblings, then fill them in incoming inline order.
+fn scoped_inline_child_order(snapshot: &SyncbackSnapshot) -> Vec<ChildSource> {
+    let old_children: Vec<_> = snapshot
+        .old_inst()
+        .into_iter()
+        .flat_map(|old| old.children().to_vec())
+        .filter_map(|child| snapshot.get_old_instance(child))
+        .collect();
+    let old_inline: Vec<_> = old_children
+        .iter()
+        .copied()
+        .filter(|child| child.metadata().instigating_source.is_none())
+        .collect();
+    let surviving: HashSet<_> =
+        pair_children(snapshot, snapshot.new_inst().children(), &old_inline)
+            .into_iter()
+            .flatten()
+            .map(|child| child.id())
+            .collect();
+    let mut next_inline = 0;
+    let mut order = Vec::new();
+    for child in old_children {
+        if child.metadata().instigating_source.is_none() {
+            if surviving.contains(&child.id()) {
+                order.push(ChildSource::Inline {
+                    inline: next_inline,
+                });
+                next_inline += 1;
+            }
+        } else if let Some(source) = child_file_source(child.metadata(), &snapshot.path) {
+            order.push(source);
+        }
+    }
+    order.extend(
+        (next_inline..snapshot.new_inst().children().len())
+            .map(|inline| ChildSource::Inline { inline }),
+    );
+    order
+}
+
+/// Describes the same child sources the directory writer allocates, in native
+/// order. Initializer directories use this too, but never inline their children.
+/// Reusing the writer keeps suffixes, sanitized names and retained paths aligned.
+pub(super) fn child_order_for_syncback(
+    snapshot: &SyncbackSnapshot,
+) -> anyhow::Result<Vec<ChildSource>> {
+    if crate::syncback::get_best_middleware(snapshot) == Middleware::Dir && should_inline(snapshot)
+    {
+        return Ok((0..snapshot.new_inst().children().len())
+            .map(|inline| ChildSource::Inline { inline })
+            .collect());
+    }
+    let output = syncback_dir_no_meta(snapshot)?;
+    file_child_order(snapshot, &output)
+}
+
+fn file_child_order_is_default(snapshot: &SyncbackSnapshot, order: &[(Ref, ChildSource)]) -> bool {
+    if order.len() < 2 {
+        return true;
+    }
+    default_file_child_order(snapshot, order)
+        .into_iter()
+        .eq(order.iter().map(|(referent, _)| *referent))
+}
+
+fn default_file_child_order(snapshot: &SyncbackSnapshot, order: &[(Ref, ChildSource)]) -> Vec<Ref> {
+    let mut children: Vec<_> = order
+        .iter()
+        .map(|(referent, source)| {
+            let instance = snapshot.get_new_instance(*referent).unwrap();
+            let mut child = InstanceSnapshot::new()
+                .name(instance.name.clone())
+                .class_name(instance.class);
+            child.snapshot_id = *referent;
+            let ChildSource::File { file } = source else {
+                unreachable!("Physical ordering only contains file selectors");
+            };
+            (file.clone(), child)
+        })
+        .collect();
+    children.sort_by_cached_key(|(filename, _)| {
+        let (base, suffix) = sibling_order_key(filename);
+        (base.into_owned(), suffix)
+    });
+    let children = order_duplicate_siblings(
+        children
+            .into_iter()
+            .map(|(filename, child)| {
+                (
+                    sibling_number(&filename, &child.name, &child.class_name),
+                    child,
+                )
+            })
+            .collect(),
+    );
+    children
+        .into_iter()
+        .map(|child| child.snapshot_id)
+        .collect()
+}
+
+fn file_child_order(
+    snapshot: &SyncbackSnapshot,
+    output: &SyncbackReturn,
+) -> anyhow::Result<Vec<ChildSource>> {
+    output
+        .children
+        .iter()
+        .map(|child| {
+            if let Some(source) = child
+                .old_inst()
+                .filter(|old| old.metadata().middleware == Some(Middleware::Project))
+                .and_then(|old| child_file_source(old.metadata(), &snapshot.path))
+            {
+                return Ok(source);
+            }
+            // Package mounts may point outside this directory. Keep their allocated
+            // physical entry rather than deriving a selector from a logical name.
+            direct_child_source(&snapshot.path, &child.path)
+        })
+        .collect()
+}
+
+fn direct_child_source(parent: &Path, path: &Path) -> anyhow::Result<ChildSource> {
+    anyhow::ensure!(
+        path.parent() == Some(parent),
+        "Directory child source must be a direct relative filename"
+    );
+    let file = path
+        .strip_prefix(parent)?
+        .to_str()
+        .context("Directory child source is not valid UTF-8")?
+        .to_owned();
+    Ok(ChildSource::File { file })
+}
+
+/// Only live directory outputs retain an intent. Child middleware can still change
+/// physical filenames during traversal, so no speculative serialization is needed.
+pub(crate) struct DirectoryChildOrder<'sync> {
+    snapshot: SyncbackSnapshot<'sync>,
+    children: Vec<(Ref, ChildSource)>,
+    retained_projects: HashSet<Ref>,
+}
+
+impl<'sync> DirectoryChildOrder<'sync> {
+    pub(crate) fn new(
+        snapshot: &SyncbackSnapshot<'sync>,
+        output: &SyncbackReturn<'sync>,
+    ) -> anyhow::Result<Option<Self>> {
+        // Empty outputs include wholly inline metadata arrays. Scoped ordering has
+        // its own file/inline-slot semantics and never participates in this pass.
+        if snapshot.is_scoped() || output.children.is_empty() {
+            return Ok(None);
+        }
+        let children = output
+            .children
+            .iter()
+            .map(|child| child.new)
+            .zip(file_child_order(snapshot, output)?)
+            .collect();
+        let retained_projects = output
+            .children
+            .iter()
+            .filter(|child| {
+                child
+                    .old_inst()
+                    .is_some_and(|old| old.metadata().middleware == Some(Middleware::Project))
+            })
+            .map(|child| child.new)
+            .collect();
+        Ok(Some(Self {
+            snapshot: snapshot.clone(),
+            children,
+            retained_projects,
+        }))
+    }
+
+    pub(crate) fn owner(&self) -> Ref {
+        self.snapshot.new
+    }
+
+    /// Required initial ordering must survive the merge filter even if no child
+    /// changes filename. Only excluded staged sidecars need retained-order discovery.
+    pub(crate) fn validate_staged(
+        &self,
+        staged: &FsSnapshot,
+        allowed: impl Fn(&Path) -> bool,
+    ) -> anyhow::Result<()> {
+        let Some(excluded) = staged.added_files().into_iter().find(|path| {
+            path.parent() == Some(self.snapshot.path.as_path())
+                && path
+                    .file_name()
+                    .is_some_and(|name| name == "init.meta.json" || name == "init.meta.jsonc")
+                && !allowed(path)
+        }) else {
+            return Ok(());
+        };
+
+        // An excluded rewrite leaves the old override active, even when the requested
+        // order is the filesystem default. Reuse the reader's exact selector semantics
+        // over the planned discovery entries, so missing selectors and new files behave
+        // just as they will on the next build. Unrelated metadata values have no vote.
+        let sources: HashMap<_, _> = self.children.iter().cloned().collect();
+        let mut retained: Vec<_> = default_file_child_order(&self.snapshot, &self.children)
+            .into_iter()
+            .map(|id| sources[&id].clone())
+            .collect();
+        let changes = staged.file_changes();
+        for extension in ["json", "jsonc"] {
+            let path = self.snapshot.path.join(format!("init.meta.{extension}"));
+            let change = allowed(&path)
+                .then(|| changes.iter().find(|(candidate, _)| *candidate == path))
+                .flatten();
+            let bytes = match change {
+                Some((_, Some(bytes))) => Some(bytes.to_vec()),
+                Some((_, None)) => None,
+                None => self
+                    .snapshot
+                    .vfs()
+                    .read(&path)
+                    .with_not_found()?
+                    .map(|bytes| bytes.as_ref().clone()),
+            };
+            if let Some(bytes) = bytes {
+                retained = DirectoryMetadata::from_slice(&bytes, path)?.order_sources(retained);
+            }
+        }
+        if !retained
+            .iter()
+            .eq(self.children.iter().map(|(_, source)| source))
+        {
+            return Err(crate::syncback::IgnoreConflict(format!(
+                "Cannot exclude required directory child order metadata at {}",
+                excluded.display()
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Reuse the actual staged metadata, not a reconstruction from the old tree.
+    /// The common case exits before metadata lookup, reads, parsing or serialization.
+    pub(crate) fn finalize(
+        &self,
+        completed: &HashMap<Ref, PathBuf>,
+        staged: &FsSnapshot,
+    ) -> anyhow::Result<Option<(PathBuf, Vec<u8>)>> {
+        let order = self
+            .children
+            .iter()
+            .map(|(referent, source)| {
+                let source = if self.retained_projects.contains(referent) {
+                    // Inner project output can redirect elsewhere, but discovery
+                    // still uses the retained entry in this parent directory.
+                    source.clone()
+                } else if let Some(path) = completed.get(referent) {
+                    direct_child_source(&self.snapshot.path, path)?
+                } else {
+                    // Unchanged or excluded children keep their existing allocation.
+                    source.clone()
+                };
+                Ok((*referent, source))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if order == self.children {
+            return Ok(None);
+        }
+
+        super::meta_file::metadata_write_path(
+            self.snapshot.vfs(),
+            &self.snapshot.path.join("init.meta.json"),
+        )?;
+        let paths = [
+            self.snapshot.path.join("init.meta.json"),
+            self.snapshot.path.join("init.meta.jsonc"),
+        ];
+        let changes = staged.file_changes();
+        let read_metadata = |bytes: &[u8], path: &Path| -> anyhow::Result<DirectoryMetadata> {
+            let mut metadata: DirectoryMetadata =
+                crate::json::from_slice_with_context(bytes, || {
+                    format!(
+                        "Could not read directory child order metadata at {}",
+                        path.display()
+                    )
+                })?;
+            metadata.path = path.to_owned();
+            Ok(metadata)
+        };
+        let mut metadata = None;
+        for path in &paths {
+            if let Some((_, Some(bytes))) = changes.iter().find(|(candidate, _)| *candidate == path)
+            {
+                metadata = Some((path.clone(), read_metadata(bytes, path)?));
+                break;
+            }
+        }
+        if metadata.is_none() {
+            for path in &paths {
+                // A removed sidecar is not an existing owner of the final layout.
+                if changes
+                    .iter()
+                    .any(|(candidate, bytes)| *candidate == path && bytes.is_none())
+                {
+                    continue;
+                }
+                if let Some(bytes) = self.snapshot.vfs().read(path).with_not_found()? {
+                    metadata = Some((path.clone(), read_metadata(&bytes, path)?));
+                    break;
+                }
+            }
+        }
+        let (path, mut metadata) = match metadata {
+            Some(metadata) => metadata,
+            None if file_child_order_is_default(&self.snapshot, &order) => return Ok(None),
+            None => {
+                let path = paths[0].clone();
+                (path.clone(), read_metadata(b"{}", &path)?)
+            }
+        };
+        metadata.child_order = order.into_iter().map(|(_, source)| source).collect();
+        let bytes = crate::json::to_vec_pretty(&metadata)
+            .context("Could not serialize finalized directory child order")?;
+        Ok(Some((path, bytes)))
+    }
 }
 
 /// Returns whether a directory should store its whole subtree in its
@@ -658,16 +1135,6 @@ fn directory_fresh_outputs(
         }
     }
     needs_fresh
-}
-
-fn rojo_id_attribute(instance: &rbx_dom_weak::Instance) -> Option<&str> {
-    match instance.properties.get(&ustr("Attributes")) {
-        Some(Variant::Attributes(attributes)) => match attributes.get(REF_ID_ATTRIBUTE_NAME) {
-            Some(Variant::String(id)) => Some(id),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// Class replacements cannot retain a class-defining initializer, or keep a file
@@ -1189,6 +1656,7 @@ pub fn syncback_dir_no_meta<'sync>(
     } else {
         children_by_name(snapshot, &mut children, &mut removed_children)?;
     }
+    retain_materialized_inline_metadata(snapshot, &mut children);
 
     let mut fs_snapshot = FsSnapshot::new();
 
@@ -1215,6 +1683,113 @@ pub fn syncback_dir_no_meta<'sync>(
         children,
         removed_children,
     })
+}
+
+/// Inline provenance carries authored IDs, but never lends an old path or middleware
+/// to a freshly allocated file. Removed physical owners remain root-metadata-only.
+fn materialized_inline_source(snapshot: &SyncbackSnapshot) -> Option<Ref> {
+    snapshot.metadata_source.filter(|old| {
+        snapshot
+            .get_old_instance(*old)
+            .is_some_and(|instance| instance.metadata().instigating_source.is_none())
+    })
+}
+
+fn retain_materialized_inline_metadata(
+    snapshot: &SyncbackSnapshot,
+    children: &mut [SyncbackSnapshot],
+) {
+    let old_inline: Vec<_> = snapshot
+        .old
+        .or_else(|| materialized_inline_source(snapshot))
+        .and_then(|old| snapshot.get_old_instance(old))
+        .into_iter()
+        .flat_map(|old| old.children().to_vec())
+        .filter_map(|old| snapshot.get_old_instance(old))
+        .filter(|old| old.metadata().instigating_source.is_none())
+        .collect();
+    let fresh: Vec<_> = children
+        .iter()
+        .enumerate()
+        .filter(|(_, child)| child.old.is_none() && child.metadata_source.is_none())
+        .map(|(index, child)| (index, child.new))
+        .collect();
+    let new: Vec<_> = fresh.iter().map(|(_, referent)| *referent).collect();
+    for ((index, _), old) in fresh
+        .into_iter()
+        .zip(pair_children(snapshot, &new, &old_inline))
+    {
+        if let Some(old) = old {
+            children[index].metadata_source = Some(old.id());
+        }
+    }
+}
+
+/// Validate the actual model carrier, including one selected after directory failure.
+/// An existing directory lends its whole owned subtree. Fresh provenance remains
+/// source-less only; a removed physical owner must not lend unrelated descendants.
+pub(super) fn validate_inline_model_identity(snapshot: &SyncbackSnapshot) -> anyhow::Result<()> {
+    let physical_owner = snapshot.old.filter(|old| {
+        snapshot.get_old_instance(*old).is_some_and(|instance| {
+            instance
+                .metadata()
+                .middleware
+                .is_some_and(|middleware| middleware.is_dir())
+        })
+    });
+    if physical_owner
+        .or_else(|| materialized_inline_source(snapshot))
+        .is_some_and(|old| {
+            has_unrepresented_inline_descendant_id(
+                snapshot,
+                snapshot.new,
+                old,
+                physical_owner.is_some(),
+            )
+        })
+    {
+        return Err(crate::syncback::OwnershipConflict(format!(
+            "Cannot materialize {} as a model without discarding nested inline identity",
+            snapshot.path.display()
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn has_unrepresented_inline_descendant_id(
+    snapshot: &SyncbackSnapshot,
+    new: Ref,
+    old: Ref,
+    include_physical: bool,
+) -> bool {
+    let mut pending = vec![(new, old)];
+    while let Some((new, old)) = pending.pop() {
+        let new_children = snapshot.get_new_instance(new).unwrap().children();
+        let old_children: Vec<_> = snapshot
+            .get_old_instance(old)
+            .unwrap()
+            .children()
+            .iter()
+            .filter_map(|old| snapshot.get_old_instance(*old))
+            .filter(|old| include_physical || old.metadata().instigating_source.is_none())
+            .collect();
+        for (new, old) in
+            new_children
+                .iter()
+                .zip(pair_children(snapshot, new_children, &old_children))
+        {
+            if let Some(old) = old {
+                if old.metadata().specified_id.is_some()
+                    && rojo_id_attribute(snapshot.get_new_instance(*new).unwrap()).is_none()
+                {
+                    return true;
+                }
+                pending.push((*new, old.id()));
+            }
+        }
+    }
+    false
 }
 
 /// Pairs the children of a directory with the old tree by Instance name, which
@@ -1256,10 +1831,12 @@ fn children_by_name<'sync>(
             let new_child = snapshot.get_new_instance(*new_child_ref).unwrap();
             if let Some(old_child) = old_child_map.remove(new_child.name.as_str()) {
                 if old_child.metadata().relevant_paths.is_empty() {
-                    log::debug!(
-                        "Skipping instance {} because it doesn't exist on the disk",
-                        old_child.name()
-                    );
+                    // Inline children have no separate source to retain. A full
+                    // directory export must materialize them before clearing metadata,
+                    // but source-less project nodes still belong to the project writer.
+                    if old_child.metadata().instigating_source.is_none() {
+                        children.push(snapshot.with_joined_path(*new_child_ref, None)?);
+                    }
                     continue;
                 } else if matches!(
                     old_child.metadata().instigating_source,
@@ -1301,6 +1878,7 @@ mod test {
     use super::*;
 
     use memofs::{InMemoryFs, VfsSnapshot};
+    use rbx_dom_weak::{types::Variant, ustr};
 
     use crate::syncback::sanitize_stem;
 
@@ -1340,6 +1918,1435 @@ mod test {
                 .unwrap()
                 .unwrap(),
         )
+    }
+
+    #[test]
+    fn dual_directory_metadata_refuses_before_duplicate_name_fallback() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        let (vfs, project, recording) = directory_syncback_fixture(
+            VfsSnapshot::dir([(
+                "Holder",
+                VfsSnapshot::dir([
+                    ("init.meta.json", VfsSnapshot::file("{}")),
+                    ("init.meta.jsonc", VfsSnapshot::file("// Second owner.\n{}")),
+                ]),
+            )]),
+            "{}",
+        );
+        let mut tree = directory_syncback_tree(&vfs, &project);
+        let before = vfs.snapshot_tree(Path::new("/project")).unwrap();
+        let incoming = WeakDom::new(
+            InstanceBuilder::new("Folder")
+                .with_name("Test")
+                .with_child(
+                    InstanceBuilder::new("Folder")
+                        .with_name("Holder")
+                        .with_child(InstanceBuilder::new("Folder").with_name("Twin"))
+                        .with_child(InstanceBuilder::new("Folder").with_name("Twin")),
+                )
+                .with_child(InstanceBuilder::new("Folder").with_name("Added")),
+        );
+        recording.start();
+        let error = crate::syncback::syncback_loop(&vfs, &mut tree, incoming, &project)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("hold this instance's metadata"),
+            "{error:#}"
+        );
+        assert!(recording.stop().keys().all(|call| matches!(
+            call.operation,
+            "read" | "read_dir" | "metadata" | "exists" | "canonicalize"
+        )));
+        assert_eq!(vfs.snapshot_tree(Path::new("/project")).unwrap(), before);
+    }
+
+    #[test]
+    fn child_order_fallback_rechecks_default_physical_order_without_initial_metadata() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        // Zed sorts before Zed!, but Zed.rbxm sorts after Zed!.luau.
+        let (vfs, project, _) = directory_syncback_fixture(VfsSnapshot::empty_dir(), "{}");
+        let mut tree = directory_syncback_tree(&vfs, &project);
+        let incoming = || {
+            WeakDom::new(
+                InstanceBuilder::new("Folder")
+                    .with_name("Test")
+                    .with_child(
+                        InstanceBuilder::new("Folder")
+                            .with_name("Zed")
+                            .with_child(InstanceBuilder::new("Folder").with_name("Twin"))
+                            .with_child(InstanceBuilder::new("Folder").with_name("Twin")),
+                    )
+                    .with_child(
+                        InstanceBuilder::new("ModuleScript")
+                            .with_name("Zed!")
+                            .with_property("Source", "return 7"),
+                    ),
+            )
+        };
+        let output = crate::syncback::syncback_loop(&vfs, &mut tree, incoming(), &project).unwrap();
+        output.write_to_vfs("/project", &vfs).unwrap();
+        let path = Path::new("/project/Source/init.meta.json");
+        let metadata: serde_json::Value =
+            crate::json::from_slice(&vfs.read(path).unwrap()).unwrap();
+        assert_eq!(
+            metadata,
+            serde_json::json!({"childOrder":[{"file":"Zed.rbxm"},{"file":"Zed!.luau"}]})
+        );
+        let mut tree = directory_syncback_tree(&vfs, &project);
+        assert_eq!(
+            tree.root()
+                .children()
+                .iter()
+                .map(|id| tree.get_instance(*id).unwrap().name())
+                .collect::<Vec<_>>(),
+            ["Zed", "Zed!"]
+        );
+        let output = crate::syncback::syncback_loop(&vfs, &mut tree, incoming(), &project).unwrap();
+        assert!(output.added_files().is_empty());
+        assert!(output.removed_paths().is_empty());
+    }
+
+    #[test]
+    fn child_order_fallback_preserves_staged_metadata_and_existing_jsonc_path() {
+        use rbx_dom_weak::{types::Attributes, InstanceBuilder, WeakDom};
+
+        for extension in ["json", "jsonc"] {
+            let filename = format!("init.meta.{extension}");
+            let (vfs, project, _) = directory_syncback_fixture(
+                VfsSnapshot::dir([(
+                    "Holder".to_owned(),
+                    VfsSnapshot::dir([
+                        (
+                            filename.clone(),
+                            VfsSnapshot::file(
+                                r#"{"$schema":"schema.json","id":"holder-id","properties":{"Archivable":false},"attributes":{"Marker":"old"}}"#,
+                            ),
+                        ),
+                        ("Alpha.luau".into(), VfsSnapshot::file("return 7")),
+                        ("Zed".into(), VfsSnapshot::empty_dir()),
+                    ]),
+                )]),
+                "{}",
+            );
+            let mut attributes = Attributes::new();
+            attributes.insert("Marker".into(), Variant::String("updated".into()));
+            let incoming = || {
+                WeakDom::new(
+                    InstanceBuilder::new("Folder").with_name("Test").with_child(
+                        InstanceBuilder::new("Folder")
+                            .with_name("Holder")
+                            .with_property("Archivable", false)
+                            .with_property("Attributes", attributes.clone())
+                            .with_child(
+                                InstanceBuilder::new("Folder")
+                                    .with_name("Zed")
+                                    .with_child(InstanceBuilder::new("Folder").with_name("Twin"))
+                                    .with_child(InstanceBuilder::new("Folder").with_name("Twin")),
+                            )
+                            .with_child(
+                                InstanceBuilder::new("ModuleScript")
+                                    .with_name("Alpha")
+                                    .with_property("Source", "return 7"),
+                            ),
+                    ),
+                )
+            };
+            let mut tree = directory_syncback_tree(&vfs, &project);
+            let output =
+                crate::syncback::syncback_loop(&vfs, &mut tree, incoming(), &project).unwrap();
+            output.write_to_vfs("/project", &vfs).unwrap();
+            let path = Path::new("/project/Source/Holder").join(&filename);
+            let bytes = vfs.read(&path).unwrap();
+            let metadata: serde_json::Value = crate::json::from_slice(&bytes).unwrap();
+            assert_eq!(metadata["$schema"], "schema.json");
+            assert_eq!(metadata["id"], "holder-id");
+            assert_eq!(metadata["properties"]["Archivable"], false);
+            assert_eq!(metadata["attributes"]["Marker"], "updated");
+            assert_eq!(
+                metadata["childOrder"],
+                serde_json::json!([{"file":"Zed.rbxm"},{"file":"Alpha.luau"}])
+            );
+            assert_eq!(
+                vfs.read("/project/Source/Holder/Alpha.luau")
+                    .unwrap()
+                    .as_slice(),
+                b"return 7"
+            );
+            if extension == "jsonc" {
+                assert!(!vfs.exists("/project/Source/Holder/init.meta.json").unwrap());
+            }
+            let mut tree = directory_syncback_tree(&vfs, &project);
+            let output =
+                crate::syncback::syncback_loop(&vfs, &mut tree, incoming(), &project).unwrap();
+            assert!(output.added_files().is_empty());
+            assert!(output.removed_paths().is_empty());
+            assert_eq!(vfs.read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn child_order_fallback_refuses_excluded_required_metadata_without_writes() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        for other in ["Alpha", "Zed!"] {
+            let (vfs, project, recording) = directory_syncback_fixture(
+                VfsSnapshot::empty_dir(),
+                r#"{"ignorePaths":["Source/init.meta.json"]}"#,
+            );
+            let before = vfs.snapshot_tree(Path::new("/project")).unwrap();
+            let mut tree = directory_syncback_tree(&vfs, &project);
+            let incoming = WeakDom::new(
+                InstanceBuilder::new("Folder")
+                    .with_name("Test")
+                    .with_child(
+                        InstanceBuilder::new("Folder")
+                            .with_name("Zed")
+                            .with_child(InstanceBuilder::new("Folder").with_name("Twin"))
+                            .with_child(InstanceBuilder::new("Folder").with_name("Twin")),
+                    )
+                    .with_child(
+                        InstanceBuilder::new("ModuleScript")
+                            .with_name(other)
+                            .with_property("Source", "return 7"),
+                    ),
+            );
+            recording.start();
+            let error = crate::syncback::syncback_loop(&vfs, &mut tree, incoming, &project)
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .downcast_ref::<crate::syncback::IgnoreConflict>()
+                    .is_some(),
+                "{error:#}"
+            );
+            assert!(error
+                .to_string()
+                .contains("required directory child order metadata"));
+            assert_eq!(vfs.snapshot_tree(Path::new("/project")).unwrap(), before);
+            assert!(recording.stop().keys().all(|call| matches!(
+                call.operation,
+                "read" | "read_dir" | "metadata" | "exists" | "canonicalize" | "snapshot_tree"
+            )));
+        }
+    }
+
+    #[test]
+    fn child_order_export_uses_allocated_sources_for_directories_and_initializers() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        for root_script in [false, true] {
+            let (vfs, project, _) = directory_syncback_fixture(
+                VfsSnapshot::empty_dir(),
+                r#"{"instancesAsDirectories":true}"#,
+            );
+            let mut tree = directory_syncback_tree(&vfs, &project);
+            let mut root = InstanceBuilder::new(if root_script { "ModuleScript" } else { "Model" })
+                .with_name("Packet")
+                .with_child(
+                    InstanceBuilder::new("ModuleScript")
+                        .with_name("Zed")
+                        .with_property("Source", "return 1"),
+                )
+                .with_child(InstanceBuilder::new("Folder").with_name("Alpha"))
+                .with_child(
+                    InstanceBuilder::new("ModuleScript")
+                        .with_name("Twin")
+                        .with_property("Source", "return 2"),
+                )
+                .with_child(
+                    InstanceBuilder::new("ModuleScript")
+                        .with_name("Twin")
+                        .with_property("Source", "return 3")
+                        .with_child(InstanceBuilder::new("Folder").with_name("Child")),
+                )
+                .with_child(
+                    InstanceBuilder::new("ModuleScript")
+                        .with_name("bad/name")
+                        .with_property("Source", "return 4"),
+                )
+                .with_child(
+                    InstanceBuilder::new("StringValue")
+                        .with_name("Message")
+                        .with_property("Value", "native text"),
+                )
+                .with_child(
+                    InstanceBuilder::new("Folder")
+                        .with_name("InlineGroup")
+                        .with_child(InstanceBuilder::new("Part").with_name("Z"))
+                        .with_child(InstanceBuilder::new("Part").with_name("A")),
+                );
+            if root_script {
+                root = root.with_property("Source", "return 5");
+            }
+            let incoming = WeakDom::new(
+                InstanceBuilder::new("Folder")
+                    .with_name("Test")
+                    .with_child(root),
+            );
+            let output =
+                crate::syncback::syncback_loop(&vfs, &mut tree, incoming, &project).unwrap();
+            output.write_to_vfs("/project", &vfs).unwrap();
+            let root_path = Path::new("/project/Source/Packet");
+            let metadata: serde_json::Value =
+                crate::json::from_slice(&vfs.read(root_path.join("init.meta.json")).unwrap())
+                    .unwrap();
+            assert_eq!(
+                metadata["childOrder"],
+                serde_json::json!([
+                    {"file": "Zed.luau"}, {"file": "Alpha"}, {"file": "Twin.luau"},
+                    {"file": "Twin.__2"},
+                    {"file": format!("{}.luau", sanitize_stem("bad/name", "ModuleScript"))},
+                    {"file": "Message.txt"}, {"file": "InlineGroup"}
+                ])
+            );
+            assert!(metadata.get("children").is_none());
+            assert!(metadata["properties"].get("Source").is_none());
+            let inline: serde_json::Value = crate::json::from_slice(
+                &vfs.read(root_path.join("InlineGroup/init.meta.json"))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                inline["childOrder"],
+                serde_json::json!([{"inline": 0}, {"inline": 1}])
+            );
+            assert_eq!(inline["children"][0]["name"], "Z");
+            assert_eq!(inline["children"][1]["name"], "A");
+            let rebuilt = snapshot_from_vfs(&InstanceContext::default(), &vfs, root_path)
+                .unwrap()
+                .unwrap();
+            let names: Vec<&str> = rebuilt
+                .children
+                .iter()
+                .map(|child| child.name.as_ref())
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "Zed",
+                    "Alpha",
+                    "Twin",
+                    "Twin",
+                    "bad/name",
+                    "Message",
+                    "InlineGroup"
+                ]
+            );
+            assert!(rebuilt.children[2].children.is_empty());
+            assert_eq!(rebuilt.children[3].children[0].name, "Child");
+            if root_script {
+                assert_eq!(
+                    rebuilt.properties[&ustr("Source")],
+                    Variant::String("return 5".into())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn child_order_export_preserves_project_mounted_root_without_owning_its_values() {
+        use rbx_dom_weak::{types::Attributes, InstanceBuilder, WeakDom};
+
+        let (vfs, project, _) = directory_syncback_fixture(
+            VfsSnapshot::empty_dir(),
+            r#"{"instancesAsDirectories":true}"#,
+        );
+        let mut tree = directory_syncback_tree(&vfs, &project);
+        let mut attributes = Attributes::new();
+        attributes.insert("Captured".into(), Variant::String("root value".into()));
+        let incoming = || {
+            WeakDom::new(
+                InstanceBuilder::new("Folder")
+                    .with_name("Test")
+                    .with_property("Attributes", attributes.clone())
+                    .with_child(InstanceBuilder::new("Folder").with_name("Zed"))
+                    .with_child(InstanceBuilder::new("Folder").with_name("Alpha")),
+            )
+        };
+        let output = crate::syncback::syncback_loop(&vfs, &mut tree, incoming(), &project).unwrap();
+        output.write_to_vfs("/project", &vfs).unwrap();
+        let path = Path::new("/project/Source/init.meta.json");
+        let bytes = vfs.read(path).unwrap();
+        let metadata: serde_json::Value = crate::json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            metadata,
+            serde_json::json!({"childOrder": [{"file": "Zed"}, {"file": "Alpha"}]})
+        );
+        let project_bytes = vfs.read("/project/default.project.json").unwrap();
+        let saved_project: serde_json::Value = crate::json::from_slice(&project_bytes).unwrap();
+        assert_eq!(
+            saved_project["tree"]["$attributes"]["Captured"],
+            "root value"
+        );
+        let rebuilt = snapshot_from_vfs(
+            &InstanceContext::default(),
+            &vfs,
+            Path::new("/project/default.project.json"),
+        )
+        .unwrap()
+        .unwrap();
+        let names: Vec<&str> = rebuilt
+            .children
+            .iter()
+            .map(|child| child.name.as_ref())
+            .collect();
+        assert_eq!(names, ["Zed", "Alpha"]);
+        let project = crate::Project::load_exact(
+            &vfs,
+            Path::new("/project/default.project.json"),
+            Some("Test"),
+        )
+        .unwrap();
+        let mut tree = directory_syncback_tree(&vfs, &project);
+        let output = crate::syncback::syncback_loop(&vfs, &mut tree, incoming(), &project).unwrap();
+        output.write_to_vfs("/project", &vfs).unwrap();
+        assert_eq!(vfs.read(path).unwrap(), bytes);
+        assert_eq!(
+            vfs.read("/project/default.project.json").unwrap(),
+            project_bytes
+        );
+    }
+
+    #[test]
+    fn child_order_project_root_relayout_does_not_duplicate_existing_inline_children() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        for (extension, directories) in ["json", "jsonc"]
+            .into_iter()
+            .flat_map(|extension| [false, true].map(move |directories| (extension, directories)))
+        {
+            let filename = format!("init.meta.{extension}");
+            let (vfs, project, _) = directory_syncback_fixture(
+                VfsSnapshot::dir([
+                    ("Alpha.luau".to_owned(), VfsSnapshot::file("return 1")),
+                    ("Zed.luau".to_owned(), VfsSnapshot::file("return 2")),
+                    (
+                        filename.clone(),
+                        VfsSnapshot::file(
+                            r#"{"$schema":"schema.json","children":[{"className":"Folder","name":"Data"}]}"#,
+                        ),
+                    ),
+                ]),
+                &format!(r#"{{"instancesAsDirectories":{directories}}}"#),
+            );
+            let mut tree = directory_syncback_tree(&vfs, &project);
+            let incoming = WeakDom::new(
+                InstanceBuilder::new("Folder")
+                    .with_name("Test")
+                    .with_child(
+                        InstanceBuilder::new("ModuleScript")
+                            .with_name("Zed")
+                            .with_property("Source", "return 2"),
+                    )
+                    .with_child(InstanceBuilder::new("Folder").with_name("Data"))
+                    .with_child(
+                        InstanceBuilder::new("ModuleScript")
+                            .with_name("Alpha")
+                            .with_property("Source", "return 1"),
+                    ),
+            );
+            let output =
+                crate::syncback::syncback_loop(&vfs, &mut tree, incoming, &project).unwrap();
+            output.write_to_vfs("/project", &vfs).unwrap();
+            let rebuilt = snapshot_from_vfs(
+                &InstanceContext::default(),
+                &vfs,
+                Path::new("/project/default.project.json"),
+            )
+            .unwrap()
+            .unwrap();
+            let names: Vec<&str> = rebuilt
+                .children
+                .iter()
+                .map(|child| child.name.as_ref())
+                .collect();
+            assert_eq!(names, ["Zed", "Data", "Alpha"], "{extension}");
+            let metadata: serde_json::Value = crate::json::from_slice(
+                &vfs.read(Path::new("/project/Source").join(&filename))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(metadata["$schema"], "schema.json");
+            assert!(metadata.get("children").is_none());
+            assert_eq!(
+                vfs.read("/project/Source/Alpha.luau").unwrap().as_slice(),
+                b"return 1"
+            );
+            assert_eq!(
+                vfs.read("/project/Source/Zed.luau").unwrap().as_slice(),
+                b"return 2"
+            );
+        }
+    }
+
+    #[test]
+    fn project_root_inline_materialization_preserves_nested_authored_ids() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        for extension in ["json", "jsonc"] {
+            for directories in [false, true] {
+                let filename = format!("init.meta.{extension}");
+                let (vfs, _, _) = directory_syncback_fixture(
+                    VfsSnapshot::dir([(
+                        filename,
+                        VfsSnapshot::file(
+                            r#"{
+                        "$schema":"schema.json",
+                        "children":[{"className":"Folder","name":"Data","id":"data-id",
+                            "children":[{"className":"Folder","name":"Nested","id":"nested-id"}]}]
+                    }"#,
+                        ),
+                    )]),
+                    &serde_json::json!({"instancesAsDirectories": directories}).to_string(),
+                );
+                let mut first = None;
+                for _ in 0..2 {
+                    let project = crate::Project::load_exact(
+                        &vfs,
+                        Path::new("/project/default.project.json"),
+                        Some("Test"),
+                    )
+                    .unwrap();
+                    let mut tree = directory_syncback_tree(&vfs, &project);
+                    let incoming = WeakDom::new(
+                        InstanceBuilder::new("Folder")
+                            .with_name("Test")
+                            .with_child(
+                                InstanceBuilder::new("Folder")
+                                    .with_name("Data")
+                                    .with_child(InstanceBuilder::new("Folder").with_name("Nested")),
+                            )
+                            .with_child(InstanceBuilder::new("Folder").with_name("Added")),
+                    );
+                    let output =
+                        crate::syncback::syncback_loop(&vfs, &mut tree, incoming, &project)
+                            .unwrap();
+                    output.write_to_vfs("/project", &vfs).unwrap();
+                    let rebuilt = snapshot_from_vfs(
+                        &InstanceContext::default(),
+                        &vfs,
+                        Path::new("/project/default.project.json"),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let data = rebuilt
+                        .children
+                        .iter()
+                        .find(|child| child.name == "Data")
+                        .unwrap();
+                    for (instance, id) in [(data, "data-id"), (&data.children[0], "nested-id")] {
+                        assert_eq!(
+                            instance
+                                .metadata
+                                .specified_id
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .as_deref(),
+                            Some(id),
+                            "{extension}, directories {directories}, {}",
+                            instance.name
+                        );
+                    }
+                    let files = vfs.lock().snapshot_tree(Path::new("/project")).unwrap();
+                    if let Some(first) = &first {
+                        assert_eq!(&files, first);
+                    } else {
+                        first = Some(files);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn project_root_inline_materialization_keeps_root_ids_across_carriers() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        for class in ["Part", "Sound", "StringValue"] {
+            let mut inline = serde_json::json!({"className":class,"name":"Data","id":"data-id"});
+            if class == "StringValue" {
+                inline["properties"] = serde_json::json!({"Value":"kept"});
+            }
+            let (vfs, _, _) = directory_syncback_fixture(
+                VfsSnapshot::dir([(
+                    "init.meta.json",
+                    VfsSnapshot::file(
+                        serde_json::to_vec(&serde_json::json!({"children":[inline]})).unwrap(),
+                    ),
+                )]),
+                r#"{"instancesAsDirectories":false}"#,
+            );
+            let mut first = None;
+            for _ in 0..2 {
+                let project = crate::Project::load_exact(
+                    &vfs,
+                    Path::new("/project/default.project.json"),
+                    Some("Test"),
+                )
+                .unwrap();
+                let mut tree = directory_syncback_tree(&vfs, &project);
+                let mut data = InstanceBuilder::new(class).with_name("Data");
+                if class == "StringValue" {
+                    data = data.with_property("Value", "kept");
+                }
+                let incoming = WeakDom::new(
+                    InstanceBuilder::new("Folder")
+                        .with_name("Test")
+                        .with_child(data)
+                        .with_child(InstanceBuilder::new("Folder").with_name("Added")),
+                );
+                let output =
+                    crate::syncback::syncback_loop(&vfs, &mut tree, incoming, &project).unwrap();
+                output.write_to_vfs("/project", &vfs).unwrap();
+                let rebuilt = snapshot_from_vfs(
+                    &InstanceContext::default(),
+                    &vfs,
+                    Path::new("/project/default.project.json"),
+                )
+                .unwrap()
+                .unwrap();
+                let data = rebuilt
+                    .children
+                    .iter()
+                    .find(|child| child.name == "Data")
+                    .unwrap();
+                assert_eq!(
+                    data.metadata
+                        .specified_id
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .as_deref(),
+                    Some("data-id"),
+                    "{class}"
+                );
+                let files = vfs.lock().snapshot_tree(Path::new("/project")).unwrap();
+                if let Some(first) = &first {
+                    assert_eq!(&files, first);
+                } else {
+                    first = Some(files);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn project_root_inline_materialization_refuses_unrepresentable_nested_model_ids() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        let original = r#"{"children":[{"className":"Part","name":"Data","id":"data-id",
+            "children":[{"className":"Folder","name":"Nested","id":"nested-id"}]}]}"#;
+        let (vfs, project, _) = directory_syncback_fixture(
+            VfsSnapshot::dir([("init.meta.json", VfsSnapshot::file(original))]),
+            r#"{"instancesAsDirectories":false}"#,
+        );
+        let mut tree = directory_syncback_tree(&vfs, &project);
+        let incoming = WeakDom::new(
+            InstanceBuilder::new("Folder")
+                .with_name("Test")
+                .with_child(
+                    InstanceBuilder::new("Part")
+                        .with_name("Data")
+                        .with_child(InstanceBuilder::new("Folder").with_name("Nested")),
+                )
+                .with_child(InstanceBuilder::new("Folder").with_name("Added")),
+        );
+        let error = crate::syncback::syncback_loop(&vfs, &mut tree, incoming, &project)
+            .err()
+            .expect("A model cannot silently discard nested filesystem-only identity.");
+        assert!(
+            format!("{error:#}").contains("nested inline identity"),
+            "{error:#}"
+        );
+        assert_eq!(
+            vfs.read("/project/Source/init.meta.json")
+                .unwrap()
+                .as_slice(),
+            original.as_bytes()
+        );
+    }
+
+    #[test]
+    fn child_order_project_root_inline_migration_refuses_ignored_content() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        for directories in [false, true] {
+            for exclusion in [
+                r#""ignoreTrees":["Data"]"#,
+                r#""ignorePaths":["Source/Data*"]"#,
+                r#""ignorePaths":["Source/init.meta.json"]"#,
+            ] {
+                let original = r#"{"children":[{"className":"Folder","name":"Data"}]}"#;
+                let (vfs, project, _) = directory_syncback_fixture(
+                    VfsSnapshot::dir([("init.meta.json", VfsSnapshot::file(original))]),
+                    &format!(r#"{{"instancesAsDirectories":{directories},{exclusion}}}"#),
+                );
+                let mut tree = directory_syncback_tree(&vfs, &project);
+                let incoming = WeakDom::new(
+                    InstanceBuilder::new("Folder")
+                        .with_name("Test")
+                        .with_child(InstanceBuilder::new("Folder").with_name("Data"))
+                        .with_child(InstanceBuilder::new("Folder").with_name("Added")),
+                );
+                assert!(
+                    crate::syncback::syncback_loop(&vfs, &mut tree, incoming, &project).is_err(),
+                    "directories {directories}, exclusion {exclusion}"
+                );
+                assert_eq!(
+                    vfs.read("/project/Source/init.meta.json")
+                        .unwrap()
+                        .as_slice(),
+                    original.as_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_inline_migration_preserves_content_or_refuses_ignored_materialization() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        for extension in ["json", "jsonc"] {
+            for directories in [true, false] {
+                for keep_metadata in [false, true] {
+                    for (blocked, exclusion) in [
+                        (false, serde_json::json!({})),
+                        (
+                            false,
+                            serde_json::json!({"ignorePaths": ["Source/Elsewhere*"]}),
+                        ),
+                        (
+                            false,
+                            serde_json::json!({"ignoreTrees": ["Holder/DataElsewhere"]}),
+                        ),
+                        (
+                            false,
+                            serde_json::json!({"ignorePaths": ["Source/Holder/Data*", "!Source/Holder/Data*"]}),
+                        ),
+                        (
+                            true,
+                            serde_json::json!({"ignorePaths": ["Source/Holder/Data*"]}),
+                        ),
+                        (
+                            true,
+                            serde_json::json!({"ignorePaths": [if directories {
+                                "Source/Holder/Data/Nested/init.meta.json"
+                            } else {
+                                "Source/Holder/Data/Nested.model.json"
+                            }]}),
+                        ),
+                        (
+                            true,
+                            serde_json::json!({"ignorePaths": ["Source/Holder/init.meta.json"]}),
+                        ),
+                        (
+                            true,
+                            serde_json::json!({"ignorePaths": ["Source/Holder/init.meta.jsonc"]}),
+                        ),
+                        (true, serde_json::json!({"ignoreTrees": ["Holder/Data"]})),
+                        (
+                            true,
+                            serde_json::json!({"ignoreTrees": ["Holder/Data/Nested"]}),
+                        ),
+                    ] {
+                        let mut rules = exclusion.clone();
+                        rules["instancesAsDirectories"] = directories.into();
+                        let mut metadata = serde_json::json!({
+                            "children": [{
+                                "className": "BoolValue", "name": "Data", "id": "data-id",
+                                "properties": {"Value": true},
+                                "children": [{"className": "BoolValue", "name": "Nested",
+                                    "properties": {"Value": true}}]
+                            }]
+                        });
+                        if keep_metadata {
+                            metadata["id"] = "holder-id".into();
+                            metadata["properties"] = serde_json::json!({"Archivable": false});
+                        }
+                        let original =
+                            format!("// Retain authored bytes on refusal.\n{metadata}\n");
+                        let filename = format!("init.meta.{extension}");
+                        let (vfs, project, recording) = directory_syncback_fixture(
+                            VfsSnapshot::dir([(
+                                "Holder",
+                                VfsSnapshot::dir([(
+                                    filename.as_str(),
+                                    VfsSnapshot::file(original.as_bytes()),
+                                )]),
+                            )]),
+                            &rules.to_string(),
+                        );
+                        let incoming = || {
+                            let mut holder = InstanceBuilder::new("Folder").with_name("Holder");
+                            if keep_metadata {
+                                holder = holder.with_property("Archivable", false);
+                            }
+                            WeakDom::new(
+                                InstanceBuilder::new("Folder").with_name("Test").with_child(
+                                    holder
+                                        .with_child(
+                                            InstanceBuilder::new("BoolValue")
+                                                .with_name("Data")
+                                                .with_property("Value", true)
+                                                .with_child(
+                                                    InstanceBuilder::new("BoolValue")
+                                                        .with_name("Nested")
+                                                        .with_property("Value", true),
+                                                ),
+                                        )
+                                        .with_child(
+                                            InstanceBuilder::new("ModuleScript")
+                                                .with_name("Worker")
+                                                .with_property("Source", "return 7"),
+                                        ),
+                                ),
+                            )
+                        };
+                        let before = vfs.snapshot_tree(Path::new("/project")).unwrap();
+                        let mut tree = directory_syncback_tree(&vfs, &project);
+                        recording.start();
+                        let result =
+                            crate::syncback::syncback_loop(&vfs, &mut tree, incoming(), &project);
+                        let calls = recording.stop();
+                        let case = format!(
+                            "{extension}, directories {directories}, metadata {keep_metadata}, {exclusion}"
+                        );
+                        if blocked {
+                            let error = result.err().unwrap_or_else(|| {
+                                panic!("Excluded inline materialization must refuse. {case}")
+                            });
+                            assert!(
+                                format!("{error:#}").contains("Cannot materialize inline children"),
+                                "{case}, {error:#}"
+                            );
+                            assert!(
+                                calls.keys().all(|call| matches!(
+                                    call.operation,
+                                    "read" | "read_dir" | "metadata" | "exists" | "canonicalize"
+                                )),
+                                "{case}"
+                            );
+                            assert_eq!(
+                                vfs.snapshot_tree(Path::new("/project")).unwrap(),
+                                before,
+                                "{case}"
+                            );
+                            continue;
+                        }
+                        result
+                            .unwrap_or_else(|error| panic!("{case}, {error:#}"))
+                            .write_to_vfs("/project", &vfs)
+                            .unwrap();
+                        let mut persisted = None;
+                        for _ in 0..2 {
+                            let rebuilt = snapshot_from_vfs(
+                                &InstanceContext::default(),
+                                &vfs,
+                                Path::new("/project/default.project.json"),
+                            )
+                            .unwrap()
+                            .unwrap();
+                            let holder = &rebuilt.children[0];
+                            assert_eq!(holder.name, "Holder", "{case}");
+                            assert_eq!(holder.children.len(), 2, "{case}");
+                            let data = &holder.children[0];
+                            assert_eq!(data.name, "Data", "{case}");
+                            assert_eq!(data.class_name, ustr("BoolValue"), "{case}");
+                            assert_eq!(
+                                data.properties[&ustr("Value")],
+                                Variant::Bool(true),
+                                "{case}"
+                            );
+                            assert_eq!(
+                                data.metadata.specified_id.as_ref().unwrap().to_string(),
+                                "data-id",
+                                "{case}"
+                            );
+                            assert_eq!(data.children.len(), 1, "{case}");
+                            assert_eq!(data.children[0].name, "Nested", "{case}");
+                            assert_eq!(
+                                data.children[0].properties[&ustr("Value")],
+                                Variant::Bool(true),
+                                "{case}"
+                            );
+                            assert_eq!(holder.children[1].name, "Worker", "{case}");
+                            assert_eq!(
+                                holder.children[1].properties[&ustr("Source")],
+                                Variant::String("return 7".into()),
+                                "{case}"
+                            );
+                            if keep_metadata {
+                                assert_eq!(
+                                    holder.metadata.specified_id.as_ref().unwrap().to_string(),
+                                    "holder-id",
+                                    "{case}"
+                                );
+                                assert_eq!(
+                                    holder.properties[&ustr("Archivable")],
+                                    Variant::Bool(false),
+                                    "{case}"
+                                );
+                            }
+                            let files = vfs.snapshot_tree(Path::new("/project")).unwrap();
+                            if let Some(persisted) = &persisted {
+                                assert_eq!(&files, persisted, "{case}");
+                            } else {
+                                persisted = Some(files);
+                            }
+                            let mut tree = directory_syncback_tree(&vfs, &project);
+                            crate::syncback::syncback_loop(&vfs, &mut tree, incoming(), &project)
+                                .unwrap_or_else(|error| panic!("{case}, {error:#}"))
+                                .write_to_vfs("/project", &vfs)
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_inline_rename_materialization(ignore_tree: &str, blocked: bool) {
+        use rbx_dom_weak::{types::Attributes, InstanceBuilder, WeakDom};
+
+        for extension in ["json", "jsonc"] {
+            for directories in [true, false] {
+                for class_name in ["BoolValue", "Part"] {
+                    let metadata = serde_json::json!({
+                        "id": "holder-id", "properties": {"Archivable": false},
+                        "children": [{
+                            "className": class_name, "name": "Data", "id": "data-id",
+                            "attributes": {"Kept": true},
+                            "children": [{"className": "BoolValue", "name": "Nested",
+                                "properties": {"Value": true}}]
+                        }]
+                    });
+                    let filename = format!("init.meta.{extension}");
+                    let (vfs, project, recording) = directory_syncback_fixture(
+                        VfsSnapshot::dir([(
+                            "Holder",
+                            VfsSnapshot::dir([(
+                                filename.as_str(),
+                                VfsSnapshot::file(format!(
+                                    "// Preserve the complete owner on refusal.\n{metadata}\n"
+                                )),
+                            )]),
+                        )]),
+                        &serde_json::json!({
+                            "instancesAsDirectories": directories,
+                            "ignoreTrees": [ignore_tree]
+                        })
+                        .to_string(),
+                    );
+                    let incoming = || {
+                        let mut attributes = Attributes::new();
+                        attributes.insert("Kept".into(), Variant::Bool(true));
+                        WeakDom::new(
+                            InstanceBuilder::new("Folder").with_name("Test").with_child(
+                                InstanceBuilder::new("Folder")
+                                    .with_name("Holder")
+                                    .with_property("Archivable", false)
+                                    .with_child(
+                                        InstanceBuilder::new(class_name)
+                                            .with_name("RenamedData")
+                                            .with_property("Attributes", attributes)
+                                            .with_child(
+                                                InstanceBuilder::new("BoolValue")
+                                                    .with_name("Nested")
+                                                    .with_property("Value", true),
+                                            ),
+                                    )
+                                    .with_child(
+                                        InstanceBuilder::new("ModuleScript")
+                                            .with_name("Worker")
+                                            .with_property("Source", "return 7"),
+                                    ),
+                            ),
+                        )
+                    };
+                    let before = vfs.snapshot_tree(Path::new("/project")).unwrap();
+                    let mut tree = directory_syncback_tree(&vfs, &project);
+                    recording.start();
+                    let result =
+                        crate::syncback::syncback_loop(&vfs, &mut tree, incoming(), &project);
+                    let calls = recording.stop();
+                    let case = format!(
+                        "{extension}, directories {directories}, {class_name}, {ignore_tree}"
+                    );
+                    if blocked {
+                        let error = result.err().unwrap_or_else(|| {
+                            panic!("Rename into an ignored tree must refuse. {case}")
+                        });
+                        assert!(
+                            format!("{error:#}").contains("Cannot materialize inline children"),
+                            "{case}, {error:#}"
+                        );
+                        assert!(
+                            calls.keys().all(|call| matches!(
+                                call.operation,
+                                "read" | "read_dir" | "metadata" | "exists" | "canonicalize"
+                            )),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            vfs.snapshot_tree(Path::new("/project")).unwrap(),
+                            before,
+                            "{case}"
+                        );
+                        continue;
+                    }
+                    result
+                        .unwrap_or_else(|error| panic!("{case}, {error:#}"))
+                        .write_to_vfs("/project", &vfs)
+                        .unwrap();
+                    let persisted = vfs.snapshot_tree(Path::new("/project")).unwrap();
+                    for _ in 0..2 {
+                        let rebuilt = snapshot_from_vfs(
+                            &InstanceContext::default(),
+                            &vfs,
+                            Path::new("/project/default.project.json"),
+                        )
+                        .unwrap()
+                        .unwrap();
+                        let holder = &rebuilt.children[0];
+                        assert_eq!(holder.name, "Holder", "{case}");
+                        assert_eq!(
+                            holder.metadata.specified_id.as_ref().unwrap().to_string(),
+                            "holder-id",
+                            "{case}"
+                        );
+                        assert_eq!(
+                            holder.properties[&ustr("Archivable")],
+                            Variant::Bool(false),
+                            "{case}"
+                        );
+                        assert_eq!(holder.children.len(), 2, "{case}");
+                        let data = &holder.children[0];
+                        assert_eq!(data.name, "RenamedData", "{case}");
+                        assert_eq!(data.class_name, ustr(class_name), "{case}");
+                        assert_eq!(
+                            data.metadata.specified_id.as_ref().unwrap().to_string(),
+                            "data-id",
+                            "{case}"
+                        );
+                        let Variant::Attributes(attributes) = &data.properties[&ustr("Attributes")]
+                        else {
+                            panic!("Renamed values must survive. {case}");
+                        };
+                        assert_eq!(attributes.get("Kept"), Some(&Variant::Bool(true)), "{case}");
+                        assert_eq!(data.children.len(), 1, "{case}");
+                        assert_eq!(data.children[0].name, "Nested", "{case}");
+                        assert_eq!(
+                            data.children[0].properties[&ustr("Value")],
+                            Variant::Bool(true),
+                            "{case}"
+                        );
+                        assert_eq!(holder.children[1].name, "Worker", "{case}");
+                        assert_eq!(
+                            holder.children[1].properties[&ustr("Source")],
+                            Variant::String("return 7".into()),
+                            "{case}"
+                        );
+                        let mut tree = directory_syncback_tree(&vfs, &project);
+                        crate::syncback::syncback_loop(&vfs, &mut tree, incoming(), &project)
+                            .unwrap_or_else(|error| panic!("{case}, {error:#}"))
+                            .write_to_vfs("/project", &vfs)
+                            .unwrap();
+                        assert_eq!(
+                            vfs.snapshot_tree(Path::new("/project")).unwrap(),
+                            persisted,
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_inline_rename_into_ignored_tree_refuses() {
+        for ignored in ["Holder/RenamedData", "Holder/Renamed"] {
+            check_inline_rename_materialization(ignored, true);
+        }
+    }
+
+    #[test]
+    fn ordinary_inline_rename_with_ignored_descendant_refuses() {
+        for ignored in ["Holder/RenamedData/Nested", "Holder/RenamedData/Nest"] {
+            check_inline_rename_materialization(ignored, true);
+        }
+    }
+
+    #[test]
+    fn ordinary_inline_rename_outside_ignored_trees_preserves_content() {
+        for ignored in [
+            "Holder/RenamedDataElsewhere",
+            "Holder/RenamedData/NestedElsewhere",
+        ] {
+            check_inline_rename_materialization(ignored, false);
+        }
+    }
+
+    #[test]
+    fn child_order_project_mounted_initializers_keep_order_without_value_duplication() {
+        use rbx_dom_weak::{types::Attributes, InstanceBuilder, WeakDom};
+
+        for (initializer, class_name, property, contents, initial_contents) in [
+            (
+                "init.luau",
+                "ModuleScript",
+                "Source",
+                "return 9",
+                "return 0",
+            ),
+            (
+                "init.csv",
+                "LocalizationTable",
+                "Contents",
+                "[]",
+                "Key,Source,Context,Example\n",
+            ),
+        ] {
+            let (vfs, _, _) = directory_syncback_fixture(
+                VfsSnapshot::dir([(initializer, VfsSnapshot::file(initial_contents))]),
+                r#"{"instancesAsDirectories":true}"#,
+            );
+            let mut first_metadata = None;
+            for _ in 0..2 {
+                let project = crate::Project::load_exact(
+                    &vfs,
+                    Path::new("/project/default.project.json"),
+                    Some("Test"),
+                )
+                .unwrap();
+                let mut tree = directory_syncback_tree(&vfs, &project);
+                let mut attributes = Attributes::new();
+                attributes.insert("Captured".into(), Variant::String("initializer".into()));
+                let incoming = WeakDom::new(
+                    InstanceBuilder::new(class_name)
+                        .with_name("Test")
+                        .with_property(property, contents)
+                        .with_property("Attributes", attributes)
+                        .with_child(
+                            InstanceBuilder::new("ModuleScript")
+                                .with_name("Zed")
+                                .with_property("Source", "return 1"),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("ModuleScript")
+                                .with_name("Alpha")
+                                .with_property("Source", "return 2"),
+                        ),
+                );
+                let output =
+                    crate::syncback::syncback_loop(&vfs, &mut tree, incoming, &project).unwrap();
+                output.write_to_vfs("/project", &vfs).unwrap();
+                let bytes = vfs.read("/project/Source/init.meta.json").unwrap();
+                let metadata: serde_json::Value = crate::json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    metadata,
+                    serde_json::json!({"childOrder":[{"file":"Zed.luau"},{"file":"Alpha.luau"}]}),
+                    "{initializer}"
+                );
+                if let Some(first) = &first_metadata {
+                    assert_eq!(&bytes, first);
+                } else {
+                    first_metadata = Some(bytes);
+                }
+                let rebuilt = snapshot_from_vfs(
+                    &InstanceContext::default(),
+                    &vfs,
+                    Path::new("/project/default.project.json"),
+                )
+                .unwrap()
+                .unwrap();
+                let names: Vec<&str> = rebuilt
+                    .children
+                    .iter()
+                    .map(|child| child.name.as_ref())
+                    .collect();
+                assert_eq!(names, ["Zed", "Alpha"], "{initializer}");
+                assert_eq!(rebuilt.class_name, ustr(class_name));
+                assert_eq!(
+                    rebuilt.properties[&ustr(property)],
+                    Variant::String(contents.into())
+                );
+                let saved: serde_json::Value =
+                    crate::json::from_slice(&vfs.read("/project/default.project.json").unwrap())
+                        .unwrap();
+                assert_eq!(saved["tree"]["$attributes"]["Captured"], "initializer");
+            }
+        }
+    }
+
+    #[test]
+    fn project_root_inline_migration_checks_exact_allocated_file_destinations() {
+        use rbx_dom_weak::{types::Attributes, InstanceBuilder, WeakDom};
+
+        for (class_name, excluded) in [
+            ("Part", "Source/Data.rbxm"),
+            ("Sound", "Source/Data.model.json"),
+            ("StringValue", "Source/Data.txt"),
+            ("StringValue", "Source/Data.meta.json"),
+        ] {
+            for blocked in [false, true] {
+                let mut attributes = Attributes::new();
+                attributes.insert("Kept".into(), Variant::Bool(true));
+                let mut data = InstanceBuilder::new(class_name)
+                    .with_name("Data")
+                    .with_property("Attributes", attributes);
+                let mut inline = serde_json::json!({
+                    "className": class_name, "name": "Data", "attributes": {"Kept": true}
+                });
+                if class_name == "StringValue" {
+                    data = data.with_property("Value", "retained");
+                    inline["properties"] = serde_json::json!({"Value": "retained"});
+                }
+                let original = serde_json::json!({"children": [inline]}).to_string();
+                let ignore_paths = if blocked { vec![excluded] } else { Vec::new() };
+                let (vfs, project, _) = directory_syncback_fixture(
+                    VfsSnapshot::dir([("init.meta.json", VfsSnapshot::file(original.as_bytes()))]),
+                    &serde_json::json!({"instancesAsDirectories": false, "ignorePaths": ignore_paths}).to_string(),
+                );
+                let mut tree = directory_syncback_tree(&vfs, &project);
+                let incoming = WeakDom::new(
+                    InstanceBuilder::new("Folder")
+                        .with_name("Test")
+                        .with_child(data)
+                        .with_child(InstanceBuilder::new("Folder").with_name("Added")),
+                );
+                let result = crate::syncback::syncback_loop(&vfs, &mut tree, incoming, &project);
+                if blocked {
+                    let error = result.err().expect("Excluded materialization must refuse.");
+                    assert!(
+                        format!("{error:#}").contains("Cannot materialize inline children"),
+                        "{class_name}, {excluded}, {error:#}"
+                    );
+                    assert_eq!(
+                        vfs.read("/project/Source/init.meta.json")
+                            .unwrap()
+                            .as_slice(),
+                        original.as_bytes()
+                    );
+                } else {
+                    result.unwrap().write_to_vfs("/project", &vfs).unwrap();
+                    let rebuilt = snapshot_from_vfs(
+                        &InstanceContext::default(),
+                        &vfs,
+                        Path::new("/project/default.project.json"),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    let data = rebuilt
+                        .children
+                        .iter()
+                        .find(|child| child.name == "Data")
+                        .unwrap();
+                    let Variant::Attributes(attributes) = &data.properties[&ustr("Attributes")]
+                    else {
+                        panic!("Materialized attributes must survive.")
+                    };
+                    assert_eq!(attributes.get("Kept"), Some(&Variant::Bool(true)));
+                    if class_name == "StringValue" {
+                        assert_eq!(
+                            data.properties[&ustr("Value")],
+                            Variant::String("retained".into())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn child_order_scoped_inline_rewrites_preserve_permutations_and_file_slots() {
+        use crate::syncback::syncback_instance;
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        for extension in ["json", "jsonc"] {
+            for (incoming_names, expected_names) in [
+                (vec!["C", "A", "B"], vec!["C", "Zed", "A", "Alpha", "B"]),
+                (vec!["A", "B"], vec!["Zed", "A", "Alpha", "B"]),
+                (vec!["C", "B"], vec!["C", "Zed", "Alpha", "B"]),
+                (vec!["C", "A"], vec!["C", "Zed", "A", "Alpha"]),
+                (vec!["B", "C", "A"], vec!["B", "Zed", "C", "Alpha", "A"]),
+                (
+                    vec!["C", "A", "B", "D"],
+                    vec!["C", "Zed", "A", "Alpha", "B", "D"],
+                ),
+                (vec![], vec!["Zed", "Alpha"]),
+            ] {
+                let filename = format!("init.meta.{extension}");
+                let (vfs, project, _) = directory_syncback_fixture(
+                    VfsSnapshot::dir([(
+                        "Holder",
+                        VfsSnapshot::dir([
+                            ("Zed.luau".to_owned(), VfsSnapshot::file("return 1")),
+                            ("Alpha.luau".to_owned(), VfsSnapshot::file("return 2")),
+                            (
+                                filename.clone(),
+                                VfsSnapshot::file(
+                                    r#"{
+                                    "id":"holder-id", "$schema":"schema.json",
+                                    "children":[
+                                        {"className":"Folder","name":"A","id":"id-a"},
+                                        {"className":"Folder","name":"B","id":"id-b"},
+                                        {"className":"Folder","name":"C","id":"id-c"}
+                                    ],
+                                    "childOrder":[
+                                        {"inline":2},{"file":"Zed.luau"},{"inline":0},
+                                        {"file":"Alpha.luau"},{"inline":1}
+                                    ]
+                                }"#,
+                                ),
+                            ),
+                        ]),
+                    )]),
+                    r#"{"instancesAsDirectories":true}"#,
+                );
+                let path = Path::new("/project/Source/Holder");
+                let mut first_bytes = None;
+                for pass in 0..2 {
+                    let tree = directory_syncback_tree(&vfs, &project);
+                    let holder = tree.root().children()[0];
+                    let expected = FsSnapshot::capture_file_contents(
+                        &tree.get_metadata(holder).unwrap().relevant_paths,
+                        &vfs,
+                    )
+                    .unwrap();
+                    let mut root = InstanceBuilder::new("Folder")
+                        .with_name("Holder")
+                        .with_property("Archivable", false);
+                    for name in &incoming_names {
+                        root = root.with_child(InstanceBuilder::new("Folder").with_name(*name));
+                    }
+                    let output =
+                        syncback_instance(&vfs, &tree, &project, holder, WeakDom::new(root))
+                            .unwrap();
+                    output
+                        .write_single_file_to_vfs(project.folder_location(), &vfs, &expected)
+                        .unwrap();
+                    let rebuilt = snapshot_from_vfs(&InstanceContext::default(), &vfs, path)
+                        .unwrap()
+                        .unwrap();
+                    let names: Vec<&str> = rebuilt
+                        .children
+                        .iter()
+                        .map(|child| child.name.as_ref())
+                        .collect();
+                    assert_eq!(
+                        names, expected_names,
+                        "{extension}, {incoming_names:?}, pass {pass}"
+                    );
+                    for child in &rebuilt.children {
+                        if incoming_names.contains(&child.name.as_ref()) && child.name != "D" {
+                            let expected_id = format!("id-{}", child.name.to_lowercase());
+                            assert_eq!(
+                                child.metadata.specified_id.as_ref().unwrap().to_string(),
+                                expected_id
+                            );
+                        }
+                    }
+                    let bytes = vfs.read(path.join(&filename)).unwrap();
+                    let metadata: serde_json::Value = crate::json::from_slice(&bytes).unwrap();
+                    assert_eq!(metadata["id"], "holder-id");
+                    assert_eq!(metadata["$schema"], "schema.json");
+                    assert_eq!(
+                        metadata["children"]
+                            .as_array()
+                            .map(|children| children
+                                .iter()
+                                .map(|child| child["name"].as_str().unwrap())
+                                .collect::<Vec<_>>())
+                            .unwrap_or_default(),
+                        incoming_names
+                    );
+                    if let Some(first) = &first_bytes {
+                        assert_eq!(&bytes, first);
+                    } else {
+                        first_bytes = Some(bytes);
+                    }
+                    assert_eq!(
+                        vfs.read(path.join("Zed.luau")).unwrap().as_slice(),
+                        b"return 1"
+                    );
+                    assert_eq!(
+                        vfs.read(path.join("Alpha.luau")).unwrap().as_slice(),
+                        b"return 2"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn child_order_scoped_inline_writes_keep_file_selectors_and_jsonc() {
+        use crate::syncback::syncback_instance;
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+        let order = serde_json::json!([
+            {"file": "Zed.luau"}, {"inline": 0}, {"file": "Alpha.luau"}
+        ]);
+        let (vfs, project, _) = directory_syncback_fixture(
+            VfsSnapshot::dir([(
+                "Holder",
+                VfsSnapshot::dir([
+                    ("Zed.luau", VfsSnapshot::file("return 1")),
+                    ("Alpha.luau", VfsSnapshot::file("return 2")),
+                    (
+                        "init.meta.jsonc",
+                        VfsSnapshot::file(
+                            serde_json::to_string(&serde_json::json!({
+                                "id": "holder-id", "$schema": "schema.json",
+                                "childOrder": order,
+                                "children": [{"className": "Folder", "name": "Inline", "id": "inline-id"}]
+                            }))
+                            .unwrap(),
+                        ),
+                    ),
+                ]),
+            )]),
+            r#"{"instancesAsDirectories":true}"#,
+        );
+        let tree = directory_syncback_tree(&vfs, &project);
+        let holder = tree.root().children()[0];
+        let expected = FsSnapshot::capture_file_contents(
+            &tree.get_metadata(holder).unwrap().relevant_paths,
+            &vfs,
+        )
+        .unwrap();
+        let incoming = WeakDom::new(
+            InstanceBuilder::new("Folder")
+                .with_name("Holder")
+                .with_child(InstanceBuilder::new("Folder").with_name("Inline")),
+        );
+        let output = syncback_instance(&vfs, &tree, &project, holder, incoming).unwrap();
+        output
+            .write_single_file_to_vfs(project.folder_location(), &vfs, &expected)
+            .unwrap();
+        let path = Path::new("/project/Source/Holder");
+        assert!(!vfs.exists(path.join("init.meta.json")).unwrap());
+        let saved: serde_json::Value =
+            crate::json::from_slice(&vfs.read(path.join("init.meta.jsonc")).unwrap()).unwrap();
+        assert_eq!(saved["childOrder"], order);
+        assert_eq!(saved["$schema"], "schema.json");
+        assert_eq!(saved["id"], "holder-id");
+        assert_eq!(saved["children"][0]["id"], "inline-id");
+        assert_eq!(
+            vfs.read(path.join("Zed.luau")).unwrap().as_slice(),
+            b"return 1"
+        );
+        let rebuilt = snapshot_from_vfs(&InstanceContext::default(), &vfs, path)
+            .unwrap()
+            .unwrap();
+        let names: Vec<&str> = rebuilt
+            .children
+            .iter()
+            .map(|child| child.name.as_ref())
+            .collect();
+        assert_eq!(names, ["Zed", "Inline", "Alpha"]);
     }
 
     #[test]

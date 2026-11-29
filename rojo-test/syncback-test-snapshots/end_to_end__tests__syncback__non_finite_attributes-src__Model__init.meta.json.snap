@@ -21,5 +21,10 @@ expression: src/Model/init.meta.json
         "NotANumber": {
             "Float64": "nan"
         }
-    }
+    },
+    "childOrder": [
+        {
+            "file": "Value.model.json"
+        }
+    ]
 }

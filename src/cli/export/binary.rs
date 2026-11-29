@@ -469,7 +469,93 @@ fn property_header<'a>(data: &'a [u8]) -> anyhow::Result<(u32, &'a [u8], Option<
 }
 
 fn supported_tag(tag: u8) -> bool {
-    matches!(tag, 0x01..=0x0e | 0x10 | 0x12..=0x1c | 0x1e..=0x22)
+    matches!(tag, 0x01..=0x0e | 0x10 | 0x12..=0x1c | 0x1e..=0x22 | 0x23)
+}
+
+/// The pinned map decoder ignores unknown flags, duplicate keys and trailing bytes,
+/// and normalizes bundle IDs. Validate before decoding, not after that evidence is lost.
+fn asset_content_maps(reader: &mut Reader<'_>, count: usize, xml: bool) -> anyhow::Result<()> {
+    ensure!(
+        count <= reader.remaining.len(),
+        "The native AssetContentMap count exceeds its payload."
+    );
+    for _ in 0..count {
+        let flags = reader.byte()?;
+        ensure!(
+            flags & !3 == 0,
+            "The native AssetContentMap has unknown flags."
+        );
+        if flags & 1 != 0 {
+            let text = std::str::from_utf8(reader.string()?)
+                .context("The native AssetContentMap bundle ID is not UTF-8")?;
+            let id: i64 = text
+                .parse()
+                .context("The native AssetContentMap bundle ID is not an i64")?;
+            ensure!(
+                id != 0 && id.to_string() == text,
+                "Typed conversion normalizes the native AssetContentMap bundle ID."
+            );
+            ensure!(
+                !xml,
+                "XML cannot preserve an AssetContentMap bundle ID, even with inline entries."
+            );
+        }
+        if flags & 2 != 0 {
+            let entries = i64::from_le_bytes(reader.take(8)?.try_into().unwrap());
+            // Even empty keys and values need two u32 lengths. Check before any
+            // iteration or allocation, including on platforms with a smaller usize.
+            ensure!(
+                entries >= 0,
+                "The native AssetContentMap has a negative entry count."
+            );
+            let entries = usize::try_from(entries)
+                .context("The native AssetContentMap entry count overflowed")?;
+            ensure!(
+                entries <= MAX_INSTANCES && entries <= reader.remaining.len() / 8,
+                "The native AssetContentMap entry count exceeds its bounded payload."
+            );
+            let mut keys = HashSet::new();
+            for _ in 0..entries {
+                let key = std::str::from_utf8(reader.string()?)
+                    .context("The native AssetContentMap key is not UTF-8")?;
+                ensure!(
+                    keys.insert(key),
+                    "Typed conversion discards duplicate native AssetContentMap keys."
+                );
+                reader.string()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Upload-only syncback does not pass through the XML export gate. In particular,
+/// never let the decoder's unknown-type skip turn a successful upload into data loss.
+/// Other known types keep their existing upload behavior; maps use the bounded gate.
+pub(crate) fn ensure_upload_safe(bytes: &[u8]) -> anyhow::Result<()> {
+    let model = Model::parse(bytes)?;
+    for chunk in &model.chunks {
+        match &chunk.name {
+            b"PROP" => {
+                let (id, name, tag, mut reader) = property_header(&chunk.data)?;
+                let tag = tag.context("An uploaded native property has no binary type")?;
+                ensure!(
+                    supported_tag(tag),
+                    "An uploaded native property uses an unsupported binary type."
+                );
+                if tag == 0x23 {
+                    let class = &model.classes[&id];
+                    let name = std::str::from_utf8(name)?;
+                    xml_property_type(&class.name, name, tag)?;
+                    asset_content_maps(&mut reader, class.referents.len(), false)?;
+                    reader.finish()?;
+                }
+            }
+            b"INST" | b"PRNT" | b"SSTR" | b"END\0" => {}
+            _ => bail!("Typed upload cannot preserve an unsupported native chunk."),
+        }
+    }
+    Ok(())
 }
 
 fn xml_text(bytes: &[u8]) -> anyhow::Result<&str> {
@@ -519,6 +605,7 @@ fn xml_property_type(class: &str, name: &str, tag: u8) -> anyhow::Result<(String
         0x20 => Font,
         0x21 => SecurityCapabilities,
         0x22 => Content,
+        0x23 => AssetContentMap,
         _ => bail!("The native property uses an unsupported binary type."),
     };
     if name == "Name" {
@@ -799,6 +886,7 @@ fn xml_property_payload(
                 "Typed conversion discards external native Content references."
             );
         }
+        0x23 => asset_content_maps(&mut reader, count, true)?,
         _ => bail!("The native property uses an unsupported binary type."),
     }
     reader.finish()
@@ -1011,6 +1099,12 @@ fn remap_property(
             );
             write_u32(&mut output, 0);
             reader.finish()?;
+        }
+        0x23 => {
+            let payload = reader.remaining;
+            asset_content_maps(&mut reader, count, false)?;
+            reader.finish()?;
+            output.extend_from_slice(payload);
         }
         _ => output.extend_from_slice(reader.remaining),
     }
@@ -1451,6 +1545,8 @@ mod tests {
     fn model_captures_are_byte_identical_including_opaque_values_and_metadata() {
         let payload = asset_content_map_payload(None, &[(b"L3;0,0,0;N4", b"VXFG\0\xff")]);
         let mut capture = terrain_capture(Scope::Model, &payload);
+        capture.model_contents =
+            opaque_property(&capture.model_contents, "FutureValue", 0x24, &[1, 2]);
         capture.model_contents = inject(&capture.model_contents, b"FUTR", &[0, 255, 128, 1]);
         capture.model_contents = inject(&capture.model_contents, b"META", &metadata_payload());
         let expected = capture.model_contents.clone();
@@ -1490,6 +1586,268 @@ mod tests {
             workspace.properties[&rbx_dom_weak::ustr("Gravity")],
             Variant::Float32(123.0)
         );
+    }
+
+    fn upload_terrain(bytes: &[u8]) -> anyhow::Result<WeakDom> {
+        use crate::syncback::from_studio::{assemble_place, ManifestEntry, StudioService};
+        Ok(assemble_place(
+            bytes,
+            &[StudioService {
+                name: "Workspace".into(),
+                class_name: "Workspace".into(),
+            }],
+            &[ManifestEntry {
+                service: "Workspace".into(),
+                name: "Terrain".into(),
+                class_name: "Terrain".into(),
+            }],
+            None,
+        )?
+        .dom)
+    }
+
+    #[test]
+    fn asset_content_map_xml_and_upload_preserve_all_values_or_refuse_bundles() {
+        use rbx_dom_weak::types::AssetContentMap;
+        for bundle in [
+            None,
+            Some(9_007_199_254_740_993_i64),
+            Some(-9_007_199_254_740_993),
+            Some(i64::MIN),
+            Some(i64::MAX),
+        ] {
+            for entries in [
+                vec![],
+                vec![
+                    (b"L3;0,0,0;N4".as_slice(), b"VXFG\0\xff".as_slice()),
+                    (b"empty", b""),
+                    ("\0\r\n雪".as_bytes(), &[0, 1, 128, 255]),
+                ],
+            ] {
+                let bundle_text = bundle.map(|id| id.to_string());
+                let payload = asset_content_map_payload(
+                    bundle_text.as_ref().map(|id| id.as_bytes()),
+                    &entries,
+                );
+                let capture = terrain_capture(Scope::Model, &payload);
+                let mut expected = AssetContentMap::new();
+                expected.set_bundle_asset_id(bundle);
+                for (key, bytes) in entries {
+                    expected.insert(
+                        String::from_utf8(key.to_vec()).unwrap(),
+                        bytes.to_vec().into(),
+                    );
+                }
+                let expected = Variant::AssetContentMap(expected);
+                let assert_map = |dom: &WeakDom| {
+                    let terrain = dom.descendants().find(|i| i.class == "Terrain").unwrap();
+                    assert_eq!(
+                        terrain.properties[&rbx_dom_weak::ustr("VoxelGridAssetContentMap")],
+                        expected
+                    );
+                };
+                assert_map(&upload_terrain(&capture.model_contents).unwrap());
+                let decoded = rbx_binary::from_reader(capture.model_contents.as_slice()).unwrap();
+                assert_map(&decoded);
+                let mut rewritten = Vec::new();
+                rbx_binary::to_writer(&mut rewritten, &decoded, decoded.root().children()).unwrap();
+                assert_map(&rbx_binary::from_reader(rewritten.as_slice()).unwrap());
+                if bundle.is_some() {
+                    let error = format!(
+                        "{:#}",
+                        ensure_xml_safe(&capture.model_contents).unwrap_err()
+                    );
+                    assert!(error.contains("bundle"), "{error}");
+                    let mut xml = Vec::new();
+                    assert!(rbx_xml::to_writer(
+                        &mut xml,
+                        &decoded,
+                        decoded.root().children(),
+                        crate::cli::build::xml_encode_config()
+                    )
+                    .is_err());
+                } else {
+                    ensure_xml_safe(&capture.model_contents).unwrap();
+                    let mut xml = Vec::new();
+                    rbx_xml::to_writer(
+                        &mut xml,
+                        &decoded,
+                        decoded.root().children(),
+                        crate::cli::build::xml_encode_config(),
+                    )
+                    .unwrap();
+                    assert_map(
+                        &rbx_xml::from_reader(
+                            xml.as_slice(),
+                            rbx_xml::DecodeOptions::new()
+                                .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown),
+                        )
+                        .unwrap(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn asset_content_map_synthesized_service_and_instance_arrays_are_supported() {
+        use rbx_dom_weak::types::AssetContentMap;
+        let mut map = AssetContentMap::new();
+        map.set_bundle_asset_id(Some(i64::MIN));
+        map.insert("key".into(), b"opaque\0\xff".to_vec().into());
+        let expected = Variant::AssetContentMap(map.clone());
+        let mut capture = fixture(Scope::Place);
+        capture.manifest.services[0]
+            .properties
+            .insert("Map".into(), expected.clone());
+        let output = assemble_capture(capture, Scope::Place).unwrap().0;
+        ensure_upload_safe(&output).unwrap();
+        let decoded = rbx_binary::from_reader(output.as_slice()).unwrap();
+        let service = decoded
+            .descendants()
+            .find(|i| i.class == "Workspace")
+            .unwrap();
+        assert_eq!(
+            service.properties.get(&rbx_dom_weak::ustr("Map")),
+            Some(&expected)
+        );
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        for (name, value) in [("Empty", AssetContentMap::new()), ("Combined", map)] {
+            dom.insert(
+                dom.root_ref(),
+                InstanceBuilder::new("Terrain")
+                    .with_name(name)
+                    .with_property("VoxelGridAssetContentMap", value),
+            );
+        }
+        let bytes = encode(&dom);
+        ensure_upload_safe(&bytes).unwrap();
+        let decoded = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(
+            decoded
+                .descendants()
+                .find(|i| i.name == "Combined")
+                .unwrap()
+                .properties
+                .get(&rbx_dom_weak::ustr("VoxelGridAssetContentMap")),
+            Some(&expected)
+        );
+        assert_eq!(
+            decoded
+                .descendants()
+                .find(|i| i.name == "Empty")
+                .unwrap()
+                .properties
+                .get(&rbx_dom_weak::ustr("VoxelGridAssetContentMap")),
+            Some(&Variant::AssetContentMap(AssetContentMap::new()))
+        );
+        // A third map beyond the declared instance count must not be ignored.
+        let trailing = modify_chunks(&bytes, |chunk, output| {
+            if &chunk.name == b"PROP" && property_header(&chunk.data).unwrap().2 == Some(0x23) {
+                let mut data = chunk.data.clone();
+                data.push(0);
+                append_chunk(output, b"PROP", &data).unwrap();
+            } else {
+                output.extend_from_slice(chunk.encoded);
+            }
+        });
+        assert!(ensure_upload_safe(&trailing).is_err());
+    }
+
+    #[test]
+    fn asset_content_map_decoder_normalization_controls_are_not_certified() {
+        use rbx_dom_weak::types::AssetContentMap;
+        for (payload, expected) in [
+            (
+                asset_content_map_payload(Some(b"0"), &[]),
+                AssetContentMap::new(),
+            ),
+            (vec![4], AssetContentMap::new()),
+            (
+                asset_content_map_payload(None, &[(b"k", b"first"), (b"k", b"other")]),
+                {
+                    let mut map = AssetContentMap::new();
+                    map.insert("k".into(), b"first".to_vec().into());
+                    map
+                },
+            ),
+        ] {
+            let bytes = terrain_capture(Scope::Model, &payload).model_contents;
+            let decoded = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+            let terrain = decoded
+                .descendants()
+                .find(|i| i.class == "Terrain")
+                .unwrap();
+            assert_eq!(
+                terrain
+                    .properties
+                    .get(&rbx_dom_weak::ustr("VoxelGridAssetContentMap")),
+                Some(&Variant::AssetContentMap(expected))
+            );
+            assert!(ensure_upload_safe(&bytes).is_err());
+            assert!(ensure_xml_safe(&bytes).is_err());
+        }
+        // No flags is a legitimate empty map, not an unknown type or bundle.
+        let bytes = terrain_capture(Scope::Model, &[0]).model_contents;
+        ensure_upload_safe(&bytes).unwrap();
+        ensure_xml_safe(&bytes).unwrap();
+    }
+
+    #[test]
+    fn asset_content_map_decode_gates_reject_lossy_and_malformed_payloads() {
+        let entries = [(b"key".as_slice(), b"first".as_slice())];
+        let valid = asset_content_map_payload(None, &entries);
+        let mut cases = vec![
+            vec![4],
+            asset_content_map_payload(Some(b"0"), &[]),
+            asset_content_map_payload(Some(b"+42"), &[]),
+            asset_content_map_payload(Some(b"042"), &[]),
+            asset_content_map_payload(Some(b"-0"), &entries),
+            asset_content_map_payload(Some(b"nope"), &entries),
+            asset_content_map_payload(Some(b"9223372036854775808"), &[]),
+            asset_content_map_payload(Some(b"\xff"), &[]),
+            asset_content_map_payload(None, &[(b"\xff", b"data")]),
+            asset_content_map_payload(None, &[(b"key", b"first"), (b"key", b"other")]),
+            asset_content_map_payload(None, &[(b"key", b"first"), (b"key", b"first")]),
+        ];
+        for count in [-1_i64, i64::MAX] {
+            let mut data = vec![2];
+            data.extend_from_slice(&count.to_le_bytes());
+            cases.push(data);
+        }
+        for end in 0..valid.len() {
+            cases.push(valid[..end].to_vec());
+        }
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        cases.push(trailing);
+        let mut unknown_flag = valid;
+        unknown_flag[0] |= 0x80;
+        cases.push(unknown_flag);
+        for (index, payload) in cases.iter().enumerate() {
+            let capture = terrain_capture(Scope::Model, payload);
+            assert!(
+                ensure_xml_safe(&capture.model_contents).is_err(),
+                "XML case {index}"
+            );
+            assert!(
+                upload_terrain(&capture.model_contents).is_err(),
+                "Upload case {index}"
+            );
+            // Native output is opaque and must retain even unrepresentable payloads.
+            let expected = capture.model_contents.clone();
+            assert_eq!(assemble_capture(capture, Scope::Model).unwrap().0, expected);
+        }
+        let bytes = opaque_property(
+            &encode(&WeakDom::new(
+                InstanceBuilder::new("DataModel").with_child(InstanceBuilder::new("Terrain")),
+            )),
+            "FutureMap",
+            0x24,
+            &[0],
+        );
+        assert!(upload_terrain(&bytes).is_err());
     }
 
     #[test]
@@ -2223,7 +2581,7 @@ mod tests {
     fn xml_conversion_rejects_opaque_types_metadata_and_unknown_chunks() {
         let bytes = fixture(Scope::Model).model_contents;
         ensure_xml_safe(&bytes).unwrap();
-        for tag in [0, 0x0f, 0x11, 0x1d, 0x23, 0xff] {
+        for tag in [0, 0x0f, 0x11, 0x1d, 0x24, 0xff] {
             assert!(
                 ensure_xml_safe(&opaque_property(&bytes, "FutureValue", tag, &[1, 2])).is_err()
             );

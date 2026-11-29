@@ -2,5 +2,8 @@
 source: tests/rojo_test/syncback_util.rs
 expression: "String::from_utf8_lossy(&output.stdout)"
 ---
+Writing src/init-file/init.meta.json
+Writing src/init.meta.json
 Writing src/non-init.luau
+Writing src/non-init.meta.json
 Writing src/init-file

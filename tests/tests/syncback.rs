@@ -9,6 +9,1183 @@ use crate::rojo_test::{
 };
 
 #[test]
+fn project_node_numeric_neighbor_updates_are_persisted() {
+    use rbx_dom_weak::{types::Attributes, InstanceBuilder};
+    use std::fs;
+
+    let neighbor = f64::from_bits(5.0_f64.to_bits() + 1);
+    for attribute_update in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("default.project.json");
+        fs::write(
+            &project,
+            serde_json::to_vec(&serde_json::json!({
+                "name": "NumericNeighbors",
+                "tree": {
+                    "$className": "NumberValue",
+                    "$properties": { "Value": 5.0 },
+                    "$attributes": { "Neighbor": 5.0 }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let expected_value = if attribute_update { 5.0 } else { neighbor };
+        let expected_attribute = if attribute_update { neighbor } else { 5.0 };
+        let mut attributes = Attributes::new();
+        attributes.insert("Neighbor".into(), Variant::Float64(expected_attribute));
+        let dom = WeakDom::new(
+            InstanceBuilder::new("NumberValue")
+                .with_name("NumericNeighbors")
+                .with_property("Value", expected_value)
+                .with_property("Attributes", attributes),
+        );
+        let input = temp.path().join("input.rbxm");
+        rbx_binary::to_writer(fs::File::create(&input).unwrap(), &dom, &[dom.root_ref()]).unwrap();
+        let export = || {
+            let result = Command::new(ROJO_PATH)
+                .arg("syncback")
+                .arg(&project)
+                .arg("--input")
+                .arg(&input)
+                .arg("--non-interactive")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            fs::read(&project).unwrap()
+        };
+        let first = export();
+        let saved: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(
+            saved["tree"]["$properties"]["Value"].as_f64(),
+            Some(expected_value)
+        );
+        assert_eq!(
+            saved["tree"]["$attributes"]["Neighbor"].as_f64(),
+            Some(expected_attribute)
+        );
+        assert_eq!(export(), first);
+        let rebuilt = temp.path().join("rebuilt.rbxm");
+        let result = Command::new(ROJO_PATH)
+            .arg("build")
+            .arg(&project)
+            .arg("--output")
+            .arg(&rebuilt)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let decoded = rbx_binary::from_reader(fs::File::open(rebuilt).unwrap()).unwrap();
+        let instance = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(
+            instance.properties.get(&ustr("Value")),
+            Some(&Variant::Float64(expected_value))
+        );
+        let Some(Variant::Attributes(attributes)) = instance.properties.get(&ustr("Attributes"))
+        else {
+            panic!("The numeric attribute must survive the project rebuild.");
+        };
+        assert_eq!(
+            attributes.get("Neighbor"),
+            Some(&Variant::Float64(expected_attribute))
+        );
+    }
+}
+
+fn native_property_cli(subcommand: &str, project: &Path, flag: &str, path: &Path) {
+    let mut command = Command::new(ROJO_PATH);
+    command.arg(subcommand).arg(project).arg(flag).arg(path);
+    if subcommand == "syncback" {
+        command.arg("--non-interactive");
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn asset_content_map_values() -> Vec<Variant> {
+    use rbx_dom_weak::types::AssetContentMap;
+    let mut values = Vec::new();
+    for bundle in [
+        None,
+        Some(9_007_199_254_740_993),
+        Some(-9_007_199_254_740_993),
+        Some(i64::MIN),
+        Some(i64::MAX),
+    ] {
+        for blob in [
+            None,
+            Some(b"VXFG\0\xff".as_slice()),
+            Some(b"VXFG\0\xfe".as_slice()),
+        ] {
+            let mut map = AssetContentMap::new();
+            map.set_bundle_asset_id(bundle);
+            if let Some(blob) = blob {
+                map.insert("L3;0,0,0;N4".into(), blob.to_vec().into());
+                map.insert("L7;0,0,0;N4".into(), Vec::new().into());
+            }
+            values.push(Variant::AssetContentMap(map));
+        }
+    }
+    values
+}
+
+#[test]
+fn asset_content_map_terrain_binary_updates_survive_build_and_stable_reexport() {
+    use crate::rojo_test::package_sources;
+    use rbx_dom_weak::InstanceBuilder;
+    use std::fs;
+
+    for directories in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        fs::create_dir_all(root.join("Source")).unwrap();
+        let project = root.join("default.project.json");
+        fs::write(
+            &project,
+            serde_json::to_vec(&serde_json::json!({
+                "name": "AssetMaps", "tree": {"$className": "Folder", "$path": "Source"},
+                "syncbackRules": {"instancesAsDirectories": directories}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let input = temp.path().join("input.rbxm");
+        let rebuilt = temp.path().join("rebuilt.rbxm");
+        for expected in asset_content_map_values() {
+            let dom = WeakDom::new(
+                InstanceBuilder::new("Folder")
+                    .with_name("AssetMaps")
+                    .with_child(
+                        InstanceBuilder::new("Terrain")
+                            .with_property("VoxelGridAssetContentMap", expected.clone())
+                            .with_property(
+                                "SmoothGrid",
+                                Variant::BinaryString(b"header\0\xff".to_vec().into()),
+                            )
+                            .with_property("WaterTransparency", 0.375_f32)
+                            .with_child(
+                                InstanceBuilder::new("Clouds").with_property("Cover", 0.75_f32),
+                            ),
+                    )
+                    .with_child(
+                        InstanceBuilder::new("StringValue")
+                            .with_name("Ordinary")
+                            .with_property("Value", "unchanged"),
+                    ),
+            );
+            rbx_binary::to_writer(fs::File::create(&input).unwrap(), &dom, &[dom.root_ref()])
+                .unwrap();
+            native_property_cli("syncback", &project, "--input", &input);
+            assert!(root.join("Source/Terrain.rbxm").is_file());
+            assert!(!root.join("Source/Terrain").exists());
+            let first = package_sources::files(&root);
+            native_property_cli("build", &project, "--output", &rebuilt);
+            for path in [root.join("Source/Terrain.rbxm"), rebuilt.clone()] {
+                let decoded = rbx_binary::from_reader(fs::File::open(path).unwrap()).unwrap();
+                let terrain = decoded
+                    .descendants()
+                    .find(|i| i.class == "Terrain")
+                    .unwrap();
+                assert_eq!(
+                    terrain.properties.get(&ustr("VoxelGridAssetContentMap")),
+                    Some(&expected)
+                );
+                assert_eq!(
+                    terrain.properties.get(&ustr("SmoothGrid")),
+                    Some(&Variant::BinaryString(b"header\0\xff".to_vec().into()))
+                );
+                assert_eq!(
+                    terrain.properties.get(&ustr("WaterTransparency")),
+                    Some(&Variant::Float32(0.375))
+                );
+                let clouds = decoded.get_by_ref(terrain.children()[0]).unwrap();
+                assert_eq!(
+                    clouds.properties.get(&ustr("Cover")),
+                    Some(&Variant::Float32(0.75))
+                );
+            }
+            native_property_cli("syncback", &project, "--input", &rebuilt);
+            assert_eq!(package_sources::files(&root), first);
+        }
+    }
+}
+
+#[test]
+fn asset_content_map_tagged_json_layouts_keep_signed_bundle_ids_and_updates() {
+    use crate::rojo_test::package_sources;
+    use rbx_dom_weak::InstanceBuilder;
+    use std::fs;
+
+    for layout in [
+        "project",
+        "meta.json",
+        "meta.jsonc",
+        "model.json",
+        "model.jsonc",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        fs::create_dir_all(&root).unwrap();
+        let project = root.join("default.project.json");
+        let mut tree = serde_json::json!({"$className": "Folder"});
+        let source = if layout.starts_with("meta") {
+            fs::create_dir(root.join("Source")).unwrap();
+            let source = root.join(format!("Source/init.{layout}"));
+            fs::write(
+                &source,
+                "// Existing JSONC is supported.\n{\"className\":\"Folder\"}",
+            )
+            .unwrap();
+            tree["$path"] = "Source".into();
+            source
+        } else if layout.starts_with("model") {
+            let source = root.join(format!("Root.{layout}"));
+            fs::write(
+                &source,
+                "// Existing JSONC is supported.\n{\"className\":\"Folder\"}",
+            )
+            .unwrap();
+            tree["$path"] = format!("Root.{layout}").into();
+            source
+        } else {
+            project.clone()
+        };
+        fs::write(
+            &project,
+            serde_json::to_vec(&serde_json::json!({"name": "AssetMaps", "tree": tree})).unwrap(),
+        )
+        .unwrap();
+        let input = temp.path().join("input.rbxm");
+        let rebuilt = temp.path().join("rebuilt.rbxm");
+        for expected in asset_content_map_values() {
+            let dom = WeakDom::new(
+                InstanceBuilder::new("Folder")
+                    .with_name("AssetMaps")
+                    .with_property("Map", expected.clone())
+                    .with_property("Ordinary", Variant::Int32(17)),
+            );
+            rbx_binary::to_writer(fs::File::create(&input).unwrap(), &dom, &[dom.root_ref()])
+                .unwrap();
+            native_property_cli("syncback", &project, "--input", &input);
+            assert!(source.is_file());
+            let first = package_sources::files(&root);
+            native_property_cli("build", &project, "--output", &rebuilt);
+            let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
+            let instance = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+            assert_eq!(
+                instance.properties.get(&ustr("Map")),
+                Some(&expected),
+                "{layout}"
+            );
+            assert_eq!(
+                instance.properties.get(&ustr("Ordinary")),
+                Some(&Variant::Int32(17))
+            );
+            native_property_cli("syncback", &project, "--input", &rebuilt);
+            assert_eq!(package_sources::files(&root), first, "{layout}");
+        }
+    }
+}
+
+#[test]
+fn asset_content_map_xml_bundle_refusal_is_atomic_and_native_override_preserves_it() {
+    use crate::rojo_test::package_sources;
+    use rbx_dom_weak::{types::AssetContentMap, InstanceBuilder};
+    use std::fs;
+
+    for entries in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        fs::create_dir_all(root.join("Source")).unwrap();
+        let project = root.join("default.project.json");
+        let config = serde_json::json!({"name":"AssetMaps", "tree":{"$className":"Folder", "$path":"Source"}, "syncbackRules":{"modelTrees":[{"pattern":"Terrain","format":"rbxmx"}]}});
+        fs::write(&project, serde_json::to_vec(&config).unwrap()).unwrap();
+        let empty = WeakDom::new(
+            InstanceBuilder::new("Terrain")
+                .with_property("VoxelGridAssetContentMap", AssetContentMap::new()),
+        );
+        rbx_xml::to_writer_default(
+            fs::File::create(root.join("Source/Terrain.rbxmx")).unwrap(),
+            &empty,
+            &[empty.root_ref()],
+        )
+        .unwrap();
+        let mut map = AssetContentMap::new();
+        map.set_bundle_asset_id(Some(-9_007_199_254_740_993));
+        if entries {
+            map.insert("key".into(), b"opaque\0\xff".to_vec().into());
+        }
+        let expected = Variant::AssetContentMap(map);
+        let dom = WeakDom::new(
+            InstanceBuilder::new("Folder")
+                .with_name("AssetMaps")
+                .with_child(
+                    InstanceBuilder::new("Terrain")
+                        .with_property("VoxelGridAssetContentMap", expected.clone()),
+                ),
+        );
+        let input = temp.path().join("input.rbxm");
+        let rebuilt = temp.path().join("rebuilt.rbxm");
+        rbx_binary::to_writer(fs::File::create(&input).unwrap(), &dom, &[dom.root_ref()]).unwrap();
+        let before = package_sources::files(&root);
+        let output = Command::new(ROJO_PATH)
+            .arg("syncback")
+            .arg(&project)
+            .arg("--input")
+            .arg(&input)
+            .arg("--non-interactive")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("failed to serialize new rbxmx"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(package_sources::files(&root), before);
+        // An explicit native carrier remains available without weakening XML.
+        let mut config = config;
+        config["syncbackRules"] =
+            serde_json::json!({"modelTrees":[{"pattern":"Terrain","format":"rbxm"}]});
+        fs::write(&project, serde_json::to_vec(&config).unwrap()).unwrap();
+        native_property_cli("syncback", &project, "--input", &input);
+        native_property_cli("build", &project, "--output", &rebuilt);
+        let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
+        let terrain = decoded
+            .descendants()
+            .find(|i| i.class == "Terrain")
+            .unwrap();
+        assert_eq!(
+            terrain.properties.get(&ustr("VoxelGridAssetContentMap")),
+            Some(&expected)
+        );
+    }
+}
+
+#[test]
+fn native_property_metadata_survives_export_build_and_reexport() {
+    use crate::rojo_test::package_sources;
+    use rbx_dom_weak::{
+        types::{BinaryString, Content},
+        InstanceBuilder,
+    };
+    use std::fs;
+
+    for directories in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        fs::create_dir_all(root.join("Source")).unwrap();
+        fs::write(
+            root.join("default.project.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "name": "NativeProperties",
+                "tree": { "$className": "Folder", "$path": "Source" },
+                "syncbackRules": { "instancesAsDirectories": directories }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let guid = "{12345678-1234-1234-1234-123456789abc}";
+        let source = "return 41\n";
+        let mut builder = InstanceBuilder::new("Folder").with_name("NativeProperties");
+        for class in ["Folder", "NotARealClass"] {
+            builder = builder.with_child(
+                InstanceBuilder::new(class)
+                    .with_name(class)
+                    .with_property("SerializedOverrides", BinaryString::from(Vec::new()))
+                    .with_property("FutureBinary", BinaryString::from(Vec::new()))
+                    .with_property("ExplorerIconContent", Content::none())
+                    .with_property("EmptyUri", Content::from_uri(""))
+                    .with_property("OrdinaryUri", Content::from_uri("rbxassetid://1")),
+            );
+        }
+        builder =
+            builder.with_child(InstanceBuilder::new("Part").with_property("Transparency", 0.0_f32));
+        for class in ["Script", "LocalScript", "ModuleScript", "NoGuid"] {
+            let script_class = if class == "NoGuid" {
+                "ModuleScript"
+            } else {
+                class
+            };
+            let mut script = InstanceBuilder::new(script_class)
+                .with_name(class)
+                .with_property("Source", source);
+            if class != "NoGuid" {
+                script = script.with_property("ScriptGuid", guid);
+            }
+            if directories {
+                script = script.with_child(InstanceBuilder::new("Folder").with_name("Child"));
+            }
+            builder = builder.with_child(script);
+        }
+        let dom = WeakDom::new(builder);
+        let input = temp.path().join("input.rbxm");
+        rbx_binary::to_writer(fs::File::create(&input).unwrap(), &dom, &[dom.root_ref()]).unwrap();
+        native_property_cli("syncback", &root, "--input", &input);
+        let first = package_sources::files(&root);
+        for class in ["Folder", "NotARealClass"] {
+            if class == "NotARealClass" && !directories {
+                // Default storage keeps unknown classes in native model files.
+                continue;
+            }
+            let metadata: serde_json::Value = serde_json::from_slice(
+                &fs::read(root.join("Source").join(class).join("init.meta.json")).unwrap(),
+            )
+            .unwrap();
+            for property in [
+                "FutureBinary",
+                "ExplorerIconContent",
+                "EmptyUri",
+                "OrdinaryUri",
+            ] {
+                assert!(
+                    !metadata["properties"][property].is_null(),
+                    "Missing {class}.{property}"
+                );
+            }
+            assert_eq!(
+                metadata["properties"].get("SerializedOverrides").is_some(),
+                class == "NotARealClass",
+                "Only the concrete Folder default may omit the captured empty value."
+            );
+        }
+        for class in ["Script", "LocalScript", "ModuleScript", "NoGuid"] {
+            let suffix = match class {
+                "Script" => "legacy.luau",
+                "LocalScript" => "local.luau",
+                _ => "luau",
+            };
+            let (script, meta) = if directories {
+                (
+                    root.join("Source")
+                        .join(class)
+                        .join(format!("init.{suffix}")),
+                    root.join("Source").join(class).join("init.meta.json"),
+                )
+            } else {
+                (
+                    root.join("Source").join(format!("{class}.{suffix}")),
+                    root.join("Source").join(format!("{class}.meta.json")),
+                )
+            };
+            assert_eq!(fs::read_to_string(&script).unwrap(), source);
+            if class != "NoGuid" {
+                let metadata: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+                assert_eq!(metadata["properties"]["ScriptGuid"], guid);
+                assert!(metadata["properties"].get("Source").is_none());
+            } else if meta.exists() {
+                let metadata: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+                assert!(metadata["properties"].get("ScriptGuid").is_none());
+            }
+        }
+        let rebuilt = temp.path().join("rebuilt.rbxm");
+        native_property_cli("build", &root, "--output", &rebuilt);
+        let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
+        for class in ["Folder", "NotARealClass"] {
+            let instance = decoded
+                .descendants()
+                .find(|instance| instance.name == class)
+                .unwrap();
+            for (property, expected) in [
+                (
+                    "SerializedOverrides",
+                    Variant::BinaryString(Vec::new().into()),
+                ),
+                ("FutureBinary", Variant::BinaryString(Vec::new().into())),
+                ("ExplorerIconContent", Variant::Content(Content::none())),
+                ("EmptyUri", Variant::Content(Content::from_uri(""))),
+                (
+                    "OrdinaryUri",
+                    Variant::Content(Content::from_uri("rbxassetid://1")),
+                ),
+            ] {
+                if class == "Folder" && property == "SerializedOverrides" {
+                    assert!(!instance.properties.contains_key(&ustr(property)));
+                    assert_eq!(
+                        rbx_reflection_database::get().unwrap().classes[class].default_properties
+                            [property],
+                        expected
+                    );
+                } else {
+                    assert_eq!(
+                        instance.properties.get(&ustr(property)),
+                        Some(&expected),
+                        "{class}.{property}"
+                    );
+                }
+            }
+        }
+        for class in ["Script", "LocalScript", "ModuleScript"] {
+            let instance = decoded
+                .descendants()
+                .find(|instance| instance.name == class)
+                .unwrap();
+            assert_eq!(
+                instance.properties.get(&ustr("ScriptGuid")),
+                Some(&Variant::String(guid.into()))
+            );
+            assert_eq!(
+                instance.properties.get(&ustr("Source")),
+                Some(&Variant::String(source.into()))
+            );
+        }
+        native_property_cli("syncback", &root, "--input", &rebuilt);
+        assert_eq!(package_sources::files(&root), first);
+        native_property_cli("syncback", &root, "--input", &rebuilt);
+        assert_eq!(package_sources::files(&root), first);
+        // The source remains independently editable rather than embedded in metadata.
+        let script = if directories {
+            root.join("Source/ModuleScript/init.luau")
+        } else {
+            root.join("Source/ModuleScript.luau")
+        };
+        fs::write(script, "return 42\n").unwrap();
+        native_property_cli("build", &root, "--output", &rebuilt);
+        let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
+        let script = decoded
+            .descendants()
+            .find(|instance| instance.name == "ModuleScript")
+            .unwrap();
+        assert_eq!(
+            script.properties.get(&ustr("Source")),
+            Some(&Variant::String("return 42\n".into()))
+        );
+        assert_eq!(
+            script.properties.get(&ustr("ScriptGuid")),
+            Some(&Variant::String(guid.into()))
+        );
+    }
+}
+
+#[test]
+fn native_property_project_nodes_replace_authored_values_with_empties_and_known_defaults() {
+    use rbx_dom_weak::{
+        types::{BinaryString, Content},
+        InstanceBuilder,
+    };
+    use std::fs;
+
+    for class in ["Folder", "NotARealClass"] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("default.project.json");
+        fs::write(
+            &project,
+            serde_json::to_vec(&serde_json::json!({
+                "name": "EmptyReset",
+                "tree": {
+                    "$className": class,
+                    "$properties": {
+                        "SerializedOverrides": Variant::BinaryString(vec![1].into()),
+                        "FutureBinary": Variant::BinaryString(vec![2].into()),
+                        "ExplorerIconContent": Variant::Content(Content::from_uri("rbxassetid://1"))
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let dom = WeakDom::new(
+            InstanceBuilder::new(class)
+                .with_name("EmptyReset")
+                .with_property("SerializedOverrides", BinaryString::from(Vec::new()))
+                .with_property("FutureBinary", BinaryString::from(Vec::new()))
+                .with_property("ExplorerIconContent", Content::none()),
+        );
+        let input = temp.path().join("input.rbxm");
+        let rebuilt = temp.path().join("rebuilt.rbxm");
+        rbx_binary::to_writer(fs::File::create(&input).unwrap(), &dom, &[dom.root_ref()]).unwrap();
+        native_property_cli("syncback", &project, "--input", &input);
+        let first = fs::read(&project).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        if class == "Folder" {
+            assert!(saved["tree"]["$properties"]
+                .get("SerializedOverrides")
+                .is_none());
+        } else {
+            assert_eq!(
+                saved["tree"]["$properties"]["SerializedOverrides"],
+                serde_json::to_value(Variant::BinaryString(Vec::new().into())).unwrap()
+            );
+        }
+        assert_eq!(
+            saved["tree"]["$properties"]["FutureBinary"],
+            serde_json::to_value(Variant::BinaryString(Vec::new().into())).unwrap()
+        );
+        assert_eq!(
+            saved["tree"]["$properties"]["ExplorerIconContent"],
+            serde_json::to_value(Variant::Content(Content::none())).unwrap()
+        );
+        native_property_cli("build", &project, "--output", &rebuilt);
+        let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
+        let instance = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        if class == "Folder" {
+            assert!(!instance
+                .properties
+                .contains_key(&ustr("SerializedOverrides")));
+            assert_eq!(
+                rbx_reflection_database::get().unwrap().classes[class].default_properties
+                    ["SerializedOverrides"],
+                Variant::BinaryString(Vec::new().into())
+            );
+        } else {
+            assert_eq!(
+                instance.properties.get(&ustr("SerializedOverrides")),
+                Some(&Variant::BinaryString(Vec::new().into()))
+            );
+        }
+        assert_eq!(
+            instance.properties.get(&ustr("FutureBinary")),
+            Some(&Variant::BinaryString(Vec::new().into()))
+        );
+        assert_eq!(
+            instance.properties.get(&ustr("ExplorerIconContent")),
+            Some(&Variant::Content(Content::none()))
+        );
+        native_property_cli("syncback", &project, "--input", &rebuilt);
+        assert_eq!(fs::read(&project).unwrap(), first);
+    }
+}
+
+#[test]
+fn native_property_project_null_ref_can_be_replaced_by_a_non_null_link() {
+    use rbx_dom_weak::{
+        types::{Attributes, Ref},
+        InstanceBuilder,
+    };
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("default.project.json");
+    fs::write(
+        &project,
+        serde_json::to_vec(&serde_json::json!({
+            "name":"ProjectRefs",
+            "tree": {
+                "$className":"Folder",
+                "Target":{"$className":"Part", "$attributes":{"Rojo_Id":"target"}}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut dom = WeakDom::new(InstanceBuilder::new("Folder").with_name("ProjectRefs"));
+    let mut attributes = Attributes::new();
+    attributes.insert("Rojo_Id".into(), Variant::String("target".into()));
+    let target = dom.insert(
+        dom.root_ref(),
+        InstanceBuilder::new("Part")
+            .with_name("Target")
+            .with_property("Attributes", attributes),
+    );
+    let input = temp.path().join("input.rbxm");
+    let rebuilt = temp.path().join("rebuilt.rbxm");
+    for cleared in [true, false, true] {
+        let mut attributes = Attributes::new();
+        attributes.insert(
+            "Rojo_Target_CustomRef".into(),
+            Variant::String("target".into()),
+        );
+        let properties = &mut dom.root_mut().properties;
+        properties.insert(ustr("Attributes"), Variant::Attributes(attributes));
+        properties.insert(
+            ustr("CustomRef"),
+            Variant::Ref(if cleared { Ref::none() } else { target }),
+        );
+        rbx_binary::to_writer(fs::File::create(&input).unwrap(), &dom, &[dom.root_ref()]).unwrap();
+        native_property_cli("syncback", &project, "--input", &input);
+        let first = fs::read(&project).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        if cleared {
+            assert_eq!(
+                saved["tree"]["$properties"]["CustomRef"],
+                serde_json::to_value(Variant::Ref(Ref::none())).unwrap()
+            );
+            assert!(saved["tree"]["$attributes"]
+                .get("Rojo_Target_CustomRef")
+                .is_none());
+        } else {
+            assert!(
+                saved["tree"]["$properties"].get("CustomRef").is_none(),
+                "{saved:#}"
+            );
+            assert_eq!(
+                saved["tree"]["$attributes"]["Rojo_Target_CustomRef"],
+                "target"
+            );
+        }
+        native_property_cli("build", &project, "--output", &rebuilt);
+        let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
+        let instance = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        let target = decoded
+            .descendants()
+            .find(|instance| instance.name == "Target")
+            .unwrap()
+            .referent();
+        assert_eq!(
+            instance.properties.get(&ustr("CustomRef")),
+            Some(&Variant::Ref(if cleared { Ref::none() } else { target }))
+        );
+        native_property_cli("syncback", &project, "--input", &rebuilt);
+        assert_eq!(fs::read(&project).unwrap(), first);
+    }
+}
+
+#[test]
+fn native_property_known_content_none_and_empty_uri_survive_cli_roundtrip() {
+    use rbx_dom_weak::{
+        types::{Content, VariantType},
+        InstanceBuilder,
+    };
+    use rbx_reflection::{DataType, PropertyKind, PropertySerialization};
+    use std::fs;
+
+    let database = rbx_reflection_database::get().unwrap();
+    let (class, property): (&str, &str) = database
+        .classes
+        .iter()
+        .find_map(|(name, class)| {
+            class
+                .properties
+                .iter()
+                .find_map(|(property_name, property)| {
+                    (matches!(property.data_type, DataType::Value(VariantType::Content))
+                        && matches!(
+                            property.kind,
+                            PropertyKind::Canonical {
+                                serialization: PropertySerialization::Serializes
+                            }
+                        )
+                        && !class.default_properties.contains_key(property_name))
+                    .then_some((*name, *property_name))
+                })
+        })
+        .expect(
+            "The pinned database must contain serializable Content without a concrete default.",
+        );
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("default.project.json");
+    fs::write(
+        &project,
+        serde_json::to_vec(&serde_json::json!({
+            "name":"KnownContent", "tree":{"$className":class}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let input = temp.path().join("input.rbxm");
+    let rebuilt = temp.path().join("rebuilt.rbxm");
+    for content in [
+        Content::none(),
+        Content::from_uri(""),
+        Content::from_uri("rbxassetid://1"),
+    ] {
+        let expected = Variant::Content(content);
+        let dom = WeakDom::new(
+            InstanceBuilder::new(class)
+                .with_name("KnownContent")
+                .with_property(property, expected.clone()),
+        );
+        rbx_binary::to_writer(fs::File::create(&input).unwrap(), &dom, &[dom.root_ref()]).unwrap();
+        native_property_cli("syncback", &project, "--input", &input);
+        let first = fs::read(&project).unwrap();
+        native_property_cli("build", &project, "--output", &rebuilt);
+        let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
+        let instance = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(
+            instance.properties.get(&ustr(property)),
+            Some(&expected),
+            "{class}.{property}"
+        );
+        native_property_cli("syncback", &project, "--input", &rebuilt);
+        assert_eq!(fs::read(&project).unwrap(), first);
+    }
+}
+
+#[test]
+fn native_property_null_ref_respects_ignore_referents_policy() {
+    use rbx_dom_weak::types::Ref;
+    use std::fs;
+
+    for (ignored, excluded_property) in [
+        (None, false),
+        (Some(false), false),
+        (Some(true), false),
+        (None, true),
+    ] {
+        let references_excluded = ignored == Some(true) || excluded_property;
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("default.project.json");
+        let input = temp.path().join("input.rbxm");
+        let rebuilt = temp.path().join("rebuilt.rbxm");
+        let mut config = serde_json::json!({
+            "name": "IgnoredRefs",
+            "tree": {"$className": "Folder",
+                "Pointer": {"$className": "ObjectValue", "$attributes": {"Rojo_Target_Value": "target-id"}},
+                "Target": {"$className": "Folder", "$id": "target-id"}
+            }
+        });
+        if let Some(ignored) = ignored {
+            config["syncbackRules"] = serde_json::json!({"ignoreReferents": ignored});
+        }
+        if excluded_property {
+            config["syncbackRules"] =
+                serde_json::json!({"ignoreProperties":{"ObjectValue":["Value"]}});
+        }
+        fs::write(&project, serde_json::to_vec(&config).unwrap()).unwrap();
+        native_property_cli("build", &project, "--output", &input);
+        let mut captured = rbx_binary::from_reader(fs::File::open(&input).unwrap()).unwrap();
+        let pointer = captured
+            .descendants()
+            .find(|instance| instance.name == "Pointer")
+            .unwrap()
+            .referent();
+        captured
+            .get_by_ref_mut(pointer)
+            .unwrap()
+            .properties
+            .insert(ustr("Value"), Variant::Ref(Ref::none()));
+        captured
+            .get_by_ref_mut(pointer)
+            .unwrap()
+            .properties
+            .insert(ustr("Archivable"), Variant::Bool(false));
+        let roots = captured.root().children().to_vec();
+        rbx_binary::to_writer(fs::File::create(&input).unwrap(), &captured, &roots).unwrap();
+        native_property_cli("syncback", &project, "--input", &input);
+        let first = fs::read(&project).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(saved["tree"]["Pointer"]["$properties"]["Archivable"], false);
+        if references_excluded {
+            assert!(saved["tree"]["Pointer"]["$properties"]
+                .get("Value")
+                .is_none());
+            assert_eq!(
+                saved["tree"]["Pointer"]["$attributes"]["Rojo_Target_Value"],
+                "target-id"
+            );
+        } else {
+            assert_eq!(
+                saved["tree"]["Pointer"]["$properties"]["Value"],
+                serde_json::to_value(Variant::Ref(Ref::none())).unwrap()
+            );
+        }
+        native_property_cli("build", &project, "--output", &rebuilt);
+        let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
+        let pointer = decoded
+            .descendants()
+            .find(|instance| instance.name == "Pointer")
+            .unwrap();
+        let target = decoded
+            .descendants()
+            .find(|instance| instance.name == "Target")
+            .unwrap()
+            .referent();
+        assert_eq!(
+            pointer.properties.get(&ustr("Value")),
+            Some(&Variant::Ref(if references_excluded {
+                target
+            } else {
+                Ref::none()
+            }))
+        );
+        native_property_cli("syncback", &project, "--input", &rebuilt);
+        assert_eq!(fs::read(&project).unwrap(), first);
+    }
+}
+
+#[test]
+fn native_property_ignored_referents_keep_authored_null_during_other_updates() {
+    use rbx_dom_weak::types::{Attributes, Ref};
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("default.project.json");
+    let input = temp.path().join("input.rbxm");
+    let rebuilt = temp.path().join("rebuilt.rbxm");
+    let original_null = serde_json::to_value(Variant::Ref(Ref::none())).unwrap();
+    fs::write(
+        &project,
+        serde_json::to_vec(&serde_json::json!({
+            "name":"IgnoredRefs", "syncbackRules":{"ignoreReferents":true},
+            "tree":{"$className":"Folder",
+                "Pointer":{"$className":"ObjectValue", "$properties":{"Value":original_null},
+                    "$attributes":{"Rojo_Target_Value":"target-id"}},
+                "Target":{"$className":"Folder", "$id":"target-id"}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    native_property_cli("build", &project, "--output", &input);
+    let mut captured = rbx_binary::from_reader(fs::File::open(&input).unwrap()).unwrap();
+    let pointer = captured
+        .descendants()
+        .find(|instance| instance.name == "Pointer")
+        .unwrap()
+        .referent();
+    let target = captured
+        .descendants()
+        .find(|instance| instance.name == "Target")
+        .unwrap()
+        .referent();
+    let mut attributes = Attributes::new();
+    attributes.insert(
+        "Rojo_Target_Value".into(),
+        Variant::String("target-id".into()),
+    );
+    let pointer = captured.get_by_ref_mut(pointer).unwrap();
+    pointer
+        .properties
+        .insert(ustr("Value"), Variant::Ref(target));
+    pointer
+        .properties
+        .insert(ustr("Archivable"), Variant::Bool(false));
+    pointer
+        .properties
+        .insert(ustr("Attributes"), attributes.into());
+    let roots = captured.root().children().to_vec();
+    rbx_binary::to_writer(fs::File::create(&input).unwrap(), &captured, &roots).unwrap();
+    native_property_cli("syncback", &project, "--input", &input);
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&project).unwrap()).unwrap();
+    assert_eq!(
+        saved["tree"]["Pointer"]["$properties"]["Value"],
+        original_null
+    );
+    native_property_cli("build", &project, "--output", &rebuilt);
+    let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
+    let pointer = decoded
+        .descendants()
+        .find(|instance| instance.name == "Pointer")
+        .unwrap();
+    assert_eq!(
+        pointer.properties.get(&ustr("Value")),
+        Some(&Variant::Ref(Ref::none()))
+    );
+}
+
+#[test]
+fn native_property_null_ref_transitions_do_not_resurrect_stale_markers() {
+    use crate::rojo_test::package_sources;
+    use rbx_dom_weak::{
+        types::{Attributes, Ref},
+        InstanceBuilder,
+    };
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir_all(root.join("Source")).unwrap();
+    fs::write(
+        root.join("default.project.json"),
+        r#"{
+        "name":"NativeRefs", "tree":{"$className":"Folder","$path":"Source"},
+        "syncbackRules":{"instancesAsDirectories":true}
+    }"#,
+    )
+    .unwrap();
+    let mut dom = WeakDom::new(InstanceBuilder::new("Folder").with_name("NativeRefs"));
+    let mut attrs = Attributes::new();
+    attrs.insert("Rojo_Id".into(), Variant::String("target".into()));
+    let target = dom.insert(
+        dom.root_ref(),
+        InstanceBuilder::new("Part")
+            .with_name("Target")
+            .with_property("Attributes", attrs),
+    );
+    let mut attrs = Attributes::new();
+    for (name, value) in [
+        ("Rojo_Id", "weld"),
+        ("Rojo_Target_Part0", "target"),
+        ("Rojo_Target_Part1", "target"),
+        ("User", "keep"),
+    ] {
+        attrs.insert(name.into(), Variant::String(value.into()));
+    }
+    let weld = dom.insert(
+        dom.root_ref(),
+        InstanceBuilder::new("Weld")
+            .with_name("Weld")
+            .with_property("Part0", Variant::Ref(target))
+            .with_property("Part1", Variant::Ref(target))
+            .with_property("Attributes", attrs),
+    );
+    let input = temp.path().join("input.rbxm");
+    let rebuilt = temp.path().join("rebuilt.rbxm");
+    for cleared in [false, true, false] {
+        dom.get_by_ref_mut(weld).unwrap().properties.insert(
+            ustr("Part0"),
+            Variant::Ref(if cleared { Ref::none() } else { target }),
+        );
+        rbx_binary::to_writer(fs::File::create(&input).unwrap(), &dom, &[dom.root_ref()]).unwrap();
+        native_property_cli("syncback", &root, "--input", &input);
+        let meta_path = root.join("Source/Weld/init.meta.json");
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(meta_path).unwrap()).unwrap();
+        assert_eq!(metadata["attributes"]["User"], "keep");
+        assert_eq!(metadata["attributes"]["Rojo_Id"], "weld");
+        assert_eq!(metadata["attributes"]["Rojo_Target_Part1"], "target");
+        if cleared {
+            assert!(metadata["attributes"].get("Rojo_Target_Part0").is_none());
+            assert_eq!(
+                metadata["properties"]["Part0"],
+                serde_json::to_value(Variant::Ref(Ref::none())).unwrap()
+            );
+        } else {
+            assert_eq!(metadata["attributes"]["Rojo_Target_Part0"], "target");
+        }
+        let first = package_sources::files(&root);
+        native_property_cli("build", &root, "--output", &rebuilt);
+        let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
+        let target = decoded
+            .descendants()
+            .find(|instance| instance.name == "Target")
+            .unwrap()
+            .referent();
+        let weld = decoded
+            .descendants()
+            .find(|instance| instance.name == "Weld")
+            .unwrap();
+        assert_eq!(
+            weld.properties.get(&ustr("Part0")),
+            Some(&Variant::Ref(if cleared { Ref::none() } else { target }))
+        );
+        assert_eq!(
+            weld.properties.get(&ustr("Part1")),
+            Some(&Variant::Ref(target))
+        );
+        native_property_cli("syncback", &root, "--input", &rebuilt);
+        assert_eq!(package_sources::files(&root), first);
+    }
+}
+
+#[test]
+fn native_numeric_values_survive_export_build_and_reexport() {
+    use crate::rojo_test::package_sources;
+    use rbx_dom_weak::{
+        types::{Attributes, CFrame, Matrix3, Vector3},
+        InstanceBuilder,
+    };
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    fs::create_dir_all(root.join("Source")).unwrap();
+    fs::write(
+        root.join("default.project.json"),
+        r#"{
+            "name": "NativePrecision",
+            "tree": {
+                "$className": "DataModel",
+                "ReplicatedStorage": {
+                    "$className": "ReplicatedStorage",
+                    "Bundle": { "$className": "Folder", "$path": "Source" }
+                }
+            },
+            "syncbackRules": { "instancesAsDirectories": true }
+        }"#,
+    )
+    .unwrap();
+    let mut matrix = Matrix3::identity();
+    matrix.x.x = f32::from_bits(1.0_f32.to_bits() - 19);
+    let frame = CFrame::new(Vector3::new(0.0, -0.000_000_958_72, 0.0), matrix);
+    let offset = CFrame::new(Vector3::new(0.0000005, 0.0, 0.0), Matrix3::identity());
+    let mut attributes = Attributes::new();
+    attributes.insert("Transform".into(), Variant::CFrame(frame));
+    attributes.insert("NearInteger".into(), Variant::Float64(1.0000005));
+    let original = WeakDom::new(
+        InstanceBuilder::new("DataModel").with_child(
+            InstanceBuilder::new("ReplicatedStorage").with_child(
+                InstanceBuilder::new("Folder")
+                    .with_name("Bundle")
+                    .with_child(InstanceBuilder::new("Attachment").with_property("CFrame", offset))
+                    .with_child(
+                        InstanceBuilder::new("Part")
+                            .with_property("Attributes", attributes.clone())
+                            .with_property("CFrame", frame)
+                            .with_property("Transparency", 0.0000005_f32),
+                    ),
+            ),
+        ),
+    );
+    let input = temp.path().join("input.rbxlx");
+    rbx_xml::to_writer_default(
+        fs::File::create(&input).unwrap(),
+        &original,
+        original.root().children(),
+    )
+    .unwrap();
+    let export = |input: &Path| {
+        let output = Command::new(ROJO_PATH)
+            .arg("syncback")
+            .arg(&root)
+            .arg("--input")
+            .arg(input)
+            .arg("--non-interactive")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    export(&input);
+    let first_export = package_sources::files(&root);
+    let rebuilt = temp.path().join("rebuilt.rbxl");
+    let output = Command::new(ROJO_PATH)
+        .arg("build")
+        .arg(&root)
+        .arg("--output")
+        .arg(&rebuilt)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
+    let part = decoded
+        .descendants()
+        .find(|instance| instance.class == "Part")
+        .unwrap();
+    let attachment = decoded
+        .descendants()
+        .find(|instance| instance.class == "Attachment")
+        .unwrap();
+    assert_eq!(
+        part.properties.get(&ustr("CFrame")),
+        Some(&Variant::CFrame(frame))
+    );
+    assert_eq!(
+        part.properties.get(&ustr("Attributes")),
+        Some(&Variant::Attributes(attributes))
+    );
+    assert_eq!(
+        part.properties.get(&ustr("Transparency")),
+        Some(&Variant::Float32(0.0000005))
+    );
+    assert_eq!(
+        attachment.properties.get(&ustr("CFrame")),
+        Some(&Variant::CFrame(offset))
+    );
+    export(&rebuilt);
+    assert_eq!(package_sources::files(&root), first_export);
+}
+
+#[test]
 fn package_sources_cli_build_sourcemap_and_round_trip() {
     use crate::rojo_test::package_sources::{self as fixture, ORIGINAL};
     use std::fs;
@@ -615,7 +1792,15 @@ fn package_sources_cli_additions_and_renames_leave_installed_outputs_untouched()
         "Source/ForkedPackages/foo/Source/Foo/Added.luau".into(),
         b"return 101\n".to_vec(),
     );
-    assert_eq!(fixture::files(&root), expected);
+    let mut actual = fixture::files(&root);
+    let order = actual
+        .remove("Source/ForkedPackages/foo/Source/Foo/init.meta.json")
+        .expect("The mounted initializer must preserve captured child order.");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&order).unwrap(),
+        serde_json::json!({"childOrder": [{"file": "Renamed.luau"}, {"file": "Added.luau"}]})
+    );
+    assert_eq!(actual, expected);
     let result = Command::new(ROJO_PATH)
         .arg("sourcemap")
         .arg(&root)
@@ -1951,8 +3136,8 @@ fn read_files(dir: &Path) -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
-/// Every CLI JSON writer normalizes numbers without losing meaningful fractions,
-/// and rebuilding or syncing again must not bring the original float tokens back.
+/// Every CLI JSON writer preserves fractional values and formats actual integers,
+/// while repeated exports and rebuilds retain the same numeric data and file bytes.
 #[test]
 fn json_numeric_normalization_round_trip() {
     let dir = tempfile::tempdir().unwrap();
@@ -1977,6 +3162,10 @@ fn json_numeric_normalization_round_trip() {
         ("src/Model.model.json", r#"{"className":"NumberValue"}"#),
         ("src/Default.model.json", r#"{"className":"NumberValue"}"#),
         (
+            "src/NearDefault.model.json",
+            r#"{"className":"NumberValue"}"#,
+        ),
+        (
             "src/Project.project.json",
             r#"{"name":"Project","tree":{"$className":"NumberValue"}}"#,
         ),
@@ -1986,12 +3175,12 @@ fn json_numeric_normalization_round_trip() {
 
     let cases = [
         ("Integral", 2.0, 2.0),
-        ("NearAbove", 1.0000005, 1.0),
-        ("NearBelow", 0.9999995, 1.0),
-        ("Negative", -1.0000005, -1.0),
+        ("NearAbove", 1.0000005, 1.0000005),
+        ("NearBelow", 0.9999995, 0.9999995),
+        ("Negative", -1.0000005, -1.0000005),
         ("NegativeZero", -0.0, 0.0),
-        ("ZeroAbove", 0.000001, 0.0),
-        ("ZeroBelow", -0.000001, 0.0),
+        ("ZeroAbove", 0.000001, 0.000001),
+        ("ZeroBelow", -0.000001, -0.000001),
         ("OutsideTolerance", 1.000002, 1.000002),
         ("SmallFraction", 0.000002, 0.000002),
         ("Fraction", 0.25, 0.25),
@@ -2019,6 +3208,12 @@ fn json_numeric_normalization_round_trip() {
         src,
         rbx_dom_weak::InstanceBuilder::new("NumberValue")
             .with_name("Default")
+            .with_property("Value", 0.0_f64),
+    );
+    place.insert(
+        src,
+        rbx_dom_weak::InstanceBuilder::new("NumberValue")
+            .with_name("NearDefault")
             .with_property("Value", 0.0000005_f64),
     );
     let input = dir.path().join("input.rbxm");
@@ -2044,6 +3239,12 @@ fn json_numeric_normalization_round_trip() {
     let default: serde_json::Value =
         serde_json::from_str(&first["src/Default.model.json"]).unwrap();
     assert!(default["properties"].get("Value").is_none());
+    let near_default: serde_json::Value =
+        serde_json::from_str(&first["src/NearDefault.model.json"]).unwrap();
+    assert_eq!(
+        near_default["properties"]["Value"].as_f64(),
+        Some(0.0000005)
+    );
     for (file, properties_path, attributes_path) in [
         ("src/Metadata/init.meta.json", "/properties", "/attributes"),
         ("src/Model.model.json", "/properties", "/attributes"),
@@ -2053,10 +3254,9 @@ fn json_numeric_normalization_round_trip() {
             "/tree/$attributes",
         ),
     ] {
-        // Integer JSON number types distinguish `2` from `2.0` without snapshots.
         let json: serde_json::Value = serde_json::from_str(&first[file]).unwrap();
         let properties = json.pointer(properties_path).unwrap();
-        assert_eq!(properties["Value"].as_i64(), Some(2), "{file}");
+        assert_eq!(properties["Value"].as_f64(), Some(2.0000005), "{file}");
         let attributes = json.pointer(attributes_path).unwrap();
         for (name, _, expected) in cases {
             let number = &attributes[name];
@@ -2085,7 +3285,7 @@ fn json_numeric_normalization_round_trip() {
             .unwrap();
         assert_eq!(
             instance.properties.get(&ustr("Value")),
-            Some(&Variant::Float64(2.0))
+            Some(&Variant::Float64(2.0000005))
         );
         let Some(Variant::Attributes(attributes)) = instance.properties.get(&ustr("Attributes"))
         else {
@@ -2099,6 +3299,14 @@ fn json_numeric_normalization_round_trip() {
             );
         }
     }
+    let near_default = built
+        .descendants()
+        .find(|instance| instance.name == "NearDefault")
+        .unwrap();
+    assert_eq!(
+        near_default.properties.get(&ustr("Value")),
+        Some(&Variant::Float64(0.0000005))
+    );
     pretty_assertions::assert_eq!(sync(&output), first);
     pretty_assertions::assert_eq!(sync(&output), first);
 }
@@ -3697,7 +4905,14 @@ fn check_jsonc_metadata_writer(
         let updated: serde_json::Value =
             serde_json::from_slice(&fs_err::read(&meta_path).unwrap()).unwrap();
         if clearing {
-            assert_eq!(updated, serde_json::json!({}));
+            assert_eq!(
+                updated,
+                if initializer {
+                    serde_json::json!({"childOrder": [{"file": "Retained"}]})
+                } else {
+                    serde_json::json!({})
+                }
+            );
         } else {
             assert_eq!(updated["name"], new_name);
             if preserve_identity {
@@ -4343,6 +5558,9 @@ fn release_review_identical_root_metadata_survives_relayout() {
                     Some(false) => fields.push("    \"ignoreUnknownInstances\": false"),
                     None => {}
                 }
+                let child_order = "    \"childOrder\": [\n        {\n            \"file\": \"Child.luau\"\n        }\n    ]";
+                fields.push(child_order);
+                expected.push(child_order);
                 let contents = format!("{{\n{}\n}}\n", fields.join(",\n"));
                 let expected = format!("{{\n{}\n}}\n", expected.join(",\n"));
                 let meta = source.join(format!("init.meta.{extension}"));

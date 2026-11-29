@@ -45,11 +45,13 @@ pub struct SyncbackData<'sync> {
     pub(super) attribute_ids: &'sync HashSet<String>,
 }
 
+#[derive(Clone)]
 pub struct SyncbackSnapshot<'sync> {
     pub data: SyncbackData<'sync>,
     pub old: Option<Ref>,
-    /// Root identity used only for filesystem metadata when the old representation
-    /// is removed. Its middleware, properties, and children must not be reused.
+    /// Identity provenance for a fresh representation, never old path or middleware reuse.
+    /// Physical owners supply only root metadata; source-less inline owners may also
+    /// supply paired descendant identities while their metadata is materialized.
     pub metadata_source: Option<Ref>,
     pub new: Ref,
     pub path: PathBuf,
@@ -561,6 +563,15 @@ impl<'sync> SyncbackSnapshot<'sync> {
             .map(|rules| &rules.ignore_properties)
     }
 
+    /// Whether captured references are excluded from synchronization.
+    pub fn ignore_referents(&self) -> bool {
+        self.project()
+            .syncback_rules
+            .as_ref()
+            .and_then(|rules| rules.ignore_referents)
+            == Some(true)
+    }
+
     /// Returns user-specified ignore tree.
     #[inline]
     pub fn ignore_tree(&self) -> Option<&[String]> {
@@ -575,9 +586,9 @@ impl<'sync> SyncbackSnapshot<'sync> {
 pub fn filter_out_property(inst: &Instance, prop_name: &str, middleware: Middleware) -> bool {
     match inst.class.as_str() {
         "Script" | "LocalScript" | "ModuleScript" => {
-            // These properties shouldn't be set by scripts that are created via
-            // `$path` or via being on the file system.
-            prop_name == "Source" || prop_name == "ScriptGuid"
+            // Source belongs to the editable script file. Other captured
+            // properties, including nondefault ScriptGuid, belong in metadata.
+            prop_name == "Source"
         }
         "LocalizationTable" => prop_name == "Contents",
         // A StringValue with children has no text file to hold its value, so
@@ -597,6 +608,307 @@ mod test {
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
     use super::inst_path as inst_path_outer;
+
+    #[test]
+    fn script_metadata_keeps_guid_but_leaves_source_in_editable_file() {
+        use super::filter_out_property;
+        use crate::snapshot_middleware::Middleware;
+
+        for class in ["Script", "LocalScript", "ModuleScript"] {
+            let dom = WeakDom::new(InstanceBuilder::new(class));
+            for middleware in [
+                Middleware::Dir,
+                Middleware::ModuleScript,
+                Middleware::ModuleScriptDir,
+            ] {
+                assert!(filter_out_property(dom.root(), "Source", middleware));
+                assert!(!filter_out_property(dom.root(), "ScriptGuid", middleware));
+            }
+        }
+    }
+
+    #[test]
+    fn child_order_allowed_and_unchanged_paths_validate_without_io() {
+        use super::{SyncbackData, SyncbackSnapshot};
+        use crate::{
+            snapshot::{InstanceSnapshot, RojoTree},
+            snapshot_middleware::{DirectoryChildOrder, Middleware},
+            syncback::{FsSnapshot, SyncbackReturn},
+            Project,
+        };
+        use memofs::{InMemoryFs, Vfs};
+        use std::collections::HashSet;
+
+        let (backend, recording) = memofs::test_support::RecordingBackend::new(InMemoryFs::new());
+        let vfs = Vfs::new(backend);
+        vfs.set_watch_enabled(false);
+        let tree = RojoTree::new(InstanceSnapshot::new().name("Test").class_name("Folder"));
+        let mut project: Project =
+            crate::json::from_str(r#"{"name":"Test","tree":{"$path":"Source"}}"#).unwrap();
+        project.file_location = "/project/default.project.json".into();
+        let attribute_ids = HashSet::new();
+        for default_order in [false, true] {
+            let names = if default_order {
+                ["Alpha", "Zed"]
+            } else {
+                ["Zed", "Alpha"]
+            };
+            let incoming = WeakDom::new(
+                InstanceBuilder::new("Folder")
+                    .with_name("Test")
+                    .with_children(
+                        names.map(|name| InstanceBuilder::new("Folder").with_name(name)),
+                    ),
+            );
+            let snapshot = SyncbackSnapshot {
+                data: SyncbackData {
+                    vfs: &vfs,
+                    old_tree: &tree,
+                    new_tree: &incoming,
+                    project: &project,
+                    scoped: false,
+                    context: None,
+                    script_containers: None,
+                    model_trees: None,
+                    attribute_ids: &attribute_ids,
+                },
+                old: Some(tree.get_root_id()),
+                metadata_source: None,
+                new: incoming.root_ref(),
+                path: "/project/Source".into(),
+                middleware: Some(Middleware::Dir),
+            };
+            let output = SyncbackReturn {
+                fs_snapshot: FsSnapshot::new(),
+                children: incoming
+                    .root()
+                    .children()
+                    .iter()
+                    .map(|child| snapshot.with_joined_path(*child, None).unwrap())
+                    .collect(),
+                removed_children: Vec::new(),
+            };
+            let order = DirectoryChildOrder::new(&snapshot, &output)
+                .unwrap()
+                .unwrap();
+            let completed = output
+                .children
+                .iter()
+                .map(|child| (child.new, child.path.clone()))
+                .collect();
+            for extension in ["json", "jsonc"] {
+                let staged = FsSnapshot::new().with_added_file(
+                    snapshot.path.join(format!("init.meta.{extension}")),
+                    // Allowed and unchanged paths must not parse staged metadata.
+                    b"not metadata".to_vec(),
+                );
+                recording.start();
+                assert!(order.validate_staged(&staged, |_| true).is_ok());
+                assert!(order.validate_staged(&FsSnapshot::new(), |_| false).is_ok());
+                assert!(order.finalize(&completed, &staged).unwrap().is_none());
+                assert!(recording.stop().is_empty());
+                // Only excluded staged paths need to inspect the retained sidecar. The
+                // malformed staged bytes are ignored rather than gaining write authority.
+                recording.start();
+                assert_eq!(
+                    order.validate_staged(&staged, |_| false).is_ok(),
+                    default_order
+                );
+                assert!(!recording.stop().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn inline_model_identity_validates_actual_carrier_before_serialization() {
+        use super::{SyncbackData, SyncbackSnapshot};
+        use crate::{
+            snapshot::{InstanceMetadata, InstanceSnapshot, RojoTree},
+            snapshot_middleware::Middleware,
+            Project, RojoRef,
+        };
+        use memofs::{InMemoryFs, Vfs};
+        use rbx_dom_weak::types::{Attributes, Variant};
+        use std::collections::HashSet;
+
+        let vfs = Vfs::new(InMemoryFs::new());
+        vfs.set_watch_enabled(false);
+        let tree = RojoTree::new(
+            InstanceSnapshot::new()
+                .name("Data")
+                .class_name("Folder")
+                .metadata(
+                    InstanceMetadata::new().specified_id(Some(RojoRef::new("data-id".into()))),
+                )
+                .children(vec![InstanceSnapshot::new()
+                    .name("Nested")
+                    .class_name("Folder")
+                    .metadata(
+                        InstanceMetadata::new()
+                            .specified_id(Some(RojoRef::new("nested-id".into()))),
+                    )]),
+        );
+        let old = tree.get_root_id();
+        let mut project: Project =
+            crate::json::from_str(r#"{"name":"Test","tree":{"$path":"Source"}}"#).unwrap();
+        project.file_location = "/project/default.project.json".into();
+        let attribute_ids = HashSet::new();
+        for (carrier, represented) in [
+            (None, false),
+            (Some(Variant::String("nested-id".into())), true),
+            (
+                Some(Variant::BinaryString(b"nested-id".to_vec().into())),
+                true,
+            ),
+            (Some(Variant::BinaryString(vec![0xff].into())), false),
+            (Some(Variant::Bool(true)), false),
+        ] {
+            let mut nested = InstanceBuilder::new("Folder").with_name("Nested");
+            if let Some(value) = carrier {
+                let mut attributes = Attributes::new();
+                attributes.insert("Rojo_Id".into(), value);
+                nested = nested.with_property("Attributes", attributes);
+            }
+            let incoming = WeakDom::new(
+                InstanceBuilder::new("Folder")
+                    .with_name("Data")
+                    .with_child(nested),
+            );
+            let snapshot = SyncbackSnapshot {
+                data: SyncbackData {
+                    vfs: &vfs,
+                    old_tree: &tree,
+                    new_tree: &incoming,
+                    project: &project,
+                    scoped: false,
+                    context: None,
+                    script_containers: None,
+                    model_trees: None,
+                    attribute_ids: &attribute_ids,
+                },
+                old: None,
+                metadata_source: Some(old),
+                new: incoming.root_ref(),
+                path: "/project/Source/Data".into(),
+                middleware: None,
+            };
+            for middleware in [Middleware::Rbxm, Middleware::Rbxmx, Middleware::JsonModel] {
+                let snapshot = snapshot.clone().middleware(middleware);
+                let result = middleware.syncback(&snapshot);
+                if represented {
+                    assert!(result.is_ok(), "{middleware:?} {}", result.err().unwrap());
+                } else {
+                    let error = result
+                        .err()
+                        .expect("Nested identity needs a native carrier");
+                    assert!(error
+                        .downcast_ref::<crate::syncback::OwnershipConflict>()
+                        .is_some());
+                    assert!(error.to_string().contains("nested inline identity"));
+                }
+                assert!(snapshot.old.is_none());
+                assert_eq!(snapshot.metadata_source, Some(old));
+            }
+        }
+    }
+
+    #[test]
+    fn physical_model_identity_distinguishes_existing_ownership_from_fresh_provenance() {
+        use super::{SyncbackData, SyncbackSnapshot};
+        use crate::{
+            snapshot::{InstanceMetadata, InstanceSnapshot, RojoTree},
+            snapshot_middleware::Middleware,
+            Project, RojoRef,
+        };
+        use memofs::{InMemoryFs, Vfs};
+        use std::{collections::HashSet, path::Path};
+
+        let vfs = Vfs::new(InMemoryFs::new());
+        vfs.set_watch_enabled(false);
+        let mut project: Project =
+            crate::json::from_str(r#"{"name":"Test","tree":{"$path":"Source"}}"#).unwrap();
+        project.file_location = "/project/default.project.json".into();
+        let attribute_ids = HashSet::new();
+        for physical_child in [false, true] {
+            let mut child_metadata =
+                InstanceMetadata::new().specified_id(Some(RojoRef::new("nested-id".into())));
+            if physical_child {
+                child_metadata = child_metadata.instigating_source(Path::new("/old/Holder/Nested"));
+            }
+            let tree = RojoTree::new(
+                InstanceSnapshot::new()
+                    .name("Holder")
+                    .class_name("Folder")
+                    .metadata(
+                        InstanceMetadata::new()
+                            .middleware(Middleware::Dir)
+                            .instigating_source(Path::new("/old/Holder"))
+                            .specified_id(Some(RojoRef::new("holder-id".into()))),
+                    )
+                    .children(vec![InstanceSnapshot::new()
+                        .name("Nested")
+                        .class_name("Folder")
+                        .metadata(child_metadata)]),
+            );
+            let old = tree.get_root_id();
+            let incoming = WeakDom::new(
+                InstanceBuilder::new("Folder")
+                    .with_name("Holder")
+                    .with_child(InstanceBuilder::new("Folder").with_name("Nested")),
+            );
+            for existing in [false, true] {
+                for middleware in [Middleware::Rbxm, Middleware::Rbxmx, Middleware::JsonModel] {
+                    let snapshot = SyncbackSnapshot {
+                        data: SyncbackData {
+                            vfs: &vfs,
+                            old_tree: &tree,
+                            new_tree: &incoming,
+                            project: &project,
+                            scoped: false,
+                            context: None,
+                            script_containers: None,
+                            model_trees: None,
+                            attribute_ids: &attribute_ids,
+                        },
+                        old: existing.then_some(old),
+                        metadata_source: (!existing).then_some(old),
+                        new: incoming.root_ref(),
+                        path: Path::new("/project/Holder")
+                            .with_extension(crate::syncback::extension_for_middleware(middleware)),
+                        middleware: Some(middleware),
+                    };
+                    let result = middleware.syncback(&snapshot);
+                    if existing {
+                        let error = result
+                            .err()
+                            .expect("An absorbed directory must retain descendant IDs");
+                        assert!(error
+                            .downcast_ref::<crate::syncback::OwnershipConflict>()
+                            .is_some());
+                    } else {
+                        let output = result.unwrap();
+                        let metadata_path = if middleware == Middleware::JsonModel {
+                            snapshot.path.clone()
+                        } else {
+                            snapshot.path.with_extension("meta.json")
+                        };
+                        let changes = output.fs_snapshot.file_changes();
+                        let bytes = changes
+                            .iter()
+                            .find(|(path, _)| *path == metadata_path)
+                            .unwrap()
+                            .1
+                            .unwrap();
+                        let metadata: serde_json::Value = crate::json::from_slice(bytes).unwrap();
+                        assert_eq!(metadata["id"], "holder-id");
+                        assert!(!String::from_utf8_lossy(bytes).contains("nested-id"));
+                        assert!(snapshot.old_inst().is_none());
+                        assert_eq!(snapshot.metadata_source, Some(old));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn directory_fresh_relayout_keeps_only_root_metadata() {

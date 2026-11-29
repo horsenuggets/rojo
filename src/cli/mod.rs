@@ -21,6 +21,7 @@ use thiserror::Error;
 
 pub use self::build::BuildCommand;
 pub use self::doc::DocCommand;
+pub(crate) use self::export::ensure_upload_safe;
 pub use self::export::ExportCommand;
 pub use self::fmt_project::FmtProjectCommand;
 pub use self::init::{InitCommand, InitKind};

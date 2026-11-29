@@ -128,6 +128,8 @@ pub fn assemble_place(
     let mut dom = if bytes.is_empty() {
         WeakDom::new(InstanceBuilder::new("DataModel"))
     } else {
+        crate::cli::ensure_upload_safe(bytes)
+            .context("Cannot preserve the serialized place from Studio")?;
         rbx_binary::from_reader(bytes).context("Could not decode the place from Studio")?
     };
     let root_ref = dom.root_ref();

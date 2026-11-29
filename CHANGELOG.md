@@ -31,6 +31,35 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.16`
+
+* Refused inline-child materialization into ignored paths or trees before rewriting its
+  only persisted metadata owner, including ordinary directory layout transitions.
+* Preserved Terrain `AssetContentMap` entries and signed bundle IDs through native and
+  tagged JSON exports, equality checks, and persistence hashes. XML exports reject bundle
+  references that XML cannot represent. Studio upload decoding rejects unsupported or
+  noncanonical map data instead of silently omitting serialized values.
+* Kept large `Int64` values in explicit tagged form and rejected ambiguous numbers outside
+  the exact integer range instead of accepting an already rounded value.
+* Preserved native finite numeric values in JSON exports, including tiny offsets and
+  near-integer components, and omitted defaults only when they are exactly equal.
+  Persistence hashes and write acknowledgements retain those values across repeated writes,
+  including updates to existing binary and XML model files.
+* Preserved captured script GUIDs, unknown-default empty values, typed unset Content,
+  and explicit null references without letting stale target attributes restore them.
+  Script Sources remain editable files, and marker-only reference updates still resolve.
+  Reference exclusions also protect captured nulls and existing project overrides.
+* Added directory `childOrder` metadata using physical filenames and inline child indexes,
+  preserving captured sibling order through export and rebuild, including mounted roots.
+  Missing sources stay removed and newly added files append without taking another child's
+  ordering slot. Materialized inline children keep their authored IDs; model conversions
+  that cannot represent nested inline identity refuse instead of silently dropping it.
+  Directory-to-model fallbacks retain that provenance and validate the actual carrier.
+  Required staged ordering metadata is checked before ignore filtering, including unchanged
+  filenames and script/localization initializers, without reading metadata on unchanged paths.
+* Preserved graph references when promoting native model roots, and rejected XML model
+  UniqueId collisions or invalid types without regenerating captured identities.
+
 ## `7.7.1-horse.2.15`
 
 * Fixed newly allocated syncback paths colliding with NTFS short-name aliases by

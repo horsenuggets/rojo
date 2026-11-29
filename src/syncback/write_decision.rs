@@ -1,12 +1,12 @@
 use rbx_dom_weak::types::Variant;
 
-use crate::variant_eq::variant_eq;
+use crate::variant_eq::variant_eq_exact;
 
-/// Compares two optional values the way write decisions do, with float
-/// tolerance and NaN equal to itself.
+/// Compares optional native values exactly for persistence, with signed zeros
+/// and all NaNs equal.
 pub fn same_value(a: Option<&Variant>, b: Option<&Variant>) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => variant_eq(a, b),
+        (Some(a), Some(b)) => variant_eq_exact(a, b),
         (None, None) => true,
         _ => false,
     }
@@ -59,6 +59,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn persistence_exact_values_distinguish_adjacent_numbers_and_defaults() {
+        for (old, new) in [
+            (
+                Variant::Float32(5.0),
+                Variant::Float32(f32::from_bits(5.0_f32.to_bits() + 1)),
+            ),
+            (
+                Variant::Float64(5.0),
+                Variant::Float64(f64::from_bits(5.0_f64.to_bits() + 1)),
+            ),
+            (Variant::Float32(0.0), Variant::Float32(f32::from_bits(1))),
+            (Variant::Float64(0.0), Variant::Float64(f64::from_bits(1))),
+        ] {
+            assert!(!same_value(Some(&old), Some(&new)));
+            assert_eq!(
+                decide_property_write(Some(&old), Some(&old), Some(&new)),
+                PropertyWriteDecision::Persist
+            );
+            assert_eq!(
+                decide_property_write(Some(&old), Some(&new), Some(&old)),
+                PropertyWriteDecision::RestoreFilesystem
+            );
+            assert_eq!(
+                decide_property_write(Some(&old), Some(&new), Some(&new)),
+                PropertyWriteDecision::AlreadySynchronized
+            );
+        }
+    }
+
+    #[test]
+    fn persistence_exact_values_keep_nan_infinity_and_signed_zero_idempotent() {
+        for (old, new) in [
+            (Variant::Float32(-f32::NAN), Variant::Float32(f32::NAN)),
+            (Variant::Float64(-f64::NAN), Variant::Float64(f64::NAN)),
+            (
+                Variant::Float64(f64::INFINITY),
+                Variant::Float64(f64::INFINITY),
+            ),
+            (
+                Variant::Float32(f32::NEG_INFINITY),
+                Variant::Float32(f32::NEG_INFINITY),
+            ),
+            (Variant::Float64(-0.0), Variant::Float64(0.0)),
+        ] {
+            assert_eq!(
+                decide_property_write(Some(&old), Some(&old), Some(&new)),
+                PropertyWriteDecision::AlreadySynchronized
+            );
+        }
+        assert!(!same_value(
+            Some(&Variant::Float64(f64::NAN)),
+            Some(&Variant::Float64(f64::INFINITY))
+        ));
     }
 
     #[test]

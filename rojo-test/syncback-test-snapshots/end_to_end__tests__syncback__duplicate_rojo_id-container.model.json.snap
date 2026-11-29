@@ -10,6 +10,7 @@ expression: container.model.json
             "className": "ObjectValue",
             "attributes": {
                 "Rojo_Id": "value_1",
+                "Rojo_Target_Bologna": "if Bologna ever exists as a property of ObjectValue I quit",
                 "Rojo_Target_Value": "value_1"
             }
         },

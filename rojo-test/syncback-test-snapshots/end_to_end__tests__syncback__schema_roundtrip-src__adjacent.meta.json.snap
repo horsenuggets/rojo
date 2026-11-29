@@ -4,6 +4,9 @@ expression: src/adjacent.meta.json
 ---
 {
     "$schema": "rojo/adjacent-meta",
+    "properties": {
+        "ScriptGuid": "{97D3C9B3-7013-42B1-9C04-8BEE81272E94}"
+    },
     "attributes": {
         "trigger_reserialization": true
     }

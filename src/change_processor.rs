@@ -2696,9 +2696,7 @@ impl JobThreadContext {
                                 if instance.is_some() && (source_matches || same_value(saved, intended.as_ref().or(default))) {
                                     // Match the ordinary property writer's exact-value
                                     // correction contract, including omitted defaults.
-                                    if requested.is_some() && requested.as_ref() != saved
-                                        && serde_json::to_value(&requested).expect("Variants must serialize")
-                                            != serde_json::to_value(saved).expect("Variants must serialize")
+                                    if requested.is_some() && !same_value(requested.as_ref(), saved)
                                     {
                                         corrections.insert(*property, saved_property.cloned());
                                     }
@@ -5074,6 +5072,17 @@ impl JobThreadContext {
                         None => instance.properties.remove(&key),
                     };
                 }
+                // Retire only explicit clears in this accepted operation, after attribute
+                // merging so property iteration order cannot restore a stale link marker.
+                if let Some(Variant::Attributes(attributes)) =
+                    instance.properties.get_mut(&ustr("Attributes"))
+                {
+                    for (key, value) in &update.changed_properties {
+                        if matches!(value, Some(Variant::Ref(target)) if target.is_none()) {
+                            attributes.remove(format!("{REF_POINTER_ATTRIBUTE_PREFIX}{key}"));
+                        }
+                    }
+                }
                 let written = self.write_stored(tree, stored, copy)?;
                 Ok(Self::apply_stored(tree, written, &[]))
             })();
@@ -5768,8 +5777,8 @@ impl JobThreadContext {
                 }
             }
         }
-        // Syncback omits reflected defaults, including values rounded to zero.
-        // An omitted default and its explicit value must compare identically.
+        // Syncback omits only exact native defaults. An omitted default and its
+        // explicit value must compare identically, but nonzero neighbors must persist.
         for (key, studio_value) in &update.changed_properties {
             let default = defaults.and_then(|values| values.get(key.as_str()));
             let baseline_value = instance.properties().get(key).or(default);
@@ -5781,13 +5790,9 @@ impl JobThreadContext {
             ) {
                 PropertyWriteDecision::AlreadySynchronized => {
                     let requested = requested_update.changed_properties[key].as_ref();
-                    // Compare exact finite values, but let serde's null representation
-                    // keep unchanged NaNs from triggering redundant corrections.
-                    if requested.is_some()
-                        && requested != disk_value
-                        && serde_json::to_value(requested).expect("Variants must serialize")
-                            != serde_json::to_value(disk_value).expect("Variants must serialize")
-                    {
+                    // Use the persistence policy for nonfinite values too, without
+                    // conflating NaN and infinity through JSON null.
+                    if requested.is_some() && !same_value(requested, disk_value) {
                         normalization_corrections.insert(*key, disk_properties.get(key).cloned());
                     }
                 }
@@ -11086,7 +11091,7 @@ mod tests {
     }
 
     #[test]
-    fn rounded_defaults_do_not_conflict_with_the_next_update_in_a_batch() {
+    fn tiny_values_do_not_conflict_with_the_next_update_in_a_batch() {
         let (job, id) = part_job();
         let mut patch = property_update(id, "Transparency", Variant::Float32(0.0000005));
         patch
@@ -11100,7 +11105,7 @@ mod tests {
             accepted.updated_instances[0]
                 .changed_properties
                 .get(&ustr("Transparency")),
-            Some(&None),
+            Some(&Some(Variant::Float32(0.0000005))),
         );
         let snapshot =
             snapshot_from_vfs(&Default::default(), &job.vfs, Path::new("/project/Part")).unwrap();
@@ -11156,7 +11161,7 @@ mod tests {
     }
 
     #[test]
-    fn rewriting_metadata_normalizes_preserved_float32_boundary_values() {
+    fn rewriting_metadata_preserves_native_float32_boundary_values() {
         for boundary in [2.000001, 2.0000002] {
             for inline in [false, true] {
                 let mut metadata = serde_json::json!({
@@ -11202,49 +11207,177 @@ mod tests {
                 } else {
                     &metadata
                 };
-                assert_eq!(metadata["properties"]["Size"], serde_json::json!([2, 3, 4]));
-                assert_eq!(
-                    metadata["attributes"]["Boundary"]["Vector3"],
-                    serde_json::json!([2, 3, 4])
-                );
-                let expected = Variant::Vector3(Vector3::new(2.0, 3.0, 4.0));
+                for component in [
+                    &metadata["properties"]["Size"][0],
+                    &metadata["attributes"]["Boundary"]["Vector3"][0],
+                ] {
+                    assert_eq!(
+                        (component.as_f64().unwrap() as f32).to_bits(),
+                        (boundary as f32).to_bits()
+                    );
+                }
+                let expected = Variant::Vector3(Vector3::new(boundary as f32, 3.0, 4.0));
                 let tree = job.tree.lock().unwrap();
                 assert_eq!(
                     tree.get_instance(id).unwrap().properties()[&ustr("Size")],
                     expected
                 );
                 let (_, messages) = job.message_queue.subscribe(0).try_recv().unwrap().unwrap();
-                assert!(messages
+                assert!(!messages
                     .iter()
                     .flat_map(|message| &message.updated)
-                    .any(|update| {
-                        update.id == id
-                            && update.changed_properties.get(&ustr("Size"))
-                                == Some(&Some(expected.clone()))
-                    }));
+                    .any(|update| update.id == id
+                        && update.changed_properties.contains_key(&ustr("Size"))));
             }
         }
     }
 
     #[test]
-    fn already_saved_numbers_publish_only_needed_normalization_corrections() {
-        for (metadata, input, correction) in [
+    fn persistence_exact_writes_update_existing_numeric_metadata() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let old = f32::from_bits(2.0_f32.to_bits() + 1);
+        let next = f32::from_bits(old.to_bits() + 1);
+        for (class, property, old, new) in [
             (
-                r#"{"className":"NumberValue","properties":{"Value":5}}"#,
-                5.0000005,
-                Some(Some(Variant::Float64(5.0))),
+                "NumberValue",
+                "Value",
+                Variant::Float64(5.0),
+                Variant::Float64(f64::from_bits(5.0_f64.to_bits() + 1)),
             ),
-            (r#"{"className":"NumberValue"}"#, 0.0000005, Some(None)),
+            (
+                "Part",
+                "Transparency",
+                Variant::Float32(0.0),
+                Variant::Float32(f32::from_bits(1)),
+            ),
+            (
+                "Part",
+                "Reflectance",
+                Variant::Float32(0.5),
+                Variant::Float32(f32::from_bits(0.5_f32.to_bits() + 1)),
+            ),
+            (
+                "Part",
+                "Size",
+                Variant::Vector3(Vector3::new(old, 3.0, 4.0)),
+                Variant::Vector3(Vector3::new(next, 3.0, 4.0)),
+            ),
+            (
+                "Part",
+                "CFrame",
+                Variant::CFrame(CFrame::new(
+                    Vector3::new(old, 3.0, 4.0),
+                    Matrix3::identity(),
+                )),
+                Variant::CFrame(CFrame::new(
+                    Vector3::new(next, 3.0, 4.0),
+                    Matrix3::identity(),
+                )),
+            ),
+        ] {
+            let metadata = crate::json::to_string_pretty(&serde_json::json!({
+                "className": class,
+                "properties": {property: crate::resolution::UnresolvedValue::from_variant(old, class, property)}
+            })).unwrap();
+            let (job, id) = script_job(
+                vec![(
+                    "Numeric",
+                    VfsSnapshot::dir([("init.meta.json", VfsSnapshot::file(metadata))]),
+                )],
+                "/project/Numeric",
+            );
+            let (accepted, conflicts, errors) =
+                job.handle_tree_event(property_update(id, property, new.clone()));
+            assert!(errors.is_empty(), "{class}.{property} {errors:?}");
+            assert_eq!(conflicts, PatchSet::new(), "{class}.{property}");
+            assert_eq!(accepted.updated_instances.len(), 1, "{class}.{property}");
+            let saved = read_text(&job.vfs, "/project/Numeric/init.meta.json").unwrap();
+            let rebuilt = crate::snapshot_middleware::snapshot_from_vfs(
+                &crate::snapshot::InstanceContext::default(),
+                &job.vfs,
+                Path::new("/project/Numeric"),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                rebuilt.properties[&ustr(property)],
+                new,
+                "{class}.{property} {saved}"
+            );
+            let (accepted, conflicts, errors) =
+                job.handle_tree_event(property_update(id, property, new));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(conflicts, PatchSet::new());
+            assert_eq!(accepted, PatchSet::new());
+            assert_eq!(
+                read_text(&job.vfs, "/project/Numeric/init.meta.json").unwrap(),
+                saved
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_write_acknowledgements_keep_native_values() {
+        for input in [0.0000005, -0.0000005, 5.0000005, -5.0000005] {
+            let (job, id) = script_job(
+                vec![(
+                    "Number",
+                    VfsSnapshot::dir([(
+                        "init.meta.json",
+                        VfsSnapshot::file(r#"{"className":"NumberValue"}"#),
+                    )]),
+                )],
+                "/project/Number",
+            );
+            let (accepted, conflicts, errors) =
+                job.handle_tree_event(property_update(id, "Value", Variant::Float64(input)));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(conflicts, PatchSet::new());
+            assert_eq!(accepted.updated_instances.len(), 1);
+            let acknowledged = accepted.updated_instances[0].changed_properties[&ustr("Value")]
+                .as_ref()
+                .unwrap();
+            let Variant::Float64(value) = acknowledged else {
+                panic!("Expected Float64 acknowledgement.");
+            };
+            assert_eq!(value.to_bits(), input.to_bits());
+            let contents = read_text(&job.vfs, "/project/Number/init.meta.json").unwrap();
+            let metadata: serde_json::Value = crate::json::from_str(&contents).unwrap();
+            assert_eq!(
+                metadata["properties"]["Value"].as_f64().unwrap().to_bits(),
+                input.to_bits()
+            );
+            let (repeated, conflicts, errors) =
+                job.handle_tree_event(property_update(id, "Value", Variant::Float64(input)));
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(conflicts, PatchSet::new());
+            assert_eq!(repeated, PatchSet::new());
+            assert_eq!(
+                read_text(&job.vfs, "/project/Number/init.meta.json").unwrap(),
+                contents
+            );
+        }
+    }
+
+    #[test]
+    fn already_saved_numbers_need_no_normalization_corrections() {
+        for (metadata, input) in [
+            (
+                r#"{"className":"NumberValue","properties":{"Value":5.0000005}}"#,
+                5.0000005,
+            ),
+            (
+                r#"{"className":"NumberValue","properties":{"Value":0.0000005}}"#,
+                0.0000005,
+            ),
             (
                 r#"{"className":"NumberValue","properties":{"Value":5}}"#,
                 5.0,
-                None,
             ),
-            (r#"{"className":"NumberValue"}"#, 0.0, None),
+            (r#"{"className":"NumberValue"}"#, 0.0),
             (
                 r#"{"className":"NumberValue","properties":{"Value":{"Float64":"nan"}}}"#,
                 f64::NAN,
-                None,
             ),
         ] {
             let (job, id) = script_job(
@@ -11263,19 +11396,10 @@ mod tests {
                 read_text(&job.vfs, "/project/Number/init.meta.json").unwrap(),
                 metadata
             );
-            let messages = job.message_queue.subscribe(0).try_recv().unwrap();
-            assert_eq!(messages.is_some(), correction.is_some(), "{input}");
-            if let Some(expected) = correction {
-                let (_, messages) = messages.unwrap();
-                assert_eq!(messages.len(), 1);
-                assert_eq!(messages[0].updated.len(), 1);
-                assert_eq!(
-                    messages[0].updated[0]
-                        .changed_properties
-                        .get(&ustr("Value")),
-                    Some(&expected)
-                );
-            }
+            assert!(
+                job.message_queue.subscribe(0).try_recv().unwrap().is_none(),
+                "{input}"
+            );
         }
     }
 
@@ -13618,7 +13742,7 @@ mod tests {
     }
 
     #[test]
-    fn package_property_batch_accepts_numeric_normalization_but_rejects_exclusions() {
+    fn package_property_batch_preserves_numeric_values_but_rejects_exclusions() {
         let temp = tempfile::tempdir().unwrap();
         let job = package_relocation_job(temp.path(), true);
         job.vfs
@@ -13645,9 +13769,8 @@ mod tests {
             }))
             .unwrap(),
         );
-        // The second request already matches disk after rounding, but Studio
-        // still needs a correction even when refreshing the tree changes nothing.
-        for _ in 0..2 {
+        // Repeated requests keep the native value without publishing a rounded correction.
+        for pass in 0..2 {
             let cursor = job.message_queue.cursor();
             let mut patch = property_update(id, "Reflectance", Variant::Float32(0.99999994));
             patch.updated_instances[0]
@@ -13668,14 +13791,17 @@ mod tests {
                     .get_instance(id)
                     .unwrap()
                     .properties()[&ustr("Reflectance")],
-                Variant::Float32(1.0)
+                Variant::Float32(0.99999994)
             );
-            assert!(messages_since(&job, cursor)
-                .iter()
-                .flat_map(|message| &message.updated)
-                .any(|update| update.id == id
-                    && update.changed_properties.get(&ustr("Reflectance"))
-                        == Some(&Some(Variant::Float32(1.0)))));
+            assert_eq!(
+                messages_since(&job, cursor)
+                    .iter()
+                    .flat_map(|message| &message.updated)
+                    .any(|update| update.id == id
+                        && update.changed_properties.get(&ustr("Reflectance"))
+                            == Some(&Some(Variant::Float32(0.99999994)))),
+                pass == 0
+            );
         }
     }
 
@@ -22923,6 +23049,428 @@ mod tests {
             serde_json::json!("return 0"),
             Variant::String("return 1".into()),
         );
+    }
+
+    fn encode_native_link_model(extension: &str, dom: &WeakDom) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        match extension {
+            "rbxm" => rbx_binary::to_writer(&mut bytes, dom, dom.root().children()).unwrap(),
+            "rbxmx" => rbx_xml::to_writer(
+                &mut bytes,
+                dom,
+                dom.root().children(),
+                rbx_xml::EncodeOptions::new()
+                    .property_behavior(rbx_xml::EncodePropertyBehavior::WriteUnknown),
+            )
+            .unwrap(),
+            _ => unreachable!(),
+        }
+        bytes
+    }
+
+    fn reload_native_link_tree(job: &JobThreadContext) -> RojoTree {
+        let snapshot = snapshot_from_vfs(&Default::default(), &job.vfs, Path::new("/project/src"))
+            .unwrap()
+            .unwrap();
+        let mut tree = RojoTree::new(InstanceSnapshot::new().name("Root"));
+        let patch = compute_patch_set(
+            Some(
+                InstanceSnapshot::new()
+                    .name("Root")
+                    .children(vec![snapshot]),
+            ),
+            &tree,
+            tree.get_root_id(),
+        );
+        apply_patch_set(&mut tree, patch);
+        tree
+    }
+
+    fn native_link_model_job(extension: &str) -> (JobThreadContext, String) {
+        let attributes = |entries: &[(&str, &str)]| -> Attributes {
+            entries
+                .iter()
+                .map(|(key, value)| (key.to_string(), Variant::String(value.to_string())))
+                .collect()
+        };
+        let dom = WeakDom::new(
+            InstanceBuilder::new("Folder").with_child(
+                InstanceBuilder::new("Folder")
+                    .with_name("Extra")
+                    .with_child(
+                        InstanceBuilder::new("ObjectValue")
+                            .with_name("Pointer")
+                            .with_property("Value", Ref::none())
+                            .with_property("Archivable", false)
+                            .with_property(
+                                "Attributes",
+                                attributes(&[
+                                    ("Keep", "original"),
+                                    ("Rojo_Id", "pointer-id"),
+                                    ("Rojo_Target_Value", "first-id"),
+                                ]),
+                            ),
+                    )
+                    .with_child(
+                        InstanceBuilder::new("Weld")
+                            .with_name("Joint")
+                            .with_property("Part0", Ref::none())
+                            .with_property("Part1", Ref::none())
+                            .with_property("Archivable", false)
+                            .with_property(
+                                "Attributes",
+                                attributes(&[
+                                    ("Keep", "original"),
+                                    ("Rojo_Id", "joint-id"),
+                                    ("Rojo_Target_Part0", "first-id"),
+                                    ("Rojo_Target_Part1", "second-id"),
+                                ]),
+                            ),
+                    )
+                    .with_child(
+                        InstanceBuilder::new("ObjectValue")
+                            .with_name("Untouched")
+                            .with_property("Value", Ref::none())
+                            .with_property(
+                                "Attributes",
+                                attributes(&[("Rojo_Target_Value", "second-id")]),
+                            ),
+                    ),
+            ),
+        );
+        let filename = format!("Extra.{extension}");
+        let (job, _) = script_job(
+            vec![(
+                "src",
+                VfsSnapshot::dir([
+                    (
+                        filename.as_str(),
+                        VfsSnapshot::file(encode_native_link_model(extension, &dom)),
+                    ),
+                    (
+                        "First.model.json",
+                        VfsSnapshot::file(r#"{"className":"Part","id":"first-id"}"#),
+                    ),
+                    (
+                        "Second.model.json",
+                        VfsSnapshot::file(r#"{"className":"Part","id":"second-id"}"#),
+                    ),
+                ]),
+            )],
+            "/project/src",
+        );
+        *job.tree.lock().unwrap() = reload_native_link_tree(&job);
+        (job, format!("/project/src/{filename}"))
+    }
+
+    fn assert_native_model_explicit_reference_clear(extension: &str) {
+        for (name, property) in [("Pointer", "Value"), ("Joint", "Part0")] {
+            for edit_attributes in [false, true] {
+                for attributes_first in [false, true] {
+                    let (job, path) = native_link_model_job(extension);
+                    let id = find(&job, &["Extra", name]);
+                    let first = find(&job, &["First"]);
+                    assert_eq!(
+                        job.tree
+                            .lock()
+                            .unwrap()
+                            .get_instance(id)
+                            .unwrap()
+                            .properties()[&ustr(property)],
+                        Variant::Ref(first),
+                    );
+                    let edited: Attributes = [("Keep".into(), Variant::String("edited".into()))]
+                        .into_iter()
+                        .collect();
+                    let mut patch = property_update(id, property, Variant::Ref(Ref::none()));
+                    if edit_attributes {
+                        let properties = &mut patch.updated_instances[0].changed_properties;
+                        properties.clear();
+                        let clear = (ustr(property), Some(Variant::Ref(Ref::none())));
+                        let attributes = (ustr("Attributes"), Some(Variant::Attributes(edited)));
+                        properties.extend(if attributes_first {
+                            [attributes, clear]
+                        } else {
+                            [clear, attributes]
+                        });
+                    }
+                    let (accepted, conflicts, errors) = studio_write(&job, patch);
+                    assert!(errors.is_empty(), "{extension} {name} {errors:?}");
+                    assert_eq!(conflicts, PatchSet::new());
+                    assert_eq!(accepted.updated_instances.len(), 1);
+
+                    // Reload without any session IDs or state. Accepted records alone do not
+                    // prove that the native writer retired the old transport marker.
+                    let reloaded = reload_native_link_tree(&job);
+                    let reloaded_id = reloaded
+                        .get_specified_id(&crate::RojoRef::new(
+                            if name == "Pointer" {
+                                "pointer-id"
+                            } else {
+                                "joint-id"
+                            }
+                            .into(),
+                        ))
+                        .unwrap();
+                    let instance = reloaded.get_instance(reloaded_id).unwrap();
+                    assert_eq!(
+                        instance.properties().get(&ustr(property)),
+                        Some(&Variant::Ref(Ref::none())),
+                        "{extension} {name} edit_attributes={edit_attributes} attributes_first={attributes_first}: persisted clear reconnected",
+                    );
+                    assert_eq!(
+                        instance.properties()[&ustr("Archivable")],
+                        Variant::Bool(false)
+                    );
+                    let Variant::Attributes(attributes) =
+                        &instance.properties()[&ustr("Attributes")]
+                    else {
+                        panic!("The native model lost its attributes");
+                    };
+                    assert!(attributes.get(format!("Rojo_Target_{property}")).is_none());
+                    assert_eq!(
+                        attributes.get("Keep"),
+                        Some(&Variant::BinaryString(
+                            if edit_attributes {
+                                b"edited".to_vec()
+                            } else {
+                                b"original".to_vec()
+                            }
+                            .into(),
+                        ))
+                    );
+                    let second = reloaded
+                        .get_specified_id(&crate::RojoRef::new("second-id".into()))
+                        .unwrap();
+                    if name == "Joint" {
+                        assert_eq!(instance.properties()[&ustr("Part1")], Variant::Ref(second));
+                        assert_eq!(
+                            attributes.get("Rojo_Target_Part1"),
+                            Some(&Variant::BinaryString(b"second-id".to_vec().into()))
+                        );
+                    }
+                    let src = reloaded
+                        .get_instance(reloaded.root().children()[0])
+                        .unwrap();
+                    let extra = src
+                        .children()
+                        .iter()
+                        .map(|id| reloaded.get_instance(*id).unwrap())
+                        .find(|instance| instance.name() == "Extra")
+                        .unwrap();
+                    let untouched = extra
+                        .children()
+                        .iter()
+                        .map(|id| reloaded.get_instance(*id).unwrap())
+                        .find(|instance| instance.name() == "Untouched")
+                        .unwrap();
+                    assert_eq!(untouched.properties()[&ustr("Value")], Variant::Ref(second));
+
+                    // The marker must also be absent from the serialized file, not only
+                    // suppressed in the reloaded tree.
+                    let bytes = job.vfs.read(&path).unwrap();
+                    let saved = if extension == "rbxm" {
+                        rbx_binary::from_reader(bytes.as_slice()).unwrap()
+                    } else {
+                        rbx_xml::from_reader(bytes.as_slice(), rbx_xml::DecodeOptions::new())
+                            .unwrap()
+                    };
+                    let saved_instance = saved
+                        .descendants()
+                        .find(|instance| instance.name == name)
+                        .unwrap();
+                    let Variant::Attributes(saved_attributes) =
+                        &saved_instance.properties[&ustr("Attributes")]
+                    else {
+                        panic!("The persisted model lost its attributes");
+                    };
+                    assert!(saved_attributes
+                        .get(format!("Rojo_Target_{property}"))
+                        .is_none());
+                    assert_eq!(
+                        saved_instance.properties[&ustr(property)],
+                        Variant::Ref(Ref::none())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn binary_model_explicit_reference_clears_survive_reload() {
+        assert_native_model_explicit_reference_clear("rbxm");
+    }
+
+    #[test]
+    fn xml_model_explicit_reference_clears_survive_reload() {
+        assert_native_model_explicit_reference_clear("rbxmx");
+    }
+
+    #[test]
+    fn native_model_links_survive_unrelated_writes_and_marker_only_reconnection() {
+        for extension in ["rbxm", "rbxmx"] {
+            let (job, path) = native_link_model_job(extension);
+            let pointer = find(&job, &["Extra", "Pointer"]);
+            let (accepted, conflicts, errors) = studio_write(
+                &job,
+                property_update(pointer, "Archivable", Variant::Bool(true)),
+            );
+            assert!(errors.is_empty(), "{extension} {errors:?}");
+            assert_eq!(conflicts, PatchSet::new());
+            assert_eq!(accepted.updated_instances.len(), 1);
+            let reloaded = reload_native_link_tree(&job);
+            let pointer_ref = crate::RojoRef::new("pointer-id".into());
+            let target_ref = crate::RojoRef::new("first-id".into());
+            let reloaded_pointer = reloaded.get_specified_id(&pointer_ref).unwrap();
+            assert_eq!(
+                reloaded
+                    .get_instance(reloaded_pointer)
+                    .unwrap()
+                    .properties()[&ustr("Value")],
+                Variant::Ref(reloaded.get_specified_id(&target_ref).unwrap()),
+            );
+
+            let (_, conflicts, errors) = studio_write(
+                &job,
+                property_update(pointer, "Value", Variant::Ref(Ref::none())),
+            );
+            assert!(errors.is_empty(), "{extension} {errors:?}");
+            assert_eq!(conflicts, PatchSet::new());
+            let cleared = reload_native_link_tree(&job);
+            let cleared_pointer = cleared.get_specified_id(&pointer_ref).unwrap();
+            assert_eq!(
+                cleared.get_instance(cleared_pointer).unwrap().properties()[&ustr("Value")],
+                Variant::Ref(Ref::none())
+            );
+
+            // A filesystem author may intentionally reconnect by adding only a marker.
+            // Leave the serialized null Ref untouched, as native transport requires.
+            let bytes = job.vfs.read(&path).unwrap();
+            let mut dom = if extension == "rbxm" {
+                rbx_binary::from_reader(bytes.as_slice()).unwrap()
+            } else {
+                rbx_xml::from_reader(bytes.as_slice(), rbx_xml::DecodeOptions::new()).unwrap()
+            };
+            let native_pointer = dom
+                .descendants()
+                .find(|instance| instance.name == "Pointer")
+                .unwrap()
+                .referent();
+            let Variant::Attributes(attributes) = dom
+                .get_by_ref_mut(native_pointer)
+                .unwrap()
+                .properties
+                .get_mut(&ustr("Attributes"))
+                .unwrap()
+            else {
+                panic!("The native pointer lost its attributes");
+            };
+            attributes.insert(
+                "Rojo_Target_Value".into(),
+                Variant::String("first-id".into()),
+            );
+            job.vfs
+                .write(&path, encode_native_link_model(extension, &dom))
+                .unwrap();
+            job.handle_vfs_event(VfsEvent::Write(path.into()));
+            let tree = job.tree.lock().unwrap();
+            assert_eq!(
+                tree.get_instance(pointer).unwrap().properties()[&ustr("Value")],
+                Variant::Ref(tree.get_specified_id(&target_ref).unwrap())
+            );
+            drop(tree);
+            let reloaded = reload_native_link_tree(&job);
+            let reloaded_pointer = reloaded.get_specified_id(&pointer_ref).unwrap();
+            assert_eq!(
+                reloaded
+                    .get_instance(reloaded_pointer)
+                    .unwrap()
+                    .properties()[&ustr("Value")],
+                Variant::Ref(reloaded.get_specified_id(&target_ref).unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn native_model_refused_reference_clears_preserve_links() {
+        for extension in ["rbxm", "rbxmx"] {
+            for excluded in [false, true] {
+                let (job, path) = native_link_model_job(extension);
+                let pointer = find(&job, &["Extra", "Pointer"]);
+                let mut patch = property_update(pointer, "Value", Variant::Ref(Ref::none()));
+                let before = job.vfs.read(&path).unwrap();
+                let (accepted, conflicts, errors) = if excluded {
+                    Arc::get_mut(&mut job.project.project.lock().unwrap())
+                        .unwrap()
+                        .syncback_rules = Some(
+                        serde_json::from_value(serde_json::json!({
+                            "ignoreProperties": {"ObjectValue": ["Value"]}
+                        }))
+                        .unwrap(),
+                    );
+                    patch.updated_instances[0].changed_properties.insert(
+                        ustr("Attributes"),
+                        Some(Variant::Attributes(
+                            [("Keep".into(), Variant::String("edited".into()))]
+                                .into_iter()
+                                .collect(),
+                        )),
+                    );
+                    studio_write(&job, patch)
+                } else {
+                    patch.updated_instances[0].changed_name = Some("Rejected".into());
+                    let cursor = job.message_queue.cursor();
+                    job.message_queue.push_messages(&[AppliedPatchSet::new()]);
+                    job.handle_tree_event_at_cursor(patch, Some(cursor), WriteAuthority::Filesystem)
+                };
+                assert_eq!(
+                    errors.len(),
+                    usize::from(excluded),
+                    "{extension} {errors:?}"
+                );
+                assert_eq!(accepted.updated_instances.len(), usize::from(excluded));
+                assert_eq!(conflicts.updated_instances.len(), 1);
+                assert!(conflicts.updated_instances[0]
+                    .changed_properties
+                    .contains_key(&ustr("Value")));
+                if excluded {
+                    assert_eq!(errors[0].property.as_deref(), Some("Value"));
+                    assert!(!accepted.updated_instances[0]
+                        .changed_properties
+                        .contains_key(&ustr("Value")));
+                } else {
+                    assert_eq!(job.vfs.read(&path).unwrap(), before);
+                }
+                let reloaded = reload_native_link_tree(&job);
+                let pointer = reloaded
+                    .get_specified_id(&crate::RojoRef::new("pointer-id".into()))
+                    .unwrap();
+                let first = reloaded
+                    .get_specified_id(&crate::RojoRef::new("first-id".into()))
+                    .unwrap();
+                let instance = reloaded.get_instance(pointer).unwrap();
+                assert_eq!(instance.properties()[&ustr("Value")], Variant::Ref(first));
+                let Variant::Attributes(attributes) = &instance.properties()[&ustr("Attributes")]
+                else {
+                    panic!("The refused clear lost its attributes");
+                };
+                assert_eq!(
+                    attributes.get("Rojo_Target_Value"),
+                    Some(&Variant::BinaryString(b"first-id".to_vec().into()))
+                );
+                assert_eq!(
+                    attributes.get("Keep"),
+                    Some(&Variant::BinaryString(
+                        if excluded {
+                            b"edited".to_vec()
+                        } else {
+                            b"original".to_vec()
+                        }
+                        .into()
+                    ))
+                );
+            }
+        }
     }
 
     #[test]

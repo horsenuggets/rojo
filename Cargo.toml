@@ -1,6 +1,6 @@
 [package]
 name = "rojo"
-version = "7.7.1-horse.2.15"
+version = "7.7.1-horse.2.16"
 rust-version = "1.89"
 authors = [
     "Lucien Greathouse <me@lpghatguy.com>",
@@ -44,6 +44,15 @@ path = "src/lib.rs"
 [[bench]]
 name = "build"
 harness = false
+
+[patch.crates-io]
+# Keep the DOM family coherent, including exact CFrames and AssetContentMap support.
+rbx_binary = { git = "https://github.com/horsenuggets/rbx-dom", rev = "7a6ca296e25ea4dddd44b08449ceac58ae5c2476" }
+rbx_dom_weak = { git = "https://github.com/horsenuggets/rbx-dom", rev = "7a6ca296e25ea4dddd44b08449ceac58ae5c2476" }
+rbx_reflection = { git = "https://github.com/horsenuggets/rbx-dom", rev = "7a6ca296e25ea4dddd44b08449ceac58ae5c2476" }
+rbx_reflection_database = { git = "https://github.com/horsenuggets/rbx-dom", rev = "7a6ca296e25ea4dddd44b08449ceac58ae5c2476" }
+rbx_types = { git = "https://github.com/horsenuggets/rbx-dom", rev = "7a6ca296e25ea4dddd44b08449ceac58ae5c2476" }
+rbx_xml = { git = "https://github.com/horsenuggets/rbx-dom", rev = "7a6ca296e25ea4dddd44b08449ceac58ae5c2476" }
 
 [dependencies]
 memofs = { version = "0.4.0", path = "crates/memofs" }
