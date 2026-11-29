@@ -644,6 +644,11 @@ impl FsSnapshot {
             self.removed_files.is_empty() && self.removed_dirs.is_empty(),
             "Only new files can be staged"
         );
+        // A rebased copy would lose the observed preimages, so it could write unguarded.
+        anyhow::ensure!(
+            self.document_guard.is_none(),
+            "Guarded document syncback cannot be staged elsewhere"
+        );
         let move_path = |path: PathBuf| -> anyhow::Result<PathBuf> {
             let suffix = path
                 .strip_prefix(from)
@@ -1552,6 +1557,31 @@ mod tests {
         let mut removal = FsSnapshot::new();
         removal.remove_file(from.join("old.luau"));
         assert!(removal.rebase(from, to).is_err());
+
+        let vfs = Vfs::new(InMemoryFs::new());
+        vfs.set_watch_enabled(false);
+        vfs.create_dir_all(from).unwrap();
+        vfs.write(
+            "/project/default.project.json",
+            br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        vfs.begin_observation().unwrap();
+        let project = crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+        vfs.read_dir(from)
+            .unwrap()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        let baseline = vfs.finish_observation().unwrap();
+        let mut guarded = FsSnapshot::new().with_added_file(from.join("New.luau"), b"x".to_vec());
+        guarded.guard_document(&project, &baseline).unwrap();
+        let Err(error) = guarded.rebase(from, to) else {
+            panic!("A guarded snapshot was rebased without its preimages");
+        };
+        assert!(
+            error.to_string().contains("cannot be staged elsewhere"),
+            "{error}"
+        );
     }
 
     #[test]
