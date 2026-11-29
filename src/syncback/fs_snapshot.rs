@@ -1949,7 +1949,7 @@ mod tests {
                 format!(
                     "Project file changed before persistence at {} ({reason}). No files were \
                      written",
-                    Path::new("/project/default.project.json").display()
+                    Path::new("/project").join("default.project.json").display()
                 )
             );
             assert!(!error.to_string().contains(SECRET));
