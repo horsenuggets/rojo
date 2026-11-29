@@ -199,6 +199,14 @@ impl VfsObservation {
             .ok_or_else(|| unobserved(path))
     }
 
+    /// Return the canonical path recorded when an observed entry was read.
+    pub fn canonical_path(&self, path: &Path) -> io::Result<PathBuf> {
+        self.entries
+            .get(path)
+            .and_then(|entry| entry.canonical.clone().flatten())
+            .ok_or_else(|| unobserved(path))
+    }
+
     /// Synthesize a complete tree exclusively from captured evidence.
     /// Every listed child needs raw bytes or a complete, recursively observed listing.
     pub fn snapshot_tree(&self, path: &Path) -> io::Result<Option<VfsSnapshot>> {

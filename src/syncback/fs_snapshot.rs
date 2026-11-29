@@ -108,6 +108,17 @@ impl FsSnapshot {
                 path.starts_with(base) && path != base && !path.starts_with(base.join(".rojo")),
                 "Document syncback cannot replace the project root, private cache, or an external path."
             );
+            // A linked folder inside the root can still lead outside it. Check its
+            // recorded canonical location now, before any prompt, not only at execution.
+            let parent = path.parent().unwrap_or(base);
+            let canonical = baseline.canonical_path(parent)?;
+            anyhow::ensure!(
+                canonical.starts_with(base),
+                "Document syncback cannot write \"{}\" because \"{}\" links outside the project folder \"{}\". No files were written.",
+                path.display(),
+                parent.display(),
+                base.display()
+            );
             roots.insert(path);
         }
         // Even captures that leave the project unchanged must not overwrite a project
@@ -124,8 +135,20 @@ impl FsSnapshot {
             .collect();
         let mut entries = Vec::new();
         for path in roots {
+            // Rollback needs the exact bytes of everything a replacement removes. Files
+            // Rojo never reads, such as `.DS_Store`, have none, so name them instead.
+            let expected = baseline.snapshot_tree(&path).map_err(|error| {
+                if error.kind() == io::ErrorKind::InvalidInput {
+                    anyhow::anyhow!(
+                        "Syncback would replace \"{}\", which holds a file Rojo does not manage ({error}). Move or delete that file, then run syncback again. No files were written.",
+                        path.display()
+                    )
+                } else {
+                    error.into()
+                }
+            })?;
             entries.push(Replacement {
-                expected: baseline.snapshot_tree(&path)?,
+                expected,
                 desired: None,
                 path,
             });
@@ -1211,6 +1234,73 @@ mod tests {
                 b"return 1"
             );
             assert!(vfs.metadata("/project/.rojo").is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_guard_refuses_linked_escapes_and_names_unmanaged_files_while_planning() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let project = root.join("project");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(project.join("src/Folder")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, project.join("src/Linked")).unwrap();
+        std::fs::write(project.join("src/Folder/.DS_Store"), b"finder").unwrap();
+        std::fs::write(
+            project.join("default.project.json"),
+            br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        for (case, expected) in [
+            ("link", "links outside the project folder"),
+            ("unmanaged", "holds a file Rojo does not manage"),
+        ] {
+            let vfs = Vfs::new_default().unwrap();
+            vfs.set_watch_enabled(false);
+            vfs.begin_observation().unwrap();
+            let loaded = crate::Project::load_initial_project(&vfs, &project).unwrap();
+            vfs.read_dir(&project)
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.read_dir(project.join("src"))
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.read_dir(project.join("src/Linked"))
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.read_dir(project.join("src/Folder"))
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            let baseline = vfs
+                .finish_observation()
+                .unwrap()
+                .excluding_validation_subtree(project.join(".rojo"));
+            let mut snapshot = if case == "link" {
+                FsSnapshot::new()
+                    .with_added_file(project.join("src/Linked/Code.luau"), b"x".to_vec())
+            } else {
+                let mut snapshot = FsSnapshot::new();
+                snapshot.remove_dir(project.join("src/Folder"));
+                snapshot
+            };
+            let error = snapshot
+                .guard_document(&loaded, &baseline)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{case}: {error}");
+            assert!(!error.contains("finder"), "{error}");
+            assert!(snapshot.document_guard.is_none());
+            assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+            assert_eq!(
+                std::fs::read(project.join("src/Folder/.DS_Store")).unwrap(),
+                b"finder"
+            );
         }
     }
 

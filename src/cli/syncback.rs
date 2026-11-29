@@ -256,42 +256,34 @@ fn show_waiting_message(ip: IpAddr, port: u16, color: ColorChoice) -> io::Result
 }
 
 fn read_dom(path: &Path, file_kind: FileKind) -> anyhow::Result<WeakDom> {
+    let content = BufReader::new(File::open(path)?);
     match file_kind {
-        FileKind::Rbxl => read_binary_dom(path, "place"),
-        FileKind::Rbxlx => {
-            rbx_xml::from_reader(BufReader::new(File::open(path)?), xml_decode_config())
-                .with_context(|| {
-                    format!("Could not deserialize XML place file at {}", path.display())
-                })
+        FileKind::Rbxl => rbx_binary::from_reader(content).with_context(|| {
+            format!(
+                "Could not deserialize binary place file at {}",
+                path.display()
+            )
+        }),
+        FileKind::Rbxlx => rbx_xml::from_reader(content, xml_decode_config())
+            .with_context(|| format!("Could not deserialize XML place file at {}", path.display())),
+        FileKind::Rbxm => {
+            let temp_tree = rbx_binary::from_reader(content).with_context(|| {
+                format!(
+                    "Could not deserialize binary place file at {}",
+                    path.display()
+                )
+            })?;
+
+            process_model_dom(temp_tree)
         }
-        FileKind::Rbxm => process_model_dom(read_binary_dom(path, "model")?),
         FileKind::Rbxmx => {
             let temp_tree =
-                rbx_xml::from_reader(BufReader::new(File::open(path)?), xml_decode_config())
-                    .with_context(|| {
-                        format!("Could not deserialize XML model file at {}", path.display())
-                    })?;
+                rbx_xml::from_reader(content, xml_decode_config()).with_context(|| {
+                    format!("Could not deserialize XML model file at {}", path.display())
+                })?;
             process_model_dom(temp_tree)
         }
     }
-}
-
-/// Binary inputs pass the same guard as Studio uploads, so generated document metadata
-/// is skipped while other metadata and undecodable chunks refuse instead of vanishing.
-fn read_binary_dom(path: &Path, kind: &str) -> anyhow::Result<WeakDom> {
-    let content = fs_err::read(path)?;
-    crate::cli::ensure_upload_safe(&content).with_context(|| {
-        format!(
-            "Cannot preserve the binary {kind} file at {}",
-            path.display()
-        )
-    })?;
-    rbx_binary::from_reader(content.as_slice()).with_context(|| {
-        format!(
-            "Could not deserialize binary {kind} file at {}",
-            path.display()
-        )
-    })
 }
 
 fn process_model_dom(mut dom: WeakDom) -> anyhow::Result<WeakDom> {

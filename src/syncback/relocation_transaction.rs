@@ -1649,7 +1649,7 @@ fn recover_replacement(
         let staged = fs
             .snapshot_tree(&stage(directory, index))
             .with_not_found()?;
-        let mut at_source = fs.snapshot_tree(&entry.path).with_not_found()?;
+        let at_source = fs.snapshot_tree(&entry.path).with_not_found()?;
         let output_present = fs
             .snapshot_tree(&directory.join(format!("output-{index}")))
             .with_not_found()?
@@ -1658,15 +1658,11 @@ fn recover_replacement(
             .snapshot_tree(&directory.join(format!("reclaimed-{index}")))
             .with_not_found()?
             .is_some();
-        if (staged.is_some() || entry.expected.is_none()) && at_source.is_some() {
-            if reclaimed_present || output_present || at_source != entry.desired {
-                return Err(conflict(&entry.path));
-            }
-            // Reclaiming an installed postimage would vacate the real destination.
-            at_source = None;
-        }
         if staged.is_some() || entry.expected.is_none() {
-            if at_source.is_some() {
+            // An installed postimage is reclaimed below, vacating the real destination.
+            if at_source.is_some()
+                && (reclaimed_present || output_present || at_source != entry.desired)
+            {
                 return Err(conflict(&entry.path));
             }
         } else if at_source != entry.expected {

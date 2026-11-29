@@ -316,29 +316,9 @@ fn check_studio_upload(generated_metadata: bool) {
     };
     assert_eq!(dom.full_path_of(*value, "."), "Workspace.Target");
 
-    // Binary inputs follow the upload rule. Any other document metadata refuses
-    // before writing, without echoing its payload.
+    // Local binary inputs keep upstream decoding, which already ignores document
+    // metadata, so a Studio-saved file with the generated entry still syncs back.
     if generated_metadata {
-        let other = dir.path().join("other-metadata.rbxl");
-        fs_err::write(
-            &other,
-            with_leading_metadata(&built_bytes, "OtherKey", "secret value"),
-        )
-        .unwrap();
-        let before = tree_contents(&project);
-        let refused = Command::new(ROJO_PATH)
-            .args(["--color", "never", "syncback"])
-            .arg(&project)
-            .arg("--input")
-            .arg(&other)
-            .arg("--non-interactive")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(!refused.status.success());
-        assert!(stderr.contains("native chunk \"META\""), "{stderr}");
-        assert!(!stderr.contains("secret value"), "{stderr}");
-        assert_eq!(tree_contents(&project), before);
         built_bytes = with_leading_metadata(&built_bytes, "ExplicitAutoJoints", "true");
         fs_err::write(&built, &built_bytes).unwrap();
     }

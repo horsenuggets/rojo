@@ -32,12 +32,13 @@ Making a new release? Simply add the new header with the version and date undern
 ## Unreleased
 
 * Skipped the generated `ExplicitAutoJoints` document metadata that Studio adds to nearly
-  every upload and binary `--input` file, instead of refusing it. It is never stored in
-  project or meta files. Any other document metadata still refuses.
+  every upload, instead of refusing the upload. It is never stored in project or meta
+  files. Any other document metadata in an upload still refuses.
 * Bound syncback writes to the initial managed filesystem observations, refusing
-  concurrent edits and directory replacements whose existing contents were not completely
-  observed. Targets outside the project folder now refuse while planning, before the
-  confirmation prompt.
+  concurrent edits. Removing or replacing a folder that holds files Rojo never reads, such
+  as `.DS_Store`, now refuses and names those files instead of deleting them. Write paths
+  that leave the project folder, contain `.` or `..` components, or pass through a link
+  outside it refuse while planning, before the confirmation prompt.
 * Identified refused Studio-upload chunks by escaped tag, exact tag bytes, chunk index,
   and decoded length without disclosing payloads or weakening preservation checks.
 

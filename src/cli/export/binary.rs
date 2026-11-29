@@ -1746,6 +1746,35 @@ mod tests {
         let mut truncated = valid;
         truncated.pop();
         assert!(ensure_upload_safe(&truncated).is_err());
+
+        // Studio may compress small chunks too. Both supported codecs must reach the same
+        // decision as an uncompressed chunk, after decoding the payload.
+        let compressed = |payload: &[u8], zstd: bool| {
+            let body = if zstd {
+                zstd::stream::encode_all(payload, 0).unwrap()
+            } else {
+                lz4_flex::block::compress(payload)
+            };
+            let mut bytes = original[..HEADER_LEN].to_vec();
+            bytes.extend_from_slice(b"META");
+            bytes.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend_from_slice(&body);
+            bytes.extend_from_slice(&original[HEADER_LEN..]);
+            bytes
+        };
+        for zstd in [false, true] {
+            let bytes = compressed(&metadata_payload(), zstd);
+            assert!(ensure_upload_safe(&bytes).is_ok(), "zstd {zstd}");
+            rbx_binary::from_reader(bytes.as_slice()).unwrap();
+            let payload = metadata_entries(&[(b"SecretKey", b"secret value")]);
+            let error = ensure_upload_safe(&compressed(&payload, zstd))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("native chunk \"META\""), "{error}");
+            assert!(!error.contains("secret") && !error.contains("Secret"));
+        }
     }
 
     #[test]
