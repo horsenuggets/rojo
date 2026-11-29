@@ -52,9 +52,57 @@ impl PlanOutput {
         &self.path
     }
 
+    pub(super) fn validate_inputs(
+        &self,
+        input: Option<(&Path, &Path)>,
+        baseline: &memofs::VfsObservation,
+    ) -> anyhow::Result<()> {
+        // Keep the original identity protected even if the local input is retargeted,
+        // and recheck its current resolution without decoding or reading its contents.
+        let current_input = input
+            .map(|(path, _)| fs_err::canonicalize(path))
+            .transpose()?;
+        let inputs: Vec<_> = input
+            .into_iter()
+            .flat_map(|(path, initial)| [path, initial])
+            .chain(current_input.as_deref())
+            .collect();
+        let canonical = match fs_err::canonicalize(&self.path) {
+            Ok(path) => Some(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        anyhow::ensure!(
+            !is_protected_entry(&self.path, canonical.as_deref(), &inputs, baseline),
+            "Refused to write the plan to \"{}\", which identifies a protected input entry. Choose a path other than the local input or an initially read project file.",
+            self.path.display()
+        );
+        Ok(())
+    }
+
     pub(super) fn write(&self, bytes: &[u8]) -> anyhow::Result<()> {
         self.anchor.write(&self.name, bytes, || {})
     }
+}
+
+// Compare directory entries, not file IDs. Atomic publication may safely replace a
+// different hard-link entry without touching the input's bytes.
+fn is_protected_entry(
+    path: &Path,
+    canonical: Option<&Path>,
+    inputs: &[&Path],
+    baseline: &memofs::VfsObservation,
+) -> bool {
+    use crate::syncback::relocation_transaction::same_canonical_spelling;
+
+    let matches = |protected: &Path| {
+        same_canonical_spelling(path, protected)
+            || canonical.is_some_and(|canonical| same_canonical_spelling(canonical, protected))
+    };
+    inputs.iter().any(|path| matches(path))
+        || baseline
+            .read_file_paths()
+            .any(|(entry, canonical)| matches(entry) || matches(canonical))
 }
 
 fn invalid_destination() -> io::Error {
@@ -88,6 +136,114 @@ mod tests {
         );
         assert_eq!(fs::read_dir(project).unwrap().count(), 2);
         assert_eq!(fs::read_dir(project.join("src")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn protection_uses_sealed_read_entries_not_listed_or_later_files() {
+        use memofs::{InMemoryFs, Vfs, VfsSnapshot};
+
+        let mut backend = InMemoryFs::new();
+        backend
+            .load_snapshot(
+                "outside",
+                VfsSnapshot::dir([
+                    ("read", VfsSnapshot::file("private source")),
+                    ("unread", VfsSnapshot::empty_file()),
+                ]),
+            )
+            .unwrap();
+        let vfs = Vfs::new(backend);
+        vfs.set_watch_enabled(false);
+        vfs.begin_observation().unwrap();
+        vfs.read_dir("outside").unwrap().for_each(drop);
+        vfs.read("outside/read").unwrap();
+        let baseline = vfs.finish_observation().unwrap();
+        vfs.read("outside/unread").unwrap();
+        drop(vfs);
+        for (entry, canonical, expected) in [
+            ("outside/read", None, true),
+            ("alias", Some("outside/read"), true),
+            ("outside/unread", Some("outside/unread"), false),
+            ("outside/hardlink", Some("outside/hardlink"), false),
+            ("outside/absent", None, false),
+            ("input.rbxl", None, true),
+            ("input-alias", Some("input.rbxl"), true),
+        ] {
+            assert_eq!(
+                is_protected_entry(
+                    Path::new(entry),
+                    canonical.map(Path::new),
+                    &[Path::new("input.rbxl")],
+                    &baseline
+                ),
+                expected,
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn protection_rechecks_destination_resolution_before_publication() {
+        let directory = tempfile::tempdir().unwrap();
+        let (project, parent, path) = fixture(directory.path());
+        let input = fs::canonicalize(project.join("src/Old.luau")).unwrap();
+        let baseline = memofs::VfsObservation::default();
+        let output = PlanOutput::acquire(&path, &project).unwrap();
+        output
+            .validate_inputs(Some((&input, &input)), &baseline)
+            .unwrap();
+        if !symlink_file(&input, &path) {
+            return;
+        }
+        let error = output
+            .validate_inputs(Some((&input, &input)), &baseline)
+            .unwrap_err();
+        assert!(error.to_string().contains("protected input entry"));
+        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+        assert_project_unchanged(&project);
+    }
+
+    #[test]
+    fn protection_rechecks_a_retargeted_local_input_without_reading_payloads() {
+        let directory = tempfile::tempdir().unwrap();
+        let (project, parent, path) = fixture(directory.path());
+        let initial = fs::canonicalize(project.join("src/Old.luau")).unwrap();
+        let input = parent.join("input.rbxl");
+        if !symlink_file(&initial, &input) {
+            return;
+        }
+        fs::write(&path, b"unread plan destination").unwrap();
+        let baseline = memofs::VfsObservation::default();
+        let output = PlanOutput::acquire(&path, &project).unwrap();
+        output
+            .validate_inputs(Some((&input, &initial)), &baseline)
+            .unwrap();
+        fs::remove_file(&input).unwrap();
+        assert!(symlink_file(&path, &input));
+        let error = output
+            .validate_inputs(Some((&input, &initial)), &baseline)
+            .unwrap_err();
+        assert!(error.to_string().contains("protected input entry"));
+        assert_eq!(fs::read(&path).unwrap(), b"unread plan destination");
+        assert_project_unchanged(&project);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protection_matches_equivalent_windows_canonical_prefixes() {
+        let baseline = memofs::VfsObservation::default();
+        assert!(is_protected_entry(
+            Path::new(r"C:\outside\input.rbxl"),
+            None,
+            &[Path::new(r"\\?\C:\outside\input.rbxl")],
+            &baseline
+        ));
+        assert!(!is_protected_entry(
+            Path::new(r"C:\outside\hardlink.rbxl"),
+            None,
+            &[Path::new(r"\\?\C:\outside\input.rbxl")],
+            &baseline
+        ));
     }
 
     #[test]

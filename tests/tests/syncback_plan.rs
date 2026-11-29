@@ -17,7 +17,7 @@ use crate::rojo_test::{
 type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
 
 /// Fixtures that refuse are covered by `run_syncback_refusal_test` in both modes.
-const REFUSING_FIXTURES: [&str; 2] = ["rbxm_fallback", "respect_old_middleware"];
+const REFUSING_FIXTURES: [&str; 1] = ["rbxm_fallback"];
 
 const PAYLOAD_SENTINEL: &str = "PAYLOAD-SENTINEL-7f3a";
 
@@ -120,6 +120,7 @@ fn plans_write_only_their_file_repeat_exactly_and_match_the_real_write() {
         .filter(|name| !REFUSING_FIXTURES.contains(&name.as_str()))
         .collect();
     fixtures.sort();
+    assert!(fixtures.iter().any(|name| name == "respect_old_middleware"));
     assert!(fixtures.len() > 20);
     let mut changed_fixtures = 0;
     for name in fixtures {
@@ -217,6 +218,154 @@ fn sentinel_project(base: &Path) -> (PathBuf, PathBuf) {
     let input = base.join("input.rbxl");
     fs_err::write(&input, bytes).unwrap();
     (project, input)
+}
+
+fn assert_protected_plan_refusal(base: &Path, project: &Path, input: &Path, file: &Path) {
+    let before = fixture_tree(base);
+    let output = plan(project, input, file);
+    let after = fixture_tree(base);
+    // Report the original destructive success and complete byte/kind comparison together.
+    assert!(
+        !output.status.success() && after == before,
+        "Expected a write-free protected-entry refusal. Success = {}, fixture unchanged = {}. {}",
+        output.status.success(),
+        after == before,
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("protected input entry"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn plans_refuse_the_local_input_entry_and_path_aliases() {
+    for alias in ["input.rbxl", "elsewhere/../input.rbxl", "./input.rbxl"] {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (project, input) = sentinel_project(&base);
+        fs_err::create_dir(base.join("elsewhere")).unwrap();
+        assert_protected_plan_refusal(&base, &project, &input, &base.join(alias));
+        assert_protected_plan_refusal(&base, &project, &base.join(alias), &input);
+    }
+}
+
+#[test]
+fn plans_refuse_the_input_before_decoding_it() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (project, input) = sentinel_project(&base);
+    fs_err::write(&input, b"not a place document").unwrap();
+    assert_protected_plan_refusal(&base, &project, &input, &input);
+}
+
+#[cfg(windows)]
+#[test]
+fn plans_refuse_input_case_and_extended_prefix_aliases() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (project, input) = sentinel_project(&base);
+    let ordinary = dunce::simplified(&input).to_owned();
+    for file in [ordinary, base.join("INPUT.RBXL")] {
+        assert_protected_plan_refusal(&base, &project, &input, &file);
+    }
+    for input_alias in [
+        dunce::simplified(&input).to_owned(),
+        base.join("INPUT.RBXL"),
+    ] {
+        assert_protected_plan_refusal(&base, &project, &input_alias, &input);
+    }
+}
+
+fn external_source_project(base: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let (project, input) = sentinel_project(base);
+    let source = base.join("external.luau");
+    fs_err::write(&source, format!("return '{PAYLOAD_SENTINEL}'")).unwrap();
+    fs_err::write(
+        project.join("default.project.json"),
+        r#"{"name":"Plan","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src","Module":{"$path":"../external.luau"}}}}"#,
+    )
+    .unwrap();
+    (project, input, source)
+}
+
+#[test]
+fn plans_refuse_initially_read_external_source_entries() {
+    for alias in ["external.luau", "elsewhere/../external.luau"] {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (project, input, _) = external_source_project(&base);
+        fs_err::create_dir(base.join("elsewhere")).unwrap();
+        assert_protected_plan_refusal(&base, &project, &input, &base.join(alias));
+    }
+}
+
+#[test]
+fn plans_refuse_initially_read_external_project_declarations() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (project, input, source) = external_source_project(&base);
+    let declaration = base.join("external.project.json");
+    fs_err::write(
+        &declaration,
+        r#"{"name":"External","tree":{"$path":"external.luau"}}"#,
+    )
+    .unwrap();
+    fs_err::write(
+        project.join("default.project.json"),
+        r#"{"name":"Plan","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src","Module":{"$path":"../external.project.json"}}}}"#,
+    )
+    .unwrap();
+    // Prove this is an accepted plan, not a different external-mount refusal.
+    let output = base.join("allowed.json");
+    let before = fixture_tree(&base);
+    assert_success(&plan(&project, &input, &output));
+    assert_eq!(without(&fixture_tree(&base), &base, &[&output]), before);
+    for file in [&source, &declaration] {
+        assert_protected_plan_refusal(&base, &project, &input, file);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn plans_refuse_read_external_source_case_and_prefix_aliases() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (project, input, source) = external_source_project(&base);
+    for file in [
+        dunce::simplified(&source).to_owned(),
+        base.join("EXTERNAL.LUAU"),
+    ] {
+        assert_protected_plan_refusal(&base, &project, &input, &file);
+    }
+}
+
+#[test]
+fn plans_allow_unobserved_entries_and_distinct_input_or_source_hard_links() {
+    for target in ["unobserved", "input", "source"] {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (project, input, source) = external_source_project(&base);
+        let file = base.join("plan.json");
+        match target {
+            "input" => fs_err::hard_link(&input, &file).unwrap(),
+            "source" => fs_err::hard_link(&source, &file).unwrap(),
+            _ => fs_err::write(&file, b"unobserved payload").unwrap(),
+        }
+        let before = without(&fixture_tree(&base), &base, &[&file]);
+        let mut previous = None;
+        for _ in 0..2 {
+            assert_success(&plan(&project, &input, &file));
+            assert_eq!(without(&fixture_tree(&base), &base, &[&file]), before);
+            let bytes = fs_err::read(&file).unwrap();
+            let output: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(output["version"], 1);
+            if let Some(previous) = previous.replace(bytes.clone()) {
+                assert_eq!(bytes, previous);
+            }
+        }
+    }
 }
 
 #[test]
