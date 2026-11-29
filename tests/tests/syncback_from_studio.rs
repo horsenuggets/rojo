@@ -15,6 +15,7 @@ use tempfile::tempdir;
 use crate::rojo_test::{
     io_util::{KillOnDrop, ROJO_PATH},
     serve_util::{deserialize_msgpack, read_server_port, serialize_msgpack},
+    syncback_util::fixture_tree,
 };
 
 const PROJECT: &str = r#"{
@@ -367,5 +368,111 @@ fn check_studio_upload(generated_metadata: bool) {
     assert_eq!(
         fs_err::read_to_string(project.join("src/ReplicatedStorage/Shared.luau")).unwrap(),
         "return 1"
+    );
+}
+
+/// Plans the uploaded place after receiving it, writing only the plan file.
+#[test]
+fn syncback_from_studio_plans_the_uploaded_place_without_writing() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let project = base.join("project");
+    fs_err::create_dir_all(project.join("src/ReplicatedStorage")).unwrap();
+    fs_err::create_dir_all(project.join("src/Workspace")).unwrap();
+    fs_err::write(project.join("default.project.json"), PROJECT).unwrap();
+    let plan = base.join("plan.json");
+    let before = fixture_tree(&base);
+
+    let mut process = KillOnDrop(
+        Command::new(ROJO_PATH)
+            .args(["--color", "never", "syncback"])
+            .arg(&project)
+            .args([
+                "--from-studio",
+                "--non-interactive",
+                "--port",
+                "0",
+                "--plan",
+            ])
+            .arg(&plan)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let port = read_server_port(
+        process.0.stderr.take().unwrap(),
+        "Waiting for Studio on localhost:",
+    );
+    let client = Client::new();
+    let base_url = format!("http://localhost:{port}");
+    let info = wait_for_info(&client, &base_url, &mut process);
+    let start = client
+        .post(format!("{base_url}/api/syncback/start"))
+        .body(
+            serialize_msgpack(SyncbackStartRequest {
+                syncback_id: info.syncback_id,
+            })
+            .unwrap(),
+        )
+        .send()
+        .unwrap();
+    assert_eq!(start.status(), StatusCode::OK);
+    let upload_id = deserialize_msgpack::<SyncbackStartResponse>(&start.bytes().unwrap())
+        .unwrap()
+        .upload_id;
+    let (bytes, manifest) = studio_upload();
+    let part = client
+        .post(format!(
+            "{base_url}/api/syncback/part/{}/{upload_id}/0",
+            info.syncback_id
+        ))
+        .body(bytes)
+        .send()
+        .unwrap();
+    assert_eq!(part.status(), StatusCode::OK);
+    let finish = client
+        .post(format!("{base_url}/api/syncback/finish"))
+        .body(
+            serialize_msgpack(SyncbackFinishRequest {
+                syncback_id: info.syncback_id,
+                upload_id,
+                part_count: 1,
+                manifest,
+                current_camera: None,
+            })
+            .unwrap(),
+        )
+        .send()
+        .unwrap();
+    assert_eq!(finish.status(), StatusCode::OK);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = process.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "rojo syncback didn't exit");
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert!(status.success());
+
+    let mut after = fixture_tree(&base);
+    let plan_bytes = after
+        .remove(plan.strip_prefix(&base).unwrap())
+        .flatten()
+        .unwrap();
+    assert_eq!(after, before);
+    let plan: serde_json::Value = serde_json::from_slice(&plan_bytes).unwrap();
+    assert!(!String::from_utf8(plan_bytes).unwrap().contains("return 1"));
+    let added: Vec<_> = plan["addedFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        added.contains(&"src/ReplicatedStorage/Shared.luau"),
+        "{added:?}"
     );
 }
