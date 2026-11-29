@@ -31,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.17`
+
 * Skipped the generated `ExplicitAutoJoints` document metadata that Studio adds to nearly
   every upload, instead of refusing the upload. It is never stored in project or meta
   files. Any other document metadata in an upload still refuses.
