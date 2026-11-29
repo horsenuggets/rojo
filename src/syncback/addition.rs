@@ -20,10 +20,10 @@ use crate::{
 
 use super::{
     file_names::{directory_middleware_for_instance, free_child_stem, sibling_number},
-    get_property_filter, inline, link_scoped_referents,
+    get_property_filter, inline, is_valid_path, link_scoped_referents,
     model_trees::{CompiledModelTreeRules, ModelTrees},
     ref_properties::attribute_ids,
-    syncback_snapshot, FsSnapshot, SyncbackData, SyncbackSnapshot,
+    syncback_snapshot_with_order, FsSnapshot, IgnoreConflict, SyncbackData, SyncbackSnapshot,
 };
 
 /// The files a subtree created in Studio is stored in.
@@ -128,25 +128,52 @@ pub fn syncback_new_subtree(
     let relayout = HashSet::new();
     let mut fs_snapshot = FsSnapshot::new();
     let mut owners = HashMap::new();
-    let (mut pending, root_path) = syncback_snapshot(
+    let mut directory_orders = Vec::new();
+    let mut completed_paths = HashMap::new();
+    let referent = root_snapshot.new;
+    let (mut pending, root_path) = syncback_snapshot_with_order(
         root_snapshot,
         &ignore_patterns,
         project,
         &relayout,
         &mut fs_snapshot,
         &mut owners,
+        Some(&mut directory_orders),
     )?
     .context("The project's syncback rules exclude this instance")?;
+    completed_paths.insert(referent, root_path.clone());
     while let Some(snapshot) = pending.pop() {
-        if let Some((children, _)) = syncback_snapshot(
+        let referent = snapshot.new;
+        if let Some((children, written_path)) = syncback_snapshot_with_order(
             snapshot,
             &ignore_patterns,
             project,
             &relayout,
             &mut fs_snapshot,
             &mut owners,
+            Some(&mut directory_orders),
         )? {
+            completed_paths.insert(referent, written_path);
             pending.extend(children);
+        }
+    }
+
+    for order in directory_orders {
+        if let Some((path, contents)) = order.finalize(&completed_paths, &fs_snapshot)? {
+            // Required metadata must not be silently dropped by the merge filter.
+            if !is_valid_path(&ignore_patterns, project.folder_location(), &path) {
+                return Err(IgnoreConflict(format!(
+                    "Cannot exclude required directory child order metadata at {}",
+                    path.display()
+                ))
+                .into());
+            }
+            fs_snapshot.merge_with_filter(
+                FsSnapshot::new().with_added_file(path, contents),
+                |path| is_valid_path(&ignore_patterns, project.folder_location(), path),
+                order.owner(),
+                &mut owners,
+            )?;
         }
     }
 
@@ -276,10 +303,14 @@ pub fn drop_duplicate_ids(model: &mut WeakDom, old_tree: &RojoTree, moving: &[Re
 
 #[cfg(test)]
 mod test {
+    use memofs::{InMemoryFs, VfsSnapshot};
     use rbx_dom_weak::types::{Attributes, BinaryString};
 
     use super::*;
-    use crate::snapshot::{InstanceMetadata, InstanceSnapshot};
+    use crate::{
+        snapshot::{InstanceContext, InstanceMetadata, InstanceSnapshot},
+        snapshot_middleware::snapshot_from_vfs,
+    };
 
     fn sibling_tree(siblings: &[(&str, &str, Option<&str>)]) -> RojoTree {
         RojoTree::new(
@@ -530,6 +561,205 @@ mod test {
             sources,
             [1, 3, 5, 6, 7].map(|number| Variant::String(format!("return {number}")))
         );
+    }
+
+    fn new_subtree_order_fixture(
+        rules: &str,
+    ) -> (
+        Vfs,
+        Project,
+        RojoTree,
+        memofs::test_support::RecordingHandle,
+    ) {
+        let mut imfs = InMemoryFs::new();
+        imfs.load_snapshot(
+            "/project",
+            VfsSnapshot::dir([
+                (
+                    "default.project.json",
+                    VfsSnapshot::file(format!(
+                        r#"{{"name":"Test","tree":{{"$path":"Source"}},"syncbackRules":{rules}}}"#
+                    )),
+                ),
+                ("Source", VfsSnapshot::empty_dir()),
+            ]),
+        )
+        .unwrap();
+        let (backend, recording) = memofs::test_support::RecordingBackend::new(imfs);
+        let vfs = Vfs::new(backend);
+        vfs.set_watch_enabled(false);
+        let project = Project::load_exact(
+            &vfs,
+            Path::new("/project/default.project.json"),
+            Some("Test"),
+        )
+        .unwrap();
+        let tree = RojoTree::new(
+            snapshot_from_vfs(&InstanceContext::default(), &vfs, &project.file_location)
+                .unwrap()
+                .unwrap(),
+        );
+        (vfs, project, tree, recording)
+    }
+
+    fn new_subtree_order_model(other: &str) -> WeakDom {
+        let mut attributes = Attributes::new();
+        attributes.insert(
+            REF_ID_ATTRIBUTE_NAME.into(),
+            Variant::String("holder-id".into()),
+        );
+        attributes.insert("Marker".into(), Variant::String("created".into()));
+        WeakDom::new(
+            InstanceBuilder::new("Folder").with_child(
+                InstanceBuilder::new("Folder")
+                    .with_name("Holder")
+                    .with_property("Archivable", false)
+                    .with_property("Attributes", attributes)
+                    .with_child(
+                        InstanceBuilder::new("Folder")
+                            .with_name("Zed")
+                            .with_child(InstanceBuilder::new("Folder").with_name("Twin"))
+                            .with_child(InstanceBuilder::new("Folder").with_name("Twin")),
+                    )
+                    .with_child(
+                        InstanceBuilder::new("ModuleScript")
+                            .with_name(other)
+                            .with_property("Source", "return 7"),
+                    ),
+            ),
+        )
+    }
+
+    fn assert_new_subtree_child_order(other: &str) {
+        let (vfs, project, tree, _) = new_subtree_order_fixture("{}");
+        let directory = Path::new("/project/Source");
+        let created = syncback_new_subtree(
+            &vfs,
+            &tree,
+            &project,
+            tree.get_root_id(),
+            directory,
+            &HashSet::new(),
+            None,
+            new_subtree_order_model(other),
+        )
+        .unwrap();
+        assert_eq!(created.root_path, directory.join("Holder"));
+        let metadata_path = created.root_path.join("init.meta.json");
+        let changes = created.fs_snapshot.file_changes();
+        let (_, contents) = changes
+            .iter()
+            .find(|(path, _)| *path == metadata_path)
+            .unwrap();
+        let metadata: serde_json::Value = crate::json::from_slice(contents.unwrap()).unwrap();
+        assert_eq!(
+            metadata["childOrder"],
+            serde_json::json!([{"file":"Zed.rbxm"},{"file":format!("{other}.luau")}])
+        );
+        assert_eq!(metadata["attributes"][REF_ID_ATTRIBUTE_NAME], "holder-id");
+        assert!(metadata.get("id").is_none());
+        assert_eq!(metadata["properties"]["Archivable"], false);
+        assert_eq!(metadata["attributes"]["Marker"], "created");
+        for filename in ["Zed.rbxm".to_owned(), format!("{other}.luau")] {
+            assert!(created
+                .fs_snapshot
+                .added_files()
+                .contains(&created.root_path.join(filename).as_path()));
+        }
+        assert!(!vfs.exists(&created.root_path).unwrap());
+        created.fs_snapshot.write_to_vfs("/project", &vfs).unwrap();
+
+        let reloaded = RojoTree::new(
+            snapshot_from_vfs(&InstanceContext::default(), &vfs, &project.file_location)
+                .unwrap()
+                .unwrap(),
+        );
+        let holder = reloaded
+            .get_instance(reloaded.root().children()[0])
+            .unwrap();
+        assert_eq!(holder.name(), "Holder");
+        let Variant::Attributes(attributes) = &holder.properties()[&ustr("Attributes")] else {
+            panic!("The authored attributes must survive reload.");
+        };
+        assert_eq!(
+            attributes.get(REF_ID_ATTRIBUTE_NAME),
+            Some(&Variant::String("holder-id".into()))
+        );
+        assert_eq!(
+            attributes.get("Marker"),
+            Some(&Variant::String("created".into()))
+        );
+        assert_eq!(
+            holder.properties()[&ustr("Archivable")],
+            Variant::Bool(false)
+        );
+        assert_eq!(
+            holder
+                .children()
+                .iter()
+                .map(|id| reloaded.get_instance(*id).unwrap().name())
+                .collect::<Vec<_>>(),
+            ["Zed", other]
+        );
+        let zed = reloaded.get_instance(holder.children()[0]).unwrap();
+        assert_eq!(
+            zed.children()
+                .iter()
+                .map(|id| reloaded.get_instance(*id).unwrap().name())
+                .collect::<Vec<_>>(),
+            ["Twin", "Twin"]
+        );
+        let script = reloaded.get_instance(holder.children()[1]).unwrap();
+        assert_eq!(script.class_name(), ustr("ModuleScript"));
+        assert_eq!(
+            script.properties()[&ustr("Source")],
+            Variant::String("return 7".into())
+        );
+    }
+
+    #[test]
+    fn new_subtree_child_order_uses_actual_fallback_filenames() {
+        assert_new_subtree_child_order("Alpha");
+    }
+
+    #[test]
+    fn new_subtree_child_order_rechecks_physical_filename_collisions() {
+        // Zed sorts before Zed!, but Zed.rbxm sorts after Zed!.luau.
+        assert_new_subtree_child_order("Zed!");
+    }
+
+    #[test]
+    fn new_subtree_child_order_refuses_excluded_required_metadata_without_writes() {
+        for other in ["Alpha", "Zed!"] {
+            let (vfs, project, tree, recording) =
+                new_subtree_order_fixture(r#"{"ignorePaths":["Source/Holder/init.meta.json"]}"#);
+            let before = vfs.snapshot_tree(Path::new("/project")).unwrap();
+            recording.start();
+            let error = syncback_new_subtree(
+                &vfs,
+                &tree,
+                &project,
+                tree.get_root_id(),
+                Path::new("/project/Source"),
+                &HashSet::new(),
+                None,
+                new_subtree_order_model(other),
+            )
+            .err()
+            .unwrap();
+            assert!(
+                error.downcast_ref::<IgnoreConflict>().is_some(),
+                "{error:#}"
+            );
+            assert!(error
+                .to_string()
+                .contains("required directory child order metadata"));
+            assert!(recording.stop().keys().all(|call| matches!(
+                call.operation,
+                "read" | "read_dir" | "metadata" | "exists" | "canonicalize"
+            )));
+            assert_eq!(vfs.snapshot_tree(Path::new("/project")).unwrap(), before);
+        }
     }
 
     fn has_id(model: &WeakDom, name: &str) -> bool {

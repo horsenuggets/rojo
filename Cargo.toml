@@ -1,6 +1,6 @@
 [package]
 name = "rojo"
-version = "7.7.1-horse.2.15"
+version = "7.7.1-horse.2.16"
 rust-version = "1.89"
 authors = [
     "Lucien Greathouse <me@lpghatguy.com>",
@@ -57,11 +57,12 @@ memofs = { version = "0.4.0", path = "crates/memofs" }
 # rbx_reflection_database = { path = "../rbx-dom/rbx_reflection_database" }
 # rbx_xml = { path = "../rbx-dom/rbx_xml" }
 
-rbx_binary = { version = "3.0.1", features = ["unstable_text_format"] }
-rbx_dom_weak = "4.2.0"
-rbx_reflection = "7.0.0"
-rbx_reflection_database = "3.0.1"
-rbx_xml = "3.0.1"
+# Direct pins also preserve the DOM family when another workspace consumes librojo.
+rbx_binary = { git = "https://github.com/horsenuggets/rbx-dom", rev = "7a6ca296e25ea4dddd44b08449ceac58ae5c2476", features = ["unstable_text_format"] }
+rbx_dom_weak = { git = "https://github.com/horsenuggets/rbx-dom", rev = "7a6ca296e25ea4dddd44b08449ceac58ae5c2476" }
+rbx_reflection = { git = "https://github.com/horsenuggets/rbx-dom", rev = "7a6ca296e25ea4dddd44b08449ceac58ae5c2476" }
+rbx_reflection_database = { git = "https://github.com/horsenuggets/rbx-dom", rev = "7a6ca296e25ea4dddd44b08449ceac58ae5c2476" }
+rbx_xml = { git = "https://github.com/horsenuggets/rbx-dom", rev = "7a6ca296e25ea4dddd44b08449ceac58ae5c2476" }
 
 anyhow = "1.0.80"
 backtrace = "0.3.69"

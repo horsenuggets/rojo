@@ -2734,18 +2734,163 @@ fn package_sources_serve_batches_model_properties_with_script_sources() {
 }
 
 #[test]
-fn numeric_api_writes_normalize_disk_json_and_converge() {
-    assert_numeric_api_writes_converge(&[(5.0000005, 5.0), (-5.0000005, -5.0)]);
+fn numeric_api_writes_update_existing_native_components_and_nan_is_idempotent() {
+    use crate::rojo_test::serve_util::TestServeSession;
+    use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+
+    let old = f32::from_bits(2.0_f32.to_bits() + 1);
+    let next = f32::from_bits(old.to_bits() + 1);
+    for (class, property, old, new, changed) in [
+        (
+            "Part",
+            "Transparency",
+            Variant::Float32(0.0),
+            Variant::Float32(f32::from_bits(1)),
+            true,
+        ),
+        (
+            "Part",
+            "Reflectance",
+            Variant::Float32(0.5),
+            Variant::Float32(f32::from_bits(0.5_f32.to_bits() + 1)),
+            true,
+        ),
+        (
+            "Part",
+            "Size",
+            Variant::Vector3(Vector3::new(old, 3.0, 4.0)),
+            Variant::Vector3(Vector3::new(next, 3.0, 4.0)),
+            true,
+        ),
+        (
+            "Part",
+            "CFrame",
+            Variant::CFrame(CFrame::new(
+                Vector3::new(old, 3.0, 4.0),
+                Matrix3::identity(),
+            )),
+            Variant::CFrame(CFrame::new(
+                Vector3::new(next, 3.0, 4.0),
+                Matrix3::identity(),
+            )),
+            true,
+        ),
+        (
+            "NumberValue",
+            "Value",
+            Variant::Float64(-f64::NAN),
+            Variant::Float64(f64::NAN),
+            false,
+        ),
+    ] {
+        let mut session = TestServeSession::with_setup("add_folder", |root| {
+            fs::create_dir(root.join("src/Numeric")).unwrap();
+            let metadata = if matches!(old, Variant::Float64(value) if value.is_nan()) {
+                serde_json::json!({"Float64": "nan"})
+            } else {
+                serde_json::to_value(old).unwrap()
+            };
+            fs::write(
+                root.join("src/Numeric/init.meta.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "className": class, "properties": {property: metadata}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        });
+        let info = session.wait_to_come_online();
+        let read = session.get_api_read(info.root_instance_id).unwrap();
+        let id = read
+            .instances
+            .values()
+            .find(|instance| instance.name == "Numeric")
+            .unwrap()
+            .id;
+        let metadata_path = session.path().join("src/Numeric/init.meta.json");
+        let mut saved = None;
+        for attempt in 0..3 {
+            let read = session.get_api_read(info.root_instance_id).unwrap();
+            let response = session.post_api_write(&WriteRequest {
+                operation_id: None,
+                predecessor: None,
+                source_baselines: Default::default(),
+                session_id: info.session_id,
+                message_cursor: Some(read.message_cursor),
+                authority: WriteAuthority::Filesystem,
+                removed: Vec::new(),
+                added: Default::default(),
+                updated: vec![InstanceUpdate {
+                    id,
+                    changed_name: None,
+                    changed_class_name: None,
+                    changed_parent: None,
+                    changed_metadata: None,
+                    changed_properties: UstrMap::from_iter([(ustr(property), Some(new.clone()))]),
+                }],
+            });
+            assert!(
+                response.errors.is_empty(),
+                "{class}.{property} {:?}",
+                response.errors
+            );
+            assert!(response.conflicts.removed_instances.is_empty());
+            assert!(response.conflicts.added_instances.is_empty());
+            assert!(
+                response.conflicts.updated_instances.is_empty(),
+                "{class}.{property} {:?}",
+                response.conflicts
+            );
+            assert_eq!(
+                response.accepted.updated_instances.len(),
+                usize::from(changed && attempt == 0),
+                "{class}.{property}"
+            );
+            let contents = fs::read(&metadata_path).unwrap();
+            if let Some(saved) = &saved {
+                assert_eq!(&contents, saved);
+            }
+            let vfs = memofs::Vfs::new_default().unwrap();
+            vfs.set_watch_enabled(false);
+            let rebuilt = librojo::snapshot_from_vfs(
+                &librojo::InstanceContext::default(),
+                &vfs,
+                metadata_path.parent().unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            let persisted = &rebuilt.properties[&ustr(property)];
+            if let Variant::Float64(value) = &new {
+                assert!(value.is_nan());
+                assert!(matches!(persisted, Variant::Float64(value) if value.is_nan()));
+            } else {
+                assert_eq!(persisted, &new, "{class}.{property}");
+            }
+            saved = Some(contents);
+        }
+    }
 }
 
 #[test]
-fn numeric_api_writes_normalize_near_zero_and_converge() {
-    assert_numeric_api_writes_converge(&[(0.0000005, 0.0), (-0.0000005, 0.0)]);
+fn numeric_api_writes_preserve_adjacent_f64_values_and_smallest_nonzero() {
+    let adjacent = f64::from_bits(5.0_f64.to_bits() + 1);
+    assert_numeric_api_writes_converge(&[(5.0, 5.0), (adjacent, adjacent)]);
+    assert_numeric_api_writes_converge(&[(f64::from_bits(1), f64::from_bits(1))]);
+}
+
+#[test]
+fn numeric_api_writes_preserve_near_integer_values_and_converge() {
+    assert_numeric_api_writes_converge(&[(5.0000005, 5.0000005), (-5.0000005, -5.0000005)]);
+}
+
+#[test]
+fn numeric_api_writes_preserve_near_zero_values_and_converge() {
+    assert_numeric_api_writes_converge(&[(0.0000005, 0.0000005), (-0.0000005, -0.0000005)]);
 }
 
 #[test]
 fn numeric_api_writes_emit_whole_values_as_integers() {
-    assert_numeric_api_writes_converge(&[(8.0, 8.0)]);
+    assert_numeric_api_writes_converge(&[(8.0, 8.0), (0.0, 0.0)]);
 }
 
 #[test]

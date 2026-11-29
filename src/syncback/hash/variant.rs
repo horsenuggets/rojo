@@ -38,7 +38,7 @@ macro_rules! hash {
 }
 
 pub fn hash_json_variant(hasher: &mut Hasher, value: &Variant) {
-    // JSON rounds near-integers and loses negative zero, unlike binary exports.
+    // JSON canonicalizes signed zero and NaN, but retains every finite nonzero value.
     hash_variant_impl(
         hasher,
         &crate::resolution::normalize_json_variant(value.clone()),
@@ -50,13 +50,34 @@ pub fn hash_exact_variant(hasher: &mut Hasher, value: &Variant) {
     hash_variant_impl(hasher, value, true);
 }
 
-/// Places `value` into the provided hasher.
-pub fn hash_variant(hasher: &mut Hasher, value: &Variant) {
+/// Keeps the approximate hash as a test oracle, never a persistence decision.
+#[cfg(test)]
+fn hash_variant(hasher: &mut Hasher, value: &Variant) {
     hash_variant_impl(hasher, value, false);
 }
 
 fn hash_variant_impl(hasher: &mut Hasher, value: &Variant, exact: bool) {
     match value {
+        Variant::AssetContentMap(map) => {
+            // Frame every variable-length field. Concatenating keys and blobs would
+            // otherwise make distinct maps hash identically. Iteration is key-sorted.
+            hash!(hasher, b"AssetContentMap\0");
+            match map.bundle_asset_id() {
+                Some(id) => {
+                    hash!(hasher, &[1]);
+                    n_hash!(hasher, id);
+                }
+                None => hash!(hasher, &[0]),
+            }
+            n_hash!(hasher, map.len() as u64);
+            for (key, bytes) in map {
+                let bytes: &[u8] = bytes.as_ref();
+                n_hash!(hasher, key.len() as u64);
+                hash!(hasher, key.as_bytes());
+                n_hash!(hasher, bytes.len() as u64);
+                hash!(hasher, bytes);
+            }
+        }
         Variant::Attributes(attrs) => {
             let mut sorted: Vec<(&String, &Variant)> = attrs.iter().collect();
             sorted.sort_unstable_by_key(|(name, _)| *name);
@@ -263,7 +284,65 @@ fn vector_hash(exact: bool, hasher: &mut Hasher, vector: Vector3) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rbx_dom_weak::types::{Attributes, NumberRange, NumberSequence, NumberSequenceKeypoint};
+    use rbx_dom_weak::types::{
+        Attributes, CFrame, Matrix3, NumberRange, NumberSequence, NumberSequenceKeypoint,
+    };
+
+    #[test]
+    fn asset_content_map_hash_frames_every_field_and_is_order_independent() {
+        use rbx_dom_weak::types::AssetContentMap;
+
+        let hash = |map: &AssetContentMap, mode| {
+            let mut hasher = Hasher::new();
+            let value = Variant::AssetContentMap(map.clone());
+            match mode {
+                0 => hash_variant(&mut hasher, &value),
+                1 => hash_exact_variant(&mut hasher, &value),
+                _ => hash_json_variant(&mut hasher, &value),
+            }
+            hasher.finalize()
+        };
+        let mut maps = Vec::new();
+        for bundle in [
+            None,
+            Some(9_007_199_254_740_993),
+            Some(-9_007_199_254_740_993),
+            Some(i64::MIN),
+            Some(i64::MAX),
+        ] {
+            for entries in [
+                vec![],
+                vec![("", b"".as_slice())],
+                vec![("a", b"bc".as_slice())],
+                vec![("ab", b"c".as_slice())],
+                vec![("a", b"b".as_slice()), ("c", b"".as_slice())],
+                vec![("a", b"bc\0\xff".as_slice())],
+            ] {
+                let mut map = AssetContentMap::new();
+                map.set_bundle_asset_id(bundle);
+                for (key, bytes) in entries.iter().rev() {
+                    map.insert((*key).into(), bytes.to_vec().into());
+                }
+                let mut ordered = AssetContentMap::new();
+                ordered.set_bundle_asset_id(bundle);
+                for (key, bytes) in entries {
+                    ordered.insert(key.into(), bytes.to_vec().into());
+                }
+                for mode in 0..3 {
+                    assert_eq!(hash(&map, mode), hash(&ordered, mode));
+                }
+                maps.push(map);
+            }
+        }
+        for mode in 0..3 {
+            for (i, a) in maps.iter().enumerate() {
+                assert_eq!(hash(a, mode), hash(a, mode));
+                for b in &maps[i + 1..] {
+                    assert_ne!(hash(a, mode), hash(b, mode), "{a:?} and {b:?}");
+                }
+            }
+        }
+    }
 
     /// Non-finite composite values are written to metadata too, so each one
     /// must hash differently from the others and from finite values, and the
@@ -316,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn rounded_zero_has_one_json_hash_regardless_of_sign() {
+    fn signed_zero_has_one_json_hash_but_nonzero_offsets_do_not() {
         let hash = |value: Variant| {
             let mut attributes = Attributes::new();
             attributes.insert("Value".to_owned(), value);
@@ -324,7 +403,7 @@ mod tests {
             hash_json_variant(&mut hasher, &Variant::Attributes(attributes));
             hasher.finalize()
         };
-        for value in [-0.0, -0.0000005, 0.0, 0.0000005] {
+        for value in [-0.0, 0.0] {
             assert_eq!(hash(Variant::Float64(value)), hash(Variant::Float64(0.0)));
             assert_eq!(
                 hash(Variant::Float32(value as f32)),
@@ -332,6 +411,16 @@ mod tests {
             );
             assert_eq!(
                 hash(Vector3::new(value as f32, 0.0, 0.0).into()),
+                hash(Vector3::new(0.0, 0.0, 0.0).into())
+            );
+        }
+        for value in [-0.0000005, 0.0000005, f64::from_bits(1), -f64::from_bits(1)] {
+            assert_ne!(hash(Variant::Float64(value)), hash(Variant::Float64(0.0)));
+        }
+        for value in [-0.0000005, 0.0000005, f32::from_bits(1), -f32::from_bits(1)] {
+            assert_ne!(hash(Variant::Float32(value)), hash(Variant::Float32(0.0)));
+            assert_ne!(
+                hash(Vector3::new(value, 0.0, 0.0).into()),
                 hash(Vector3::new(0.0, 0.0, 0.0).into())
             );
         }
@@ -346,6 +435,10 @@ mod tests {
                 Variant::Float32(value),
                 Variant::Float64(value as f64),
                 Variant::Vector3(Vector3::new(value, 0.0, 0.0)),
+                Variant::CFrame(CFrame::new(
+                    Vector3::new(value, 0.0, 0.0),
+                    Matrix3::identity(),
+                )),
                 Variant::NumberRange(NumberRange::new(value, 1.0)),
                 Variant::NumberSequence(NumberSequence {
                     keypoints: vec![NumberSequenceKeypoint::new(0.0, value, 0.0)],
@@ -353,7 +446,17 @@ mod tests {
                 Variant::Attributes(nested),
             ]
         };
-        for (before, after) in values(-0.0000005).into_iter().zip(values(0.01)) {
+        for (before, after) in [
+            (0.0, -0.0000005),
+            (-0.0000005, 0.0000005),
+            (1.0, f32::from_bits(1.0_f32.to_bits() - 1)),
+            (1.0, f32::from_bits(1.0_f32.to_bits() + 1)),
+            (0.000001, f32::from_bits(0.000001_f32.to_bits() - 1)),
+            (0.000001, f32::from_bits(0.000001_f32.to_bits() + 1)),
+        ]
+        .into_iter()
+        .flat_map(|(before, after)| values(before).into_iter().zip(values(after)))
+        {
             let hash = |value: Variant| {
                 let mut attributes = Attributes::new();
                 attributes.insert("Value".into(), value);

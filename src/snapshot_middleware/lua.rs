@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    dir::{snapshot_dir_no_meta, syncback_dir_no_meta},
+    dir::{project_root_child_order, snapshot_dir_no_meta, syncback_dir_no_meta},
     luaurc::{self, ResolveInfo},
     meta_file::{AdjacentMetadata, DirectoryMetadata},
     PathExt as _,
@@ -427,7 +427,10 @@ pub fn syncback_lua_init<'sync>(
         }
     }
 
-    let meta = DirectoryMetadata::from_syncback_snapshot(snapshot, snapshot.path.clone())?;
+    let meta = match DirectoryMetadata::from_syncback_snapshot(snapshot, snapshot.path.clone())? {
+        Some(meta) => Some(meta),
+        None => project_root_child_order(snapshot, &dir_syncback)?,
+    };
     if let Some(mut meta) = meta {
         // Scripts have relatively few properties that we care about, so shifting
         // is fine.

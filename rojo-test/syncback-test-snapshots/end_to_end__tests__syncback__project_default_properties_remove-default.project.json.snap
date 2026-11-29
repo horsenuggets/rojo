@@ -25,6 +25,9 @@ expression: default.project.json
                 "PhysicsImprovedSleep": {
                     "Enum": 0
                 },
+                "PrimaryPart": {
+                    "Ref": "00000000000000000000000000000000"
+                },
                 "UseNewLuauTypeSolver": "Disabled"
             },
             "$attributes": {

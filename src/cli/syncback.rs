@@ -10,7 +10,7 @@ use anyhow::Context;
 use clap::Parser;
 use fs_err::File;
 use memofs::Vfs;
-use rbx_dom_weak::{InstanceBuilder, WeakDom};
+use rbx_dom_weak::WeakDom;
 use termcolor::{BufferWriter, Color, ColorChoice, ColorSpec, WriteColor};
 
 use crate::{
@@ -285,29 +285,119 @@ fn read_dom(path: &Path, file_kind: FileKind) -> anyhow::Result<WeakDom> {
     }
 }
 
-fn process_model_dom(dom: WeakDom) -> anyhow::Result<WeakDom> {
+fn process_model_dom(mut dom: WeakDom) -> anyhow::Result<WeakDom> {
     let temp_children = dom.root().children();
     if temp_children.len() == 1 {
-        let real_root = dom.get_by_ref(temp_children[0]).unwrap();
-        let mut new_tree = WeakDom::new(InstanceBuilder::new(real_root.class));
-        for (name, property) in &real_root.properties {
-            new_tree
-                .root_mut()
-                .properties
-                .insert(*name, property.to_owned());
+        let real_root = temp_children[0];
+        // Promote the existing root without cloning: root-to-child and child-to-root
+        // references must keep the same referents as the rest of the captured graph.
+        dom.transfer_within(real_root, rbx_dom_weak::types::Ref::none());
+        let (container, mut instances) = dom.into_raw();
+        instances.remove(&container);
+        // XML properties are assigned after insertion and can bypass the DOM's UniqueId
+        // invariant. Reject them rather than panic or regenerate captured identities.
+        let mut unique_ids = std::collections::HashSet::new();
+        for instance in instances.values() {
+            match instance.properties.get(&rbx_dom_weak::ustr("UniqueId")) {
+                Some(rbx_dom_weak::types::Variant::UniqueId(id)) => {
+                    anyhow::ensure!(
+                        unique_ids.insert(*id),
+                        "Cannot preserve model with duplicate UniqueId {id}"
+                    );
+                }
+                None => {}
+                Some(value) => anyhow::bail!(
+                    "Cannot preserve model with UniqueId of type {:?}",
+                    value.ty()
+                ),
+            }
         }
-
-        let children = dom.clone_multiple_into_external(real_root.children(), &mut new_tree);
-        for child in children {
-            new_tree.transfer_within(child, new_tree.root_ref());
-        }
-        Ok(new_tree)
+        Ok(WeakDom::from_raw(real_root, instances))
     } else {
         anyhow::bail!(
             "Rojo+ does not currently support models with more \
         than one Instance at the Root!"
         );
     }
+}
+
+#[test]
+fn model_root_promotion_preserves_graph_referents_and_values() {
+    use rbx_dom_weak::{
+        types::{Ref, Variant},
+        ustr, InstanceBuilder,
+    };
+
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let container = dom.root_ref();
+    let root = dom.insert(
+        container,
+        InstanceBuilder::new("ObjectValue").with_name("ModelRoot"),
+    );
+    let first = dom.insert(root, InstanceBuilder::new("ObjectValue").with_name("Twin"));
+    let second = dom.insert(root, InstanceBuilder::new("ObjectValue").with_name("Twin"));
+    for (owner, target) in [(root, first), (first, root), (second, second)] {
+        dom.get_by_ref_mut(owner)
+            .unwrap()
+            .properties
+            .insert(ustr("Value"), Variant::Ref(target));
+    }
+    let promoted = process_model_dom(dom).unwrap();
+    assert_eq!(promoted.root_ref(), root);
+    assert_eq!(promoted.root().parent(), Ref::none());
+    assert_eq!(promoted.root().name, "ModelRoot");
+    assert_eq!(promoted.root().children(), &[first, second]);
+    assert!(promoted.get_by_ref(container).is_none());
+    for (owner, target) in [(root, first), (first, root), (second, second)] {
+        assert_eq!(
+            promoted
+                .get_by_ref(owner)
+                .unwrap()
+                .properties
+                .get(&ustr("Value")),
+            Some(&Variant::Ref(target))
+        );
+    }
+}
+
+#[test]
+fn model_root_promotion_rejects_duplicate_xml_unique_ids_without_panicking() {
+    let xml = br#"<roblox version="4">
+        <Item class="Folder" referent="root">
+            <Properties>
+                <string name="Name">Root</string>
+                <UniqueId name="UniqueId">44b188dace632b4702e9c68d004815fc</UniqueId>
+            </Properties>
+            <Item class="Folder" referent="child">
+                <Properties>
+                    <string name="Name">Child</string>
+                    <UniqueId name="UniqueId">44b188dace632b4702e9c68d004815fc</UniqueId>
+                </Properties>
+            </Item>
+        </Item>
+    </roblox>"#;
+    let dom = rbx_xml::from_reader(&xml[..], xml_decode_config()).unwrap();
+    let root = dom.root().children()[0];
+    let child = dom.get_by_ref(root).unwrap().children()[0];
+    assert_eq!(dom.get_unique_id(root), dom.get_unique_id(child));
+    assert!(process_model_dom(dom)
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate UniqueId"));
+}
+
+#[test]
+fn model_root_promotion_rejects_wrong_typed_xml_unique_id_without_panicking() {
+    let xml = br#"<roblox version="4">
+        <Item class="NotARealClass" referent="root">
+            <Properties><string name="UniqueId">invalid</string></Properties>
+        </Item>
+    </roblox>"#;
+    let dom = rbx_xml::from_reader(&xml[..], xml_decode_config()).unwrap();
+    assert!(process_model_dom(dom)
+        .unwrap_err()
+        .to_string()
+        .contains("UniqueId of type String"));
 }
 
 fn xml_decode_config() -> rbx_xml::DecodeOptions<'static> {

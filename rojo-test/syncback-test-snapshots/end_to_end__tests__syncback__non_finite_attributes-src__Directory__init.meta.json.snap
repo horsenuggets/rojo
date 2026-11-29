@@ -20,5 +20,10 @@ expression: src/Directory/init.meta.json
         "NotANumber": {
             "Float64": "nan"
         }
-    }
+    },
+    "childOrder": [
+        {
+            "file": "Child"
+        }
+    ]
 }

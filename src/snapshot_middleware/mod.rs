@@ -20,6 +20,7 @@ mod txt;
 mod util;
 mod yaml;
 
+pub(crate) use dir::DirectoryChildOrder;
 pub(crate) use luaurc::{ImportInputScope, SourceSerializationDeferred, UnmappedDataModelImport};
 
 use std::{
@@ -575,6 +576,12 @@ impl Middleware {
             validate_file_name(file_name).with_context(|| {
                 format!("cannot create a file or directory with name {file_name}")
             })?;
+        }
+        if matches!(
+            self,
+            Middleware::Rbxm | Middleware::Rbxmx | Middleware::JsonModel
+        ) {
+            dir::validate_inline_model_identity(snapshot)?;
         }
         match self {
             Middleware::Csv => syncback_csv(snapshot),

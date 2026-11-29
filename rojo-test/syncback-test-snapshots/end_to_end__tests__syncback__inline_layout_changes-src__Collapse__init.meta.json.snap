@@ -11,5 +11,10 @@ expression: src/Collapse/init.meta.json
                 "Transparency": 0.75
             }
         }
+    ],
+    "childOrder": [
+        {
+            "inline": 0
+        }
     ]
 }

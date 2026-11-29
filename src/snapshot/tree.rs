@@ -22,6 +22,21 @@ fn attribute_string(value: &Variant) -> Option<String> {
 
 use super::{InstanceMetadata, InstanceSnapshot, RequireContext};
 
+/// Explicit typed nulls override only their own managed target marker. Other
+/// attributes, including pointers for properties absent from this capture, stay.
+pub(super) fn clear_null_ref_markers(properties: &mut UstrMap<Variant>) {
+    let markers: Vec<_> = properties
+        .iter()
+        .filter(|(_, value)| matches!(value, Variant::Ref(target) if target.is_none()))
+        .map(|(name, _)| format!("{REF_POINTER_ATTRIBUTE_PREFIX}{name}"))
+        .collect();
+    if let Some(Variant::Attributes(attributes)) = properties.get_mut(&ustr("Attributes")) {
+        for marker in markers {
+            attributes.remove(marker.as_str());
+        }
+    }
+}
+
 /// The referents to give a snapshot's instances, shaped like the snapshot. See
 /// [`RojoTree::insert_instance_with_referents`].
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -68,7 +83,8 @@ pub struct RojoTree {
 }
 
 impl RojoTree {
-    pub fn new(snapshot: InstanceSnapshot) -> RojoTree {
+    pub fn new(mut snapshot: InstanceSnapshot) -> RojoTree {
+        clear_null_ref_markers(&mut snapshot.properties);
         let root_builder = InstanceBuilder::new(snapshot.class_name)
             .with_name(snapshot.name)
             .with_properties(snapshot.properties);
@@ -265,6 +281,7 @@ impl RojoTree {
                     }
                 }
             }
+            clear_null_ref_markers(&mut instance.properties);
         }
 
         // Every ID is registered before any target is looked up, since a
@@ -305,10 +322,11 @@ impl RojoTree {
     fn insert_instance_inner(
         &mut self,
         parent_ref: Ref,
-        snapshot: InstanceSnapshot,
+        mut snapshot: InstanceSnapshot,
         referents: Option<&SnapshotReferents>,
         inserted: &mut Vec<(Ref, Ref)>,
     ) -> Ref {
+        clear_null_ref_markers(&mut snapshot.properties);
         let snapshot_id = snapshot.snapshot_id;
         // !!!!!!!!!! UGLY HACK !!!!!!!!!!
         // ! If you are going to change this, go change it in patch_compute/compute_property_patches too
@@ -1040,6 +1058,76 @@ mod test {
             tree.get_metadata(part).unwrap().specified_id,
             Some(RojoRef::new("part".into()))
         );
+    }
+
+    #[test]
+    fn explicit_null_ref_overrides_stale_target_marker() {
+        let mut attributes = Attributes::new();
+        for (name, value) in [
+            ("Rojo_Target_Part0", "target"),
+            ("Rojo_Target_Part1", "target"),
+            ("Rojo_Target_Uncaptured", "keep"),
+            ("User", "untouched"),
+        ] {
+            attributes.insert(name.into(), Variant::String(value.into()));
+        }
+        let mut tree = RojoTree::new(InstanceSnapshot::new());
+        let root = tree.get_root_id();
+        let target = tree.insert_instance(
+            root,
+            InstanceSnapshot::new().name("Target").metadata(
+                InstanceMetadata::new().specified_id(Some(RojoRef::new("target".into()))),
+            ),
+        );
+        let mut inserted = Vec::new();
+        let weld = tree.insert_instance_with_referents(
+            root,
+            InstanceSnapshot::new()
+                .class_name("Weld")
+                .properties(UstrMap::from_iter([
+                    (ustr("Part0"), Variant::Ref(Ref::none())),
+                    (ustr("Attributes"), Variant::Attributes(attributes)),
+                ])),
+            &SnapshotReferents::default(),
+            &mut inserted,
+        );
+        {
+            let mut instance = tree.get_instance_mut(weld).unwrap();
+            let Some(Variant::Attributes(attributes)) =
+                instance.properties_mut().get_mut(&ustr("Attributes"))
+            else {
+                panic!("The captured attributes must survive insertion.");
+            };
+            assert_eq!(attributes.get("Rojo_Target_Part0"), None);
+            // Exercise resolution independently of insertion cleanup.
+            attributes.insert("Rojo_Target_Part0".into(), Variant::String("target".into()));
+        }
+        tree.resolve_snapshot_refs(&inserted);
+        let properties = tree.get_instance(weld).unwrap().properties();
+        assert_eq!(
+            properties.get(&ustr("Part0")),
+            Some(&Variant::Ref(Ref::none()))
+        );
+        assert_eq!(properties.get(&ustr("Part1")), Some(&Variant::Ref(target)));
+        let Some(Variant::Attributes(attributes)) = properties.get(&ustr("Attributes")) else {
+            panic!("The user attributes must survive reference resolution.");
+        };
+        assert_eq!(attributes.get("Rojo_Target_Part0"), None);
+        assert_eq!(
+            attributes.get("Rojo_Target_Part1"),
+            Some(&Variant::String("target".into()))
+        );
+        assert_eq!(
+            attributes.get("Rojo_Target_Uncaptured"),
+            Some(&Variant::String("keep".into()))
+        );
+        assert_eq!(
+            attributes.get("User"),
+            Some(&Variant::String("untouched".into()))
+        );
+        let first = properties.clone();
+        tree.resolve_snapshot_refs(&inserted);
+        assert_eq!(tree.get_instance(weld).unwrap().properties(), &first);
     }
 
     #[test]
