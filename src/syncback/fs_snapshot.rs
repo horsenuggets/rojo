@@ -1273,11 +1273,7 @@ mod tests {
             br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
         )
         .unwrap();
-        for (case, expected) in [
-            ("link", "src/Linked\" is a link to"),
-            ("inner-link", "src/Inner\" is a link to"),
-            ("unmanaged", "holds a file Rojo does not manage"),
-        ] {
+        for case in ["link", "inner-link", "unmanaged", "unmanaged-bytes"] {
             let vfs = Vfs::new_default().unwrap();
             vfs.set_watch_enabled(false);
             vfs.begin_observation().unwrap();
@@ -1302,6 +1298,9 @@ mod tests {
                 .unwrap()
                 .collect::<io::Result<Vec<_>>>()
                 .unwrap();
+            if case == "unmanaged-bytes" {
+                vfs.metadata(project.join("src/Folder/.DS_Store")).unwrap();
+            }
             let baseline = vfs
                 .finish_observation()
                 .unwrap()
@@ -1321,7 +1320,39 @@ mod tests {
                 .guard_document(&loaded, &baseline)
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains(expected), "{case}: {error}");
+            let expected = if case == "link" || case == "inner-link" {
+                let parent = project.join(if case == "link" {
+                    "src/Linked"
+                } else {
+                    "src/Inner"
+                });
+                let canonical = if case == "link" {
+                    outside.clone()
+                } else {
+                    project.join("src/Folder")
+                };
+                format!(
+                    "Document syncback cannot write \"{}\" because \"{}\" is a link to \"{}\". \
+                     No files were written.",
+                    parent.join("Code.luau").display(),
+                    parent.display(),
+                    canonical.display()
+                )
+            } else {
+                let missing = if case == "unmanaged-bytes" {
+                    "file bytes were"
+                } else {
+                    "entry kind was"
+                };
+                format!(
+                    "Syncback would replace \"{}\", which holds a file Rojo does not manage \
+                     (Insufficient filesystem evidence for \"{}\" ({missing} not recorded).). \
+                     Move or delete that file, then run syncback again. No files were written.",
+                    project.join("src/Folder").display(),
+                    project.join("src/Folder/.DS_Store").display()
+                )
+            };
+            assert_eq!(error, expected, "{case}");
             assert!(!error.contains("finder"), "{error}");
             assert!(snapshot.document_guard.is_none());
             assert!(std::fs::read_dir(&outside).unwrap().next().is_none());

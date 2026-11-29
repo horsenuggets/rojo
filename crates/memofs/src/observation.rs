@@ -164,6 +164,7 @@ impl fmt::Display for Mismatch {
 #[derive(Clone, Copy, Debug)]
 enum Missing {
     Bytes,
+    Canonical,
     Kind,
     Listing,
 }
@@ -172,6 +173,7 @@ impl fmt::Display for Missing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Bytes => "file bytes were not recorded",
+            Self::Canonical => "canonical path for a present entry was not recorded",
             Self::Kind => "entry kind was not recorded",
             Self::Listing => "directory listing was not recorded",
         })
@@ -394,7 +396,7 @@ impl VfsObservation {
         self.entries
             .get(path)
             .and_then(|entry| entry.canonical.clone().flatten())
-            .ok_or_else(|| unobserved(path))
+            .ok_or_else(|| unobserved(path, Missing::Canonical))
     }
 
     /// Synthesize a complete tree exclusively from captured evidence.
@@ -888,6 +890,38 @@ mod tests {
             observation.metadata(Path::new("root")).unwrap_err(),
             io::ErrorKind::InvalidInput,
             "Insufficient filesystem evidence for \"root\" (entry kind was not recorded).",
+        );
+    }
+
+    #[test]
+    fn canonical_path_requires_captured_present_evidence_without_backend_reads() {
+        let (mut backend, vfs) = observed(
+            VfsSnapshot::dir([("read", VfsSnapshot::empty_file())]),
+            |vfs| {
+                vfs.read("root/read").unwrap();
+                assert!(vfs.canonicalize("root/absent").is_err());
+                assert!(!vfs.exists("root/missing").unwrap());
+            },
+        );
+        let observation = vfs.finish_observation().unwrap();
+        backend.remove_file(Path::new("root/read")).unwrap();
+        for name in ["absent", "missing", "unread"] {
+            // Later files cannot supply evidence missing from the sealed observation.
+            let path = Path::new("root").join(name);
+            backend.write(&path, b"secret").unwrap();
+            assert_refusal(
+                observation.canonical_path(&path).unwrap_err(),
+                io::ErrorKind::InvalidInput,
+                &format!(
+                    "Insufficient filesystem evidence for \"{}\" (canonical path for a \
+                     present entry was not recorded).",
+                    path.display()
+                ),
+            );
+        }
+        assert_eq!(
+            observation.canonical_path(Path::new("root/read")).unwrap(),
+            Path::new("root/read")
         );
     }
 
