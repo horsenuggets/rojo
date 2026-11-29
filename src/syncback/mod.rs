@@ -1391,25 +1391,6 @@ pub fn syncback_loop(
 /// children, along with the path the instance was written to. Returns `None`
 /// when the project's rules leave the instance out, or a model file already
 /// holds exactly this subtree. Instances in `relayout` are always rewritten.
-fn syncback_snapshot<'sync>(
-    snapshot: SyncbackSnapshot<'sync>,
-    ignore_patterns: &Option<Vec<IgnorableGlob>>,
-    project: &Project,
-    relayout: &HashSet<Ref>,
-    fs_snapshot: &mut FsSnapshot,
-    file_owners: &mut HashMap<PathBuf, Ref>,
-) -> anyhow::Result<Option<(Vec<SyncbackSnapshot<'sync>>, PathBuf)>> {
-    syncback_snapshot_with_order(
-        snapshot,
-        ignore_patterns,
-        project,
-        relayout,
-        fs_snapshot,
-        file_owners,
-        None,
-    )
-}
-
 fn syncback_snapshot_with_order<'sync>(
     mut snapshot: SyncbackSnapshot<'sync>,
     ignore_patterns: &Option<Vec<IgnorableGlob>>,

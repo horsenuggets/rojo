@@ -49,6 +49,7 @@ Making a new release? Simply add the new header with the version and date undern
 * Preserved captured script GUIDs, unknown-default empty values, typed unset Content,
   and explicit null references without letting stale target attributes restore them.
   Script Sources remain editable files, and marker-only reference updates still resolve.
+  Explicit clears also cancel earlier target rewrites queued in the same patch batch.
   Reference exclusions also protect captured nulls and existing project overrides.
 * Added directory `childOrder` metadata using physical filenames and inline child indexes,
   preserving captured sibling order through export and rebuild, including mounted roots.
@@ -56,6 +57,7 @@ Making a new release? Simply add the new header with the version and date undern
   ordering slot. Materialized inline children keep their authored IDs; model conversions
   that cannot represent nested inline identity refuse instead of silently dropping it.
   Directory-to-model fallbacks retain that provenance and validate the actual carrier.
+  Newly added subtrees finalize sibling ordering from actual fallback filenames too.
   Required staged ordering metadata is checked before ignore filtering, including unchanged
   filenames and script/localization initializers, without reading metadata on unchanged paths.
 * Preserved graph references when promoting native model roots, and rejected XML model
