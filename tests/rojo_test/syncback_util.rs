@@ -33,7 +33,7 @@ pub fn run_syncback_test_with_setup(
     setup: impl FnOnce(&Path),
     callback: impl FnOnce(&Path),
 ) {
-    run_syncback_fixture(name, setup, false, |project_path, output| {
+    run_syncback_fixture(name, setup, false, false, |project_path, output| {
         assert_syncback_succeeded(output);
 
         let mut settings = insta::Settings::new();
@@ -56,25 +56,35 @@ pub fn run_syncback_test_with_setup(
 }
 
 /// Refusals must leave every file and directory intact, including ignored content.
+/// With `plan`, the same refusal must also happen in plan mode without a plan file.
 pub fn run_syncback_refusal_test(name: &str, diagnostics: &[&str]) {
-    run_syncback_fixture(
-        name,
-        |_| {},
-        true,
-        |_, output| {
-            assert!(!output.status.success());
-            assert!(output.stdout.is_empty());
-            let stderr = String::from_utf8_lossy(&output.stderr).replace('\\', "/");
-            for &diagnostic in diagnostics {
-                assert!(stderr.contains(diagnostic), "{stderr}");
-            }
-        },
-    );
+    for plan in [false, true] {
+        run_syncback_fixture(
+            name,
+            |_| {},
+            true,
+            plan,
+            |project_path, output| {
+                assert!(!output.status.success());
+                assert!(output.stdout.is_empty());
+                let stderr = String::from_utf8_lossy(&output.stderr).replace('\\', "/");
+                for &diagnostic in diagnostics {
+                    assert!(stderr.contains(diagnostic), "{stderr}");
+                }
+                assert!(!plan_path(project_path).exists());
+            },
+        );
+    }
+}
+
+/// Where fixture runs with `--plan` write, beside the project rather than inside it.
+fn plan_path(project_path: &Path) -> PathBuf {
+    project_path.with_extension("plan.json")
 }
 
 // This independent test oracle includes ignored bytes, empty directories and private
 // recovery state, so production exclusions cannot hide changes made by a refusal.
-fn fixture_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+pub fn fixture_tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     walkdir::WalkDir::new(root)
         .into_iter()
         .map(|entry| {
@@ -96,6 +106,7 @@ fn run_syncback_fixture(
     name: &str,
     setup: impl FnOnce(&Path),
     expect_refusal: bool,
+    plan: bool,
     callback: impl FnOnce(&Path, &Output),
 ) {
     let _ = env_logger::try_init();
@@ -139,23 +150,25 @@ fn run_syncback_fixture(
     setup(&project_path);
     let project_before = expect_refusal.then(|| fixture_tree(&project_path));
 
-    let output = Command::new(ROJO_PATH)
-        // I don't really understand why setting the working directory breaks this, but it does.
-        // It's a bit concerning but I'm more interested in writing tests than debugging it right now.
-        // TODO: Figure out why and fix it.
-        // .current_dir(working_dir)
-        .args([
-            "--color",
-            "never",
-            "syncback",
-            project_path.to_str().unwrap(),
-            "--input",
-            input_file.to_str().unwrap(),
-            "--non-interactive",
-            "--list",
-        ])
-        .output()
-        .expect("Couldn't spawn syncback process");
+    let mut command = Command::new(ROJO_PATH);
+    // I don't really understand why setting the working directory breaks this, but it does.
+    // It's a bit concerning but I'm more interested in writing tests than debugging it right now.
+    // TODO: Figure out why and fix it.
+    // command.current_dir(working_dir);
+    command.args([
+        "--color",
+        "never",
+        "syncback",
+        project_path.to_str().unwrap(),
+        "--input",
+        input_file.to_str().unwrap(),
+        "--non-interactive",
+        "--list",
+    ]);
+    if plan {
+        command.arg("--plan").arg(plan_path(&project_path));
+    }
+    let output = command.output().expect("Couldn't spawn syncback process");
 
     assert_eq!(fixture_tree(&fixture_path), fixture_before);
     if let Some(project_before) = project_before {

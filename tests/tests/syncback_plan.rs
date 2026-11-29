@@ -1,0 +1,330 @@
+use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use rbx_dom_weak::{InstanceBuilder, WeakDom};
+use serde_json::{json, Value};
+use tempfile::tempdir;
+
+use crate::rojo_test::{
+    io_util::{copy_recursive, ROJO_PATH, SYNCBACK_TESTS_PATH},
+    syncback_util::fixture_tree,
+};
+
+type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
+
+/// Fixtures that refuse are covered by `run_syncback_refusal_test` in both modes.
+const REFUSING_FIXTURES: [&str; 2] = ["rbxm_fallback", "respect_old_middleware"];
+
+const PAYLOAD_SENTINEL: &str = "PAYLOAD-SENTINEL-7f3a";
+
+fn syncback(project: &Path, input: &Path, extra: &[&OsStr]) -> Output {
+    Command::new(ROJO_PATH)
+        .args(["--color", "never", "syncback"])
+        .arg(project)
+        .arg("--input")
+        .arg(input)
+        .arg("--non-interactive")
+        .args(extra)
+        .output()
+        .expect("Couldn't spawn syncback process")
+}
+
+fn plan(project: &Path, input: &Path, file: &Path) -> Output {
+    syncback(project, input, &[OsStr::new("--plan"), file.as_os_str()])
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).replace('\\', "/")
+}
+
+fn without(tree: &Tree, root: &Path, files: &[&Path]) -> Tree {
+    let mut tree = tree.clone();
+    for file in files {
+        tree.remove(file.strip_prefix(root).unwrap());
+    }
+    tree
+}
+
+/// The paths a real write changed, in the plan's shape and order. Private recovery
+/// state is left out, since a real write may keep its lock files there.
+fn observed_changes(before: &Tree, after: &Tree) -> Value {
+    let visible = |path: &&PathBuf| !path.as_os_str().is_empty() && !path.starts_with(".rojo");
+    let name = |path: &PathBuf| path.to_str().unwrap().replace('\\', "/");
+    let sorted = |mut paths: Vec<String>| {
+        paths.sort();
+        json!(paths)
+    };
+    let mut added_files: Vec<_> = after
+        .iter()
+        .filter(|(path, contents)| {
+            visible(path) && contents.is_some() && before.get(*path) != Some(*contents)
+        })
+        .map(|(path, contents)| (name(path), contents.as_ref().unwrap().len()))
+        .collect();
+    added_files.sort();
+    let dirs = |tree: &Tree, other: &Tree| {
+        tree.iter()
+            .filter(|(path, contents)| {
+                visible(path) && contents.is_none() && other.get(*path) != Some(&None)
+            })
+            .map(|(path, _)| name(path))
+            .collect()
+    };
+    let removed_files = before
+        .iter()
+        .filter(|(path, contents)| {
+            visible(path) && contents.is_some() && !matches!(after.get(*path), Some(Some(_)))
+        })
+        .map(|(path, _)| name(path))
+        .collect();
+    json!({
+        "addedFiles": added_files
+            .into_iter()
+            .map(|(path, bytes)| json!({"path": path, "bytes": bytes}))
+            .collect::<Vec<_>>(),
+        "addedDirs": sorted(dirs(after, before)),
+        "removedFiles": sorted(removed_files),
+        "removedDirs": sorted(dirs(before, after)),
+    })
+}
+
+fn planned_changes(plan: &Value) -> Value {
+    json!({
+        "addedFiles": plan["addedFiles"],
+        "addedDirs": plan["addedDirs"],
+        "removedFiles": plan["removedFiles"],
+        "removedDirs": plan["removedDirs"],
+    })
+}
+
+/// A planned run must write nothing but its plan file, anywhere in the temporary
+/// directory, including private `.rojo` state, and repeat byte for byte. The plan must
+/// then list exactly the paths that a real write changes.
+#[test]
+fn plans_write_only_their_file_repeat_exactly_and_match_the_real_write() {
+    let mut fixtures: Vec<_> = fs_err::read_dir(SYNCBACK_TESTS_PATH)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !REFUSING_FIXTURES.contains(&name.as_str()))
+        .collect();
+    fixtures.sort();
+    assert!(fixtures.len() > 20);
+    let mut changed_fixtures = 0;
+    for name in fixtures {
+        let fixture = Path::new(SYNCBACK_TESTS_PATH).join(&name);
+        let mut input = fixture.join("input.rbxl");
+        if !input.exists() {
+            input.set_file_name("input.rbxm");
+        }
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join(&name);
+        fs_err::create_dir(&project).unwrap();
+        copy_recursive(&fixture.join("input-project"), &project).unwrap();
+
+        let before = fixture_tree(&base);
+        let (first, second) = (base.join("first.json"), base.join("second.json"));
+        assert_success(&plan(&project, &input, &first));
+        assert_success(&plan(&project, &input, &second));
+        assert_eq!(
+            without(&fixture_tree(&base), &base, &[&first, &second]),
+            before,
+            "{name}"
+        );
+        let bytes = fs_err::read(&first).unwrap();
+        assert_eq!(bytes, fs_err::read(&second).unwrap(), "{name}");
+        assert!(bytes.ends_with(b"}\n"), "{name}");
+        let plan: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(plan["version"], 1, "{name}");
+
+        let project_before = fixture_tree(&project);
+        assert_success(&syncback(&project, &input, &[]));
+        let observed = observed_changes(&project_before, &fixture_tree(&project));
+        assert_eq!(planned_changes(&plan), observed, "{name}");
+        let roots = plan["replacementRoots"].as_array().unwrap();
+        let changed = observed
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|paths| !paths.as_array().unwrap().is_empty());
+        assert_eq!(
+            roots.iter().any(|root| root["changed"] == true),
+            changed,
+            "{name}"
+        );
+        assert!(roots.iter().any(|root| root["path"] == plan["projectFile"]));
+        changed_fixtures += usize::from(changed);
+    }
+    // The parity check must cover real additions and removals, not only no-ops.
+    assert!(changed_fixtures > 10);
+}
+
+/// A small project whose place adds a script, removes another and adds metadata, each
+/// holding a sentinel that must never reach the plan.
+fn sentinel_project(base: &Path) -> (PathBuf, PathBuf) {
+    let project = base.join("project");
+    fs_err::create_dir_all(project.join("src")).unwrap();
+    fs_err::write(
+        project.join("default.project.json"),
+        r#"{"name":"Plan","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#,
+    )
+    .unwrap();
+    fs_err::write(
+        project.join("src/Old.luau"),
+        format!("return '{PAYLOAD_SENTINEL}'"),
+    )
+    .unwrap();
+
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let storage = dom.insert(dom.root_ref(), InstanceBuilder::new("ReplicatedStorage"));
+    dom.insert(
+        storage,
+        InstanceBuilder::new("ModuleScript")
+            .with_name("Module")
+            .with_property("Source", format!("return '{PAYLOAD_SENTINEL}'")),
+    );
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &dom, &[storage]).unwrap();
+
+    // Insert a native document metadata chunk after the header, as Studio writes it.
+    let mut payload = 1_u32.to_le_bytes().to_vec();
+    for value in ["PlanKey", PAYLOAD_SENTINEL] {
+        payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        payload.extend_from_slice(value.as_bytes());
+    }
+    let mut place = bytes[..32].to_vec();
+    place.extend_from_slice(b"META");
+    place.extend_from_slice(&0_u32.to_le_bytes());
+    place.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    place.extend_from_slice(&0_u32.to_le_bytes());
+    place.extend_from_slice(&payload);
+    place.extend_from_slice(&bytes[32..]);
+    let input = base.join("input.rbxl");
+    fs_err::write(&input, place).unwrap();
+    (project, input)
+}
+
+#[test]
+fn plans_describe_changes_without_contents_or_metadata_values() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (project, input) = sentinel_project(&base);
+    let file = base.join("plan.json");
+    assert_success(&plan(&project, &input, &file));
+    let text = fs_err::read_to_string(&file).unwrap();
+    assert!(!text.contains(PAYLOAD_SENTINEL), "{text}");
+    let plan: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(plan["projectFile"], "default.project.json");
+    let added: Vec<_> = plan["addedFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(added, ["default.project.json", "src/Module.luau"]);
+    assert_eq!(plan["removedFiles"], json!(["src/Old.luau"]));
+    assert_eq!(
+        plan["metadata"],
+        json!({
+            "changed": true,
+            "presentBefore": false,
+            "presentAfter": true,
+            "keysAdded": ["PlanKey"],
+            "keysRemoved": [],
+            "keysModified": [],
+        })
+    );
+    // The real write must still carry the payloads the plan leaves out.
+    assert_success(&syncback(&project, &input, &[]));
+    assert!(fs_err::read_to_string(project.join("default.project.json"))
+        .unwrap()
+        .contains(PAYLOAD_SENTINEL));
+}
+
+#[test]
+fn plans_refuse_pending_recovery_without_recovering() {
+    for pending in [
+        ".rojo/relocations/00000000-0000-0000-0000-000000000000/intent.json",
+        ".rojo/relayout/interrupted/manifest.json",
+        ".rojo/staging/new/Code.luau",
+    ] {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (project, input) = sentinel_project(&base);
+        let journal = project.join(pending);
+        fs_err::create_dir_all(journal.parent().unwrap()).unwrap();
+        fs_err::write(&journal, "not recovered").unwrap();
+        let before = fixture_tree(&base);
+        let file = base.join("plan.json");
+        let output = plan(&project, &input, &file);
+        assert!(!output.status.success());
+        let stderr = stderr(&output);
+        assert!(stderr.contains("Refused to plan because"), "{stderr}");
+        let directory = Path::new(pending).ancestors().nth(2).unwrap();
+        assert!(
+            stderr.contains(&format!("\"{}\"", directory.display())),
+            "{stderr}"
+        );
+        assert_eq!(fixture_tree(&base), before, "{pending}");
+    }
+
+    // Empty recovery directories are not pending, and planning creates no locks.
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (project, input) = sentinel_project(&base);
+    for directory in ["relocations", "relayout", "staging"] {
+        fs_err::create_dir_all(project.join(".rojo").join(directory)).unwrap();
+    }
+    let before = fixture_tree(&base);
+    let file = base.join("plan.json");
+    assert_success(&plan(&project, &input, &file));
+    assert_eq!(without(&fixture_tree(&base), &base, &[&file]), before);
+}
+
+#[test]
+fn plans_refuse_files_inside_the_project_and_dry_runs() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (project, input) = sentinel_project(&base);
+    fs_err::create_dir_all(base.join("elsewhere")).unwrap();
+    let before = fixture_tree(&base);
+    for file in [
+        project.join("plan.json"),
+        project.join("src/plan.json"),
+        project.join("src/Old.luau"),
+        base.join("elsewhere/../project/plan.json"),
+    ] {
+        let output = plan(&project, &input, &file);
+        assert!(!output.status.success());
+        let stderr = stderr(&output);
+        assert!(stderr.contains("inside the project folder"), "{stderr}");
+        assert_eq!(fixture_tree(&base), before);
+    }
+
+    let file = base.join("plan.json");
+    let output = syncback(
+        &project,
+        &input,
+        &[
+            OsStr::new("--plan"),
+            file.as_os_str(),
+            OsStr::new("--dry-run"),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("cannot be used with"));
+    assert!(!file.exists());
+    assert_eq!(fixture_tree(&base), before);
+}

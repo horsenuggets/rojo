@@ -41,6 +41,10 @@ Making a new release? Simply add the new header with the version and date undern
   folder refuse while planning, before the confirmation prompt.
 * Identified refused Studio-upload chunks by escaped tag, exact tag bytes, chunk index,
   and decoded length without disclosing payloads or weakening preservation checks.
+* Added `rojo syncback --plan <FILE>`, which runs the same planning and refusal checks as
+  a real syncback and writes a deterministic JSON plan of added, removed and replaced
+  paths, byte lengths and metadata key changes to a file outside the project without
+  writing anything else. It refuses pending `.rojo` recovery state instead of recovering.
 
 ## `7.7.1-horse.2.16`
 
