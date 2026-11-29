@@ -26,7 +26,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use memofs::{IoResultExt, Vfs, VfsLock, VfsSnapshot};
+use memofs::{EntrySummary, IoResultExt, SnapshotMismatch, Vfs, VfsLock, VfsSnapshot};
 use serde::{Deserialize, Serialize};
 
 const JOURNAL_VERSION: u32 = 1;
@@ -194,7 +194,9 @@ fn execute_prepared(fs: &mut VfsLock<'_>, journal_dir: &Path, journal: &Journal)
 /// journal supplies only the bootstrap parser input; recovery revalidates it under
 /// the normal transaction locks before restoring anything.
 pub(crate) fn document_project_preimage(vfs: &Vfs, project: &Path) -> io::Result<Option<Vec<u8>>> {
-    let root = project.parent().ok_or_else(|| conflict(project))?;
+    let root = project
+        .parent()
+        .ok_or_else(|| conflict(project, Reason::OutOfScope("project file has no parent")))?;
     let cache = root.join(".rojo/relocations");
     let Some(entries) = vfs.read_dir(&cache).with_not_found()? else {
         return Ok(None);
@@ -233,7 +235,10 @@ pub(crate) fn document_project_preimage(vfs: &Vfs, project: &Path) -> io::Result
             .and_then(|entry| entry.expected.as_ref())
         {
             if found.is_some() {
-                return Err(conflict(project));
+                return Err(conflict(
+                    project,
+                    Reason::Owner("several document journals stage the project file"),
+                ));
             }
             found = Some(contents.clone());
         }
@@ -423,22 +428,26 @@ fn recover_locked(fs: &mut VfsLock<'_>, journal_dir: &Path) -> io::Result<Recove
             if staged_state.is_some() {
                 // Even an identical original may be an intervening editor creation.
                 // Never remove it or overwrite it to make rollback succeed.
-                if source.is_some() {
-                    return Err(conflict(&relocation.source));
+                if let Some(source) = &source {
+                    return Err(conflict(&relocation.source, Reason::present(source)));
                 }
                 transfer(fs, &staged, &relocation.source, &relocation.expected)?;
             } else if let Some(source) = source {
                 if source != relocation.expected {
-                    return Err(conflict(&relocation.source));
+                    return Err(conflict(
+                        &relocation.source,
+                        Reason::state(Some(&relocation.expected), Some(&source)),
+                    ));
                 }
                 // Two occupied endpoints cannot prove that rollback completed,
                 // even when the original was recreated with identical bytes.
-                if fs
-                    .snapshot_tree(&relocation.destination)
-                    .with_not_found()?
-                    .is_some()
+                if let Some(destination) =
+                    fs.snapshot_tree(&relocation.destination).with_not_found()?
                 {
-                    return Err(conflict(&relocation.destination));
+                    return Err(conflict(
+                        &relocation.destination,
+                        Reason::present(&destination),
+                    ));
                 }
                 // Untouched, or already restored by an earlier recovery attempt.
                 // Retry durability work in case that recovery stopped after rename.
@@ -726,7 +735,14 @@ fn recover_promotion(
     for name in ["output", "reclaimed"] {
         if let Some(actual) = fs.snapshot_tree(&directory.join(name)).with_not_found()? {
             if !output_subset(&actual, &output) {
-                return Err(conflict(&directory.join(name)));
+                return Err(conflict(
+                    &directory.join(name),
+                    Reason::Leftover {
+                        entry: name,
+                        intended: Some(EntrySummary::of(Some(&output))),
+                        found: EntrySummary::of(Some(&actual)),
+                    },
+                ));
             }
         }
     }
@@ -740,12 +756,18 @@ fn recover_promotion(
     }
     if rolled_back {
         for index in 0..promotion.originals.len() {
-            if fs
+            if let Some(staged) = fs
                 .snapshot_tree(&stage(directory, index))
                 .with_not_found()?
-                .is_some()
             {
-                return Err(conflict(&stage(directory, index)));
+                return Err(conflict(
+                    &stage(directory, index),
+                    Reason::Marker {
+                        marker: "rollback",
+                        expected: EntrySummary::Absent,
+                        found: EntrySummary::of(Some(&staged)),
+                    },
+                ));
             }
         }
         fs.sync_path(&directory.join("rollback"))?;
@@ -758,16 +780,17 @@ fn recover_promotion(
         .is_some()
     {
         // A second output endpoint makes ownership ambiguous even with identical bytes.
-        if fs
-            .snapshot_tree(&directory.join("output"))
-            .with_not_found()?
-            .is_some()
-            || fs
-                .snapshot_tree(&directory.join("reclaimed"))
-                .with_not_found()?
-                .is_some()
-        {
-            return Err(conflict(&promotion.destination));
+        for name in ["output", "reclaimed"] {
+            if let Some(found) = fs.snapshot_tree(&directory.join(name)).with_not_found()? {
+                return Err(conflict(
+                    &promotion.destination,
+                    Reason::Leftover {
+                        entry: name,
+                        intended: None,
+                        found: EntrySummary::of(Some(&found)),
+                    },
+                ));
+            }
         }
         // Reclaim instead of deleting. If validation or a flush fails after rename,
         // the next recovery can find this endpoint and resume without losing bytes.
@@ -781,8 +804,8 @@ fn recover_promotion(
     for (index, entry) in promotion.originals.iter().enumerate().rev() {
         let staged = stage(directory, index);
         if fs.snapshot_tree(&staged).with_not_found()?.is_some() {
-            if fs.snapshot_tree(&entry.source).with_not_found()?.is_some() {
-                return Err(conflict(&entry.source));
+            if let Some(source) = fs.snapshot_tree(&entry.source).with_not_found()? {
+                return Err(conflict(&entry.source, Reason::present(&source)));
             }
             transfer(fs, &staged, &entry.source, &entry.expected)?;
         } else {
@@ -950,14 +973,20 @@ fn validate_script_project_guards(
     script: &ScriptReplacementEvidence,
 ) -> io::Result<()> {
     let VfsSnapshot::File { contents } = &script.expected else {
-        return Err(conflict(&script.project));
+        return Err(conflict(
+            &script.project,
+            Reason::Evidence("recorded project state is not a file"),
+        ));
     };
     if !script
         .project_guards
         .iter()
         .any(|(path, expected)| path == &script.project && expected.as_ref() == Some(contents))
     {
-        return Err(conflict(&script.project));
+        return Err(conflict(
+            &script.project,
+            Reason::Evidence("project guards do not hold the recorded project bytes"),
+        ));
     }
     // Guards may describe referenced projects outside the served root, but are
     // read-only and must never overlap write targets or private journal data.
@@ -987,31 +1016,64 @@ fn validate_script_project_guards(
         for (path, bytes) in &ownership.declarations {
             #[cfg(test)]
             tests::DECLARATION_PROBES.with(|count| count.set(count.get() + 1));
-            if guards.get(path.as_path()).copied() != Some(bytes) {
-                return Err(conflict(path));
+            match guards.get(path.as_path()).copied() {
+                None => {
+                    return Err(conflict(
+                        path,
+                        Reason::Owner("declaration has no recorded project guard"),
+                    ))
+                }
+                Some(guard) if guard != bytes => {
+                    return Err(conflict(
+                        path,
+                        Reason::Evidence("declaration differs from its recorded project guard"),
+                    ))
+                }
+                Some(_) => {}
             }
         }
     }
     for (path, expected) in &script.project_guards {
         // Windows accepts both separators, so raw OS-string equality would reject
         // ordinary joins. Reject explicit dot segments without changing that spelling.
-        if (!crate::Project::is_project_file(path)
+        if !crate::Project::is_project_file(path)
             && !script
                 .migration_ownership
                 .as_ref()
-                .is_some_and(|ownership| ownership.declarations.contains_key(path)))
-            || path
-                .as_os_str()
-                .as_encoded_bytes()
-                .split(|byte| std::path::is_separator(char::from(*byte)))
-                .any(|component| component == b".")
+                .is_some_and(|ownership| ownership.declarations.contains_key(path))
         {
-            return Err(conflict(path));
+            return Err(conflict(
+                path,
+                Reason::OutOfScope("guard is neither a project file nor a declaration"),
+            ));
+        }
+        if path
+            .as_os_str()
+            .as_encoded_bytes()
+            .split(|byte| std::path::is_separator(char::from(*byte)))
+            .any(|component| component == b".")
+        {
+            return Err(conflict(
+                path,
+                Reason::NotCanonical("guard spelling contains a \".\" component"),
+            ));
         }
         if let Some(metadata) = fs.metadata(path).with_not_found()? {
             require_canonical_parent(fs, path)?;
-            if !metadata.is_file() || !same_canonical_spelling(path, &fs.normalize(path)?) {
-                return Err(conflict(path));
+            if !metadata.is_file() {
+                return Err(conflict(
+                    path,
+                    Reason::State(SnapshotMismatch::Kind {
+                        expected: EntrySummary::File(None),
+                        found: EntrySummary::Dir(None),
+                    }),
+                ));
+            }
+            if !same_canonical_spelling(path, &fs.normalize(path)?) {
+                return Err(conflict(
+                    path,
+                    Reason::NotCanonical("spelling differs from the canonical path"),
+                ));
             }
         } else {
             // A read-only optional declaration need not have an existing parent.
@@ -1023,25 +1085,31 @@ fn validate_script_project_guards(
                 .and_then(|ownership| ownership.paths.get(path))
             {
                 if !same_canonical_spelling(path, identity) {
-                    return Err(conflict(path));
+                    return Err(conflict(
+                        path,
+                        Reason::NotCanonical("spelling differs from the recorded identity"),
+                    ));
                 }
             } else {
                 require_canonical_parent(fs, path)?;
             }
-            let canonical =
-                super::canonical_dependency_path(fs, path).ok_or_else(|| conflict(path))?;
+            let canonical = super::canonical_dependency_path(fs, path).ok_or_else(|| {
+                conflict(
+                    path,
+                    Reason::NotCanonical("canonical path cannot be resolved"),
+                )
+            })?;
             if !same_canonical_spelling(path, &canonical) {
-                return Err(conflict(path));
+                return Err(conflict(
+                    path,
+                    Reason::NotCanonical("spelling differs from the canonical path"),
+                ));
             }
         }
-        if fs
-            .read(path)
-            .with_not_found()?
-            .as_deref()
-            .map(Vec::as_slice)
-            != expected.as_deref()
-        {
-            return Err(conflict(path));
+        let found = fs.read(path).with_not_found()?;
+        let found = found.as_deref().map(Vec::as_slice);
+        if found != expected.as_deref() {
+            return Err(conflict(path, Reason::bytes(expected.as_deref(), found)));
         }
     }
     Ok(())
@@ -1052,50 +1120,90 @@ fn validate_document_ownership(
     directory: &Path,
     journal: &ReplacementJournal,
 ) -> io::Result<()> {
+    const OUTSIDE_CACHE: Reason = Reason::OutOfScope("journal is outside the project cache");
     let root = directory
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
-        .ok_or_else(|| conflict(directory))?;
-    if directory.parent() != Some(root.join(".rojo/relocations").as_path())
-        || journal.script.is_some()
-    {
-        return Err(conflict(directory));
+        .ok_or_else(|| conflict(directory, OUTSIDE_CACHE))?;
+    if directory.parent() != Some(root.join(".rojo/relocations").as_path()) {
+        return Err(conflict(directory, OUTSIDE_CACHE));
     }
-    let project_path = journal
-        .document_project
-        .as_ref()
-        .ok_or_else(|| conflict(root))?;
-    if project_path.parent() != Some(root) || !crate::Project::is_project_file(project_path) {
-        return Err(conflict(project_path));
+    if journal.script.is_some() {
+        return Err(conflict(
+            directory,
+            Reason::Evidence("document journal carries script evidence"),
+        ));
+    }
+    let project_path = journal.document_project.as_ref().ok_or_else(|| {
+        conflict(
+            root,
+            Reason::Owner("journal does not record its project file"),
+        )
+    })?;
+    if project_path.parent() != Some(root) {
+        return Err(conflict(
+            project_path,
+            Reason::OutOfScope("project file is not at the project root"),
+        ));
+    }
+    if !crate::Project::is_project_file(project_path) {
+        return Err(conflict(
+            project_path,
+            Reason::OutOfScope("recorded project is not a project file"),
+        ));
     }
     let project = journal
         .entries
         .iter()
         .find(|entry| entry.path == *project_path)
-        .ok_or_else(|| conflict(project_path))?;
+        .ok_or_else(|| {
+            conflict(
+                project_path,
+                Reason::Owner("journal entries do not include the project file"),
+            )
+        })?;
     let read_project = |snapshot: &Option<VfsSnapshot>| -> io::Result<crate::Project> {
         let Some(VfsSnapshot::File { contents }) = snapshot else {
-            return Err(conflict(&project.path));
+            return Err(conflict(
+                &project.path,
+                Reason::Evidence("recorded project state is not a file"),
+            ));
         };
-        crate::json::from_slice(contents).map_err(|_| conflict(&project.path))
+        // Never surface the parser error, which can quote project contents.
+        crate::json::from_slice(contents).map_err(|_| {
+            conflict(
+                &project.path,
+                Reason::Evidence("recorded project state is not a valid project"),
+            )
+        })
     };
     read_project(&project.expected)?;
     read_project(&project.desired)?;
     for entry in &journal.entries {
-        if !entry.path.starts_with(root)
-            || entry.path == root
-            || entry.path.starts_with(root.join(".rojo"))
+        let outside = if !entry.path.starts_with(root) {
+            Some("write target is outside the project root")
+        } else if entry.path == root {
+            Some("write target is the project root")
+        } else if entry.path.starts_with(root.join(".rojo"))
             || entry.path.starts_with(root.join(".git"))
         {
-            return Err(conflict(&entry.path));
+            Some("write target is inside private project state")
+        } else {
+            None
+        };
+        if let Some(detail) = outside {
+            return Err(conflict(&entry.path, Reason::OutOfScope(detail)));
         }
         require_canonical_parent(fs, &entry.path)?;
     }
     if let Some(ownership) = &journal.ownership {
         validate_ownership_evidence(fs, directory, ownership)?;
         if ownership.policy.root != root {
-            return Err(conflict(root));
+            return Err(conflict(
+                root,
+                Reason::Package("recorded package root differs from the project root"),
+            ));
         }
     } else {
         for ancestor in root.ancestors() {
@@ -1123,13 +1231,18 @@ fn validate_replacement_ownership(
         return validate_document_ownership(fs, directory, journal);
     }
     if let Some(script) = &journal.script {
-        let root = script
-            .project
-            .parent()
-            .ok_or_else(|| conflict(&script.project))?;
+        let root = script.project.parent().ok_or_else(|| {
+            conflict(
+                &script.project,
+                Reason::OutOfScope("project file has no parent"),
+            )
+        })?;
         validate_script_project_guards(fs, directory, journal, script)?;
         if directory.parent() != Some(root.join(".rojo/relocations").as_path()) {
-            return Err(conflict(&script.project));
+            return Err(conflict(
+                &script.project,
+                Reason::OutOfScope("journal is outside the project cache"),
+            ));
         }
         let source = journal
             .entries
@@ -1139,17 +1252,32 @@ fn validate_replacement_ownership(
             .entries
             .iter()
             .find(|entry| entry.path == script.destination);
-        if script.source == script.destination
+        let invalid = if script.source == script.destination
             || script.source.parent() != script.destination.parent()
             || script.source.extension() != script.destination.extension()
             || !script
                 .source
                 .extension()
                 .is_some_and(|ext| ext == "lua" || ext == "luau")
-            || !source.is_some_and(|entry| entry.expected.is_some() && entry.desired.is_none())
-            || !destination.is_some_and(|entry| entry.expected.is_none() && entry.desired.is_some())
         {
-            return Err(conflict(&script.source));
+            Some(Reason::Evidence(
+                "script move is not a sibling rename of one Luau script",
+            ))
+        } else if !source.is_some_and(|entry| entry.expected.is_some() && entry.desired.is_none()) {
+            Some(Reason::Owner(
+                "journal entries do not retire the script source",
+            ))
+        } else if !destination
+            .is_some_and(|entry| entry.expected.is_none() && entry.desired.is_some())
+        {
+            Some(Reason::Owner(
+                "journal entries do not create the script destination",
+            ))
+        } else {
+            None
+        };
+        if let Some(reason) = invalid {
+            return Err(conflict(&script.source, reason));
         }
         for entry in &journal.entries {
             let sidecar = entry
@@ -1170,18 +1298,39 @@ fn validate_replacement_ownership(
                         })
                 })
             });
-            if authority == Some(false)
-                || (!entry.path.starts_with(root) && authority != Some(true))
-                || entry.path.parent() != script.source.parent()
-                || (entry.path != script.source && entry.path != script.destination && !sidecar)
-                || entry.path.starts_with(root.join(".rojo"))
-                || entry.path == script.project
-                || [&entry.expected, &entry.desired]
-                    .into_iter()
-                    .flatten()
-                    .any(|snapshot| !matches!(snapshot, VfsSnapshot::File { .. }))
+            let invalid = if authority == Some(false) {
+                Some(Reason::OutOfScope(
+                    "write target lacks recorded write authority",
+                ))
+            } else if !entry.path.starts_with(root) && authority != Some(true) {
+                Some(Reason::OutOfScope(
+                    "write target is outside the project root",
+                ))
+            } else if entry.path.parent() != script.source.parent() {
+                Some(Reason::OutOfScope(
+                    "write target is not beside the script source",
+                ))
+            } else if entry.path != script.source && entry.path != script.destination && !sidecar {
+                Some(Reason::OutOfScope(
+                    "write target is not the script, its destination or a sidecar",
+                ))
+            } else if entry.path.starts_with(root.join(".rojo")) {
+                Some(Reason::OutOfScope(
+                    "write target is inside private project state",
+                ))
+            } else if entry.path == script.project {
+                Some(Reason::OutOfScope("write target is the project file"))
+            } else if [&entry.expected, &entry.desired]
+                .into_iter()
+                .flatten()
+                .any(|snapshot| !matches!(snapshot, VfsSnapshot::File { .. }))
             {
-                return Err(conflict(&entry.path));
+                Some(Reason::Evidence("recorded script state is not a file"))
+            } else {
+                None
+            };
+            if let Some(reason) = invalid {
+                return Err(conflict(&entry.path, reason));
             }
         }
         if journal.ownership.is_none() {
@@ -1310,7 +1459,9 @@ pub(crate) fn validate_structural_ownership(
             // Validate the closest existing ancestor, without following a substituted link.
             let mut candidate = path.as_path();
             while fs
-                .metadata(candidate.parent().ok_or_else(|| conflict(path))?)
+                .metadata(candidate.parent().ok_or_else(|| {
+                    conflict(path, Reason::OutOfScope("path has no existing ancestor"))
+                })?)
                 .with_not_found()?
                 .is_none()
             {
@@ -1460,7 +1611,12 @@ pub(crate) fn execute_script_replacements_guarded(
     let root_expected = expected
         .get(&project.file_location)
         .and_then(Option::as_ref)
-        .ok_or_else(|| conflict(&project.file_location))?;
+        .ok_or_else(|| {
+            conflict(
+                &project.file_location,
+                Reason::Owner("expected bytes do not include the project file"),
+            )
+        })?;
     let mut project_guards: Vec<_> = expected
         .iter()
         .filter(|(path, _)| {
@@ -1515,20 +1671,20 @@ fn execute_replacement_journal(
     // Source, metadata, competing initializers, and import inputs share the same
     // byte guard as scoped writes, before publishing any destructive operation.
     for (path, contents) in expected {
-        if fs
-            .read(path)
-            .with_not_found()?
-            .as_ref()
-            .map(|bytes| bytes.as_slice())
-            != contents.as_deref()
-        {
-            return Err(conflict(path));
+        let found = fs.read(path).with_not_found()?;
+        let found = found.as_ref().map(|bytes| bytes.as_slice());
+        if found != contents.as_deref() {
+            return Err(conflict(path, Reason::bytes(contents.as_deref(), found)));
         }
     }
     validate_replacement_ownership(&mut fs, directory, &journal)?;
     for entry in &journal.entries {
-        if fs.snapshot_tree(&entry.path).with_not_found()? != entry.expected {
-            return Err(conflict(&entry.path));
+        let found = fs.snapshot_tree(&entry.path).with_not_found()?;
+        if found != entry.expected {
+            return Err(conflict(
+                &entry.path,
+                Reason::state(entry.expected.as_ref(), found.as_ref()),
+            ));
         }
     }
     publish_intent(
@@ -1558,8 +1714,8 @@ fn execute_replacement_journal(
         for (index, entry) in journal.entries.iter().enumerate() {
             if let Some(expected) = &entry.expected {
                 transfer(&mut fs, &entry.path, &stage(directory, index), expected)?;
-            } else if fs.snapshot_tree(&entry.path).with_not_found()?.is_some() {
-                return Err(conflict(&entry.path));
+            } else if let Some(found) = fs.snapshot_tree(&entry.path).with_not_found()? {
+                return Err(conflict(&entry.path, Reason::present(&found)));
             }
         }
         validate_replacement_ownership(&mut fs, directory, &journal)?;
@@ -1574,8 +1730,12 @@ fn execute_replacement_journal(
             }
         }
         for entry in &journal.entries {
-            if fs.snapshot_tree(&entry.path).with_not_found()? != entry.desired {
-                return Err(conflict(&entry.path));
+            let found = fs.snapshot_tree(&entry.path).with_not_found()?;
+            if found != entry.desired {
+                return Err(conflict(
+                    &entry.path,
+                    Reason::state(entry.desired.as_ref(), found.as_ref()),
+                ));
             }
         }
         validate_replacement_ownership(&mut fs, directory, &journal)?;
@@ -1612,13 +1772,29 @@ fn recover_replacement(
     for (index, entry) in journal.entries.iter().enumerate() {
         let backup_path = stage(directory, index);
         let backup = fs.snapshot_tree(&backup_path).with_not_found()?;
-        if backup
+        // A committed journal keeps every backup; a rolled back one has restored them.
+        let invalid = if backup
             .as_ref()
             .is_some_and(|actual| Some(actual) != entry.expected.as_ref())
-            || (committed && backup != entry.expected)
-            || (rolled_back && backup.is_some())
         {
-            return Err(conflict(&backup_path));
+            Some(Reason::state(entry.expected.as_ref(), backup.as_ref()))
+        } else if committed && backup != entry.expected {
+            Some(Reason::Marker {
+                marker: "commit",
+                expected: EntrySummary::of(entry.expected.as_ref()),
+                found: EntrySummary::of(backup.as_ref()),
+            })
+        } else if rolled_back && backup.is_some() {
+            Some(Reason::Marker {
+                marker: "rollback",
+                expected: EntrySummary::Absent,
+                found: EntrySummary::of(backup.as_ref()),
+            })
+        } else {
+            None
+        };
+        if let Some(reason) = invalid {
+            return Err(conflict(&backup_path, reason));
         }
         for prefix in ["output", "reclaimed"] {
             let path = directory.join(format!("{prefix}-{index}"));
@@ -1628,7 +1804,17 @@ fn recover_replacement(
                     .as_ref()
                     .is_some_and(|desired| output_subset(&actual, desired))
                 {
-                    return Err(conflict(&path));
+                    return Err(conflict(
+                        &path,
+                        Reason::Leftover {
+                            entry: prefix,
+                            intended: entry
+                                .desired
+                                .as_ref()
+                                .map(|desired| EntrySummary::of(Some(desired))),
+                            found: EntrySummary::of(Some(&actual)),
+                        },
+                    ));
                 }
             }
         }
@@ -1650,23 +1836,33 @@ fn recover_replacement(
             .snapshot_tree(&stage(directory, index))
             .with_not_found()?;
         let at_source = fs.snapshot_tree(&entry.path).with_not_found()?;
-        let output_present = fs
+        let output = fs
             .snapshot_tree(&directory.join(format!("output-{index}")))
-            .with_not_found()?
-            .is_some();
-        let reclaimed_present = fs
+            .with_not_found()?;
+        let reclaimed = fs
             .snapshot_tree(&directory.join(format!("reclaimed-{index}")))
-            .with_not_found()?
-            .is_some();
+            .with_not_found()?;
         if staged.is_some() || entry.expected.is_none() {
             // An installed postimage is reclaimed below, vacating the real destination.
-            if at_source.is_some()
-                && (reclaimed_present || output_present || at_source != entry.desired)
-            {
-                return Err(conflict(&entry.path));
+            if at_source.is_some() {
+                let invalid = if let Some(reclaimed) = &reclaimed {
+                    Some(Reason::leftover("reclaimed", reclaimed))
+                } else if let Some(output) = &output {
+                    Some(Reason::leftover("output", output))
+                } else if at_source != entry.desired {
+                    Some(Reason::state(entry.desired.as_ref(), at_source.as_ref()))
+                } else {
+                    None
+                };
+                if let Some(reason) = invalid {
+                    return Err(conflict(&entry.path, reason));
+                }
             }
         } else if at_source != entry.expected {
-            return Err(conflict(&entry.path));
+            return Err(conflict(
+                &entry.path,
+                Reason::state(entry.expected.as_ref(), at_source.as_ref()),
+            ));
         }
     }
     for (index, entry) in journal.entries.iter().enumerate().rev() {
@@ -1675,37 +1871,50 @@ fn recover_replacement(
         let reclaimed = directory.join(format!("reclaimed-{index}"));
         let staged = fs.snapshot_tree(&backup).with_not_found()?;
         let at_source = fs.snapshot_tree(&entry.path).with_not_found()?;
-        let output_present = fs.snapshot_tree(&output).with_not_found()?.is_some();
+        let output_state = fs.snapshot_tree(&output).with_not_found()?;
         let reclaimed_present = fs.snapshot_tree(&reclaimed).with_not_found()?.is_some();
         if (staged.is_some() || entry.expected.is_none())
             && at_source.is_some()
             && !reclaimed_present
         {
-            if output_present || at_source != entry.desired {
-                return Err(conflict(&entry.path));
+            if let Some(output) = &output_state {
+                return Err(conflict(&entry.path, Reason::leftover("output", output)));
+            }
+            if at_source != entry.desired {
+                return Err(conflict(
+                    &entry.path,
+                    Reason::state(entry.desired.as_ref(), at_source.as_ref()),
+                ));
             }
             transfer(
                 fs,
                 &entry.path,
                 &reclaimed,
-                entry
-                    .desired
-                    .as_ref()
-                    .ok_or_else(|| conflict(&entry.path))?,
+                entry.desired.as_ref().ok_or_else(|| {
+                    conflict(
+                        &entry.path,
+                        Reason::Evidence("journal has no desired state for an installed entry"),
+                    )
+                })?,
             )?;
         }
         if let Some(expected) = &entry.expected {
             if let Some(staged) = staged {
-                if &staged != expected || fs.snapshot_tree(&entry.path).with_not_found()?.is_some()
-                {
-                    return Err(conflict(&entry.path));
+                if &staged != expected {
+                    return Err(conflict(
+                        &entry.path,
+                        Reason::Staged(SnapshotMismatch::between(Some(expected), Some(&staged))),
+                    ));
+                }
+                if let Some(found) = fs.snapshot_tree(&entry.path).with_not_found()? {
+                    return Err(conflict(&entry.path, Reason::present(&found)));
                 }
                 transfer(fs, &backup, &entry.path, expected)?;
             } else {
                 require_expected(fs, &entry.path, expected)?;
             }
-        } else if fs.snapshot_tree(&entry.path).with_not_found()?.is_some() {
-            return Err(conflict(&entry.path));
+        } else if let Some(found) = fs.snapshot_tree(&entry.path).with_not_found()? {
+            return Err(conflict(&entry.path, Reason::present(&found)));
         }
     }
     persist(fs, directory, "rollback", ROLLBACK)?;
@@ -1716,11 +1925,96 @@ fn stage(journal_dir: &Path, index: usize) -> PathBuf {
     journal_dir.join(format!("stage-{index}"))
 }
 
-fn conflict(path: &Path) -> io::Error {
+/// The check behind a refusal. Every variant is payload-free: summaries carry kinds,
+/// lengths, counts and child names, never file contents or hashes of them.
+#[derive(Debug)]
+pub(crate) enum Reason {
+    /// Bytes, tree, kind or presence differ from the recorded state.
+    State(SnapshotMismatch),
+    /// The same, for the private backup of the reported path rather than the path.
+    Staged(SnapshotMismatch),
+    NotCanonical(&'static str),
+    /// A private journal entry remains where none, or only intended output, may be.
+    Leftover {
+        entry: &'static str,
+        intended: Option<EntrySummary>,
+        found: EntrySummary,
+    },
+    /// A stage entry disagrees with the journal's terminal marker.
+    Marker {
+        marker: &'static str,
+        expected: EntrySummary,
+        found: EntrySummary,
+    },
+    OutOfScope(&'static str),
+    Owner(&'static str),
+    Evidence(&'static str),
+    Package(&'static str),
+}
+
+impl Reason {
+    fn state(expected: Option<&VfsSnapshot>, found: Option<&VfsSnapshot>) -> Self {
+        Self::State(SnapshotMismatch::between(expected, found))
+    }
+
+    fn present(found: &VfsSnapshot) -> Self {
+        Self::state(None, Some(found))
+    }
+
+    fn leftover(entry: &'static str, found: &VfsSnapshot) -> Self {
+        Self::Leftover {
+            entry,
+            intended: None,
+            found: EntrySummary::of(Some(found)),
+        }
+    }
+
+    fn bytes(expected: Option<&[u8]>, found: Option<&[u8]>) -> Self {
+        Self::State(SnapshotMismatch::of_bytes(expected, found))
+    }
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::State(mismatch) => write!(f, "{mismatch}"),
+            Self::Staged(mismatch) => write!(f, "staged backup differs, {mismatch}"),
+            Self::NotCanonical(detail) => write!(f, "canonical path mismatch; {detail}"),
+            Self::Leftover {
+                entry,
+                intended: Some(intended),
+                found,
+            } => write!(
+                f,
+                "leftover {entry} entry is not part of the intended output; expected \
+                 {intended}, found {found}"
+            ),
+            Self::Leftover {
+                entry,
+                intended: None,
+                found,
+            } => write!(f, "leftover {entry} entry; expected absent, found {found}"),
+            Self::Marker {
+                marker,
+                expected,
+                found,
+            } => write!(
+                f,
+                "stage entry contradicts the {marker} marker; expected {expected}, found {found}"
+            ),
+            Self::OutOfScope(detail) => write!(f, "out of scope; {detail}"),
+            Self::Owner(detail) => write!(f, "missing or ambiguous owner; {detail}"),
+            Self::Evidence(detail) => write!(f, "inconsistent journal evidence; {detail}"),
+            Self::Package(detail) => write!(f, "package ownership mismatch; {detail}"),
+        }
+    }
+}
+
+fn conflict(path: &Path, reason: Reason) -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
         format!(
-            "Relocation state is ambiguous or edited at {}",
+            "Relocation state is ambiguous or edited at {} ({reason})",
             path.display()
         ),
     )
@@ -1737,12 +2031,8 @@ fn commit(
     // Existing sources must become vacant after staging and stay vacant until commit.
     // An editor can recreate a sidecar even when it was present during planning.
     for original in originals {
-        if fs
-            .snapshot_tree(&original.source)
-            .with_not_found()?
-            .is_some()
-        {
-            return Err(conflict(&original.source));
+        if let Some(found) = fs.snapshot_tree(&original.source).with_not_found()? {
+            return Err(conflict(&original.source, Reason::present(&found)));
         }
     }
     persist(fs, journal_dir, "commit", COMMIT)
@@ -1752,16 +2042,17 @@ fn commit(
 // still accept committed output after legitimate metadata edits made later.
 fn require_absent(fs: &VfsLock<'_>, paths: &[PathBuf]) -> io::Result<()> {
     for path in paths {
-        if fs.snapshot_tree(path).with_not_found()?.is_some() {
-            return Err(conflict(path));
+        if let Some(found) = fs.snapshot_tree(path).with_not_found()? {
+            return Err(conflict(path, Reason::present(&found)));
         }
     }
     Ok(())
 }
 
 fn require_expected(fs: &VfsLock<'_>, path: &Path, expected: &VfsSnapshot) -> io::Result<()> {
-    if &fs.snapshot_tree(path)? != expected {
-        return Err(conflict(path));
+    let found = fs.snapshot_tree(path)?;
+    if &found != expected {
+        return Err(conflict(path, Reason::state(Some(expected), Some(&found))));
     }
     Ok(())
 }
@@ -7078,6 +7369,390 @@ mod tests {
             overlapping[1].destination = plan[0].source.clone();
             assert!(execute(&fs, &directory, overlapping, Vec::new()).is_err());
             assert_eq!(fs.snapshot_tree(&plan[0].source).unwrap(), plan[0].expected);
+        }
+    }
+
+    const SECRET: &str = "SENTINEL-PAYLOAD-5e2b";
+
+    fn assert_conflict(error: &io::Error, path: &Path, reason: &str) {
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Relocation state is ambiguous or edited at {} ({reason})",
+                path.display()
+            )
+        );
+    }
+
+    // Plants `on_disk` at the move source, then asks to move it as `expected`.
+    fn move_refusal(on_disk: &VfsSnapshot, expected: VfsSnapshot) -> (io::Error, PathBuf) {
+        let (fs, _temp, root) = fixture(false);
+        let source = root.join("src/Entry");
+        materialize(&mut fs.lock(), &source, on_disk).unwrap();
+        let relocation = Relocation {
+            source: source.clone(),
+            destination: root.join("dst/Entry"),
+            expected,
+        };
+        let error = execute(&fs, &root.join("cache/tx"), vec![relocation], Vec::new()).unwrap_err();
+        assert_eq!(&fs.snapshot_tree(&source).unwrap(), on_disk);
+        (error, source)
+    }
+
+    fn tree(names: impl IntoIterator<Item = String>) -> VfsSnapshot {
+        VfsSnapshot::dir(
+            names
+                .into_iter()
+                .map(|name| (name, VfsSnapshot::file(SECRET))),
+        )
+    }
+
+    #[test]
+    fn refusal_reasons_name_byte_tree_kind_and_presence_changes() {
+        let (error, source) = move_refusal(&VfsSnapshot::file(SECRET), VfsSnapshot::file("old"));
+        assert_conflict(
+            &error,
+            &source,
+            "file bytes changed; expected file of 3 bytes, found file of 21 bytes",
+        );
+
+        let on_disk = VfsSnapshot::dir([
+            ("Kept", VfsSnapshot::file(SECRET)),
+            ("Added", VfsSnapshot::file(SECRET)),
+        ]);
+        let expected = VfsSnapshot::dir([
+            ("Kept", VfsSnapshot::file("old")),
+            ("Removed", VfsSnapshot::empty_dir()),
+        ]);
+        let (error, source) = move_refusal(&on_disk, expected);
+        assert_conflict(
+            &error,
+            &source,
+            "directory tree changed; added \"Added\"; missing \"Removed\"; changed \"Kept\"; \
+             expected directory with 1 file and 1 directory, found directory with 2 files and 0 \
+             directories",
+        );
+
+        let (error, source) = move_refusal(&VfsSnapshot::empty_dir(), VfsSnapshot::file("old"));
+        assert_conflict(
+            &error,
+            &source,
+            "entry kind changed; expected file of 3 bytes, found directory with 0 files and 0 \
+             directories",
+        );
+
+        let (fs, _temp, root) = fixture(false);
+        let taken = root.join("dst/Taken");
+        fs.write(&taken, SECRET).unwrap();
+        let error =
+            execute(&fs, &root.join("cache/tx"), Vec::new(), vec![taken.clone()]).unwrap_err();
+        assert_conflict(
+            &error,
+            &taken,
+            "unexpected entry present; expected absent, found file of 21 bytes",
+        );
+    }
+
+    #[test]
+    fn refusal_reasons_cap_child_names() {
+        let names = (0..12).map(|index| format!("Child{index:02}"));
+        let (error, source) = move_refusal(&tree(names), VfsSnapshot::empty_dir());
+        assert_conflict(
+            &error,
+            &source,
+            "directory tree changed; added \"Child00\", \"Child01\", \"Child02\", \"Child03\", \
+             \"Child04\", \"Child05\", \"Child06\", \"Child07\" and 4 more; expected directory \
+             with 0 files and 0 directories, found directory with 12 files and 0 directories",
+        );
+    }
+
+    #[test]
+    fn refusal_reasons_name_guard_scope_canonical_owner_and_evidence_checks() {
+        let (fs, _temp, directory, journal) = project_guard_fixture(false, 2);
+        let check = |script: &ScriptReplacementEvidence| {
+            validate_script_project_guards(&mut fs.lock(), &directory, &journal, script)
+                .unwrap_err()
+        };
+        let guards = &journal.script.as_ref().unwrap().project_guards;
+        let root = directory.parent().unwrap().parent().unwrap();
+
+        let mut script = project_guard_copy_script(&journal);
+        let notes = root.join("notes.txt");
+        script.project_guards.push((notes.clone(), None));
+        assert_conflict(
+            &check(&script),
+            &notes,
+            "out of scope; guard is neither a project file nor a declaration",
+        );
+
+        let mut script = project_guard_copy_script(&journal);
+        let dotted = root.join("./dotted.project.json");
+        script.project_guards.push((dotted.clone(), None));
+        assert_conflict(
+            &check(&script),
+            &dotted,
+            "canonical path mismatch; guard spelling contains a \".\" component",
+        );
+
+        let mut script = project_guard_copy_script(&journal);
+        script.project_guards.pop();
+        assert_conflict(
+            &check(&script),
+            &guards[1].0,
+            "missing or ambiguous owner; declaration has no recorded project guard",
+        );
+
+        let mut script = project_guard_copy_script(&journal);
+        script.project_guards[1].1 = Some(SECRET.into());
+        assert_conflict(
+            &check(&script),
+            &guards[1].0,
+            "inconsistent journal evidence; declaration differs from its recorded project guard",
+        );
+
+        // Migration ownership rechecks declaration bytes first, with its own refusal.
+        let mut script = project_guard_copy_script(&journal);
+        script.migration_ownership = None;
+        fs.write(&guards[0].0, SECRET).unwrap();
+        assert_conflict(
+            &check(&script),
+            &guards[0].0,
+            "file bytes changed; expected file of 13 bytes, found file of 21 bytes",
+        );
+        fs.remove_file(&guards[0].0).unwrap();
+        fs.create_dir(&guards[0].0).unwrap();
+        assert_conflict(
+            &check(&script),
+            &guards[0].0,
+            "entry kind changed; expected file, found directory",
+        );
+    }
+
+    const DOCUMENT_BEFORE: &[u8] = br#"{"name":"Test","tree":{"$className":"Folder"}}"#;
+    const DOCUMENT_AFTER: &[u8] =
+        br#"{"name":"Test","nativeDocumentMetadata":[],"tree":{"$className":"Folder"}}"#;
+
+    // A committed one-entry document journal, so each test can plant one inconsistency.
+    fn document_journal() -> (Vfs, tempfile::TempDir, PathBuf, PathBuf) {
+        let (fs, temp, root) = fixture(false);
+        fs.create_dir_all(root.join(".rojo/relocations")).unwrap();
+        let project = root.join("test.project.json");
+        fs.write(&project, DOCUMENT_BEFORE).unwrap();
+        let directory = root.join(".rojo/relocations/document");
+        execute_document_replacements(
+            &fs,
+            &directory,
+            &project,
+            vec![Replacement {
+                path: project.clone(),
+                expected: Some(VfsSnapshot::file(DOCUMENT_BEFORE)),
+                desired: Some(VfsSnapshot::file(DOCUMENT_AFTER)),
+            }],
+        )
+        .unwrap();
+        (fs, temp, root, directory)
+    }
+
+    fn edit_intent(fs: &Vfs, directory: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+        let intent = directory.join("intent.json");
+        let mut journal: serde_json::Value =
+            serde_json::from_slice(&fs.read(&intent).unwrap()).unwrap();
+        edit(&mut journal);
+        fs.write(&intent, serde_json::to_vec(&journal).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn refusal_reasons_name_document_scope_owner_and_evidence_checks() {
+        type Edit = fn(&Path, &mut serde_json::Value) -> PathBuf;
+        let cases: [(Edit, &str); 5] = [
+            (
+                |root, journal| {
+                    let path = root.parent().unwrap().join("outside.project.json");
+                    journal["document_project"] = serde_json::to_value(&path).unwrap();
+                    path
+                },
+                "out of scope; project file is not at the project root",
+            ),
+            (
+                |root, journal| {
+                    let path = root.join("state.json");
+                    journal["document_project"] = serde_json::to_value(&path).unwrap();
+                    path
+                },
+                "out of scope; recorded project is not a project file",
+            ),
+            (
+                |root, journal| {
+                    let path = root.join("other.project.json");
+                    journal["document_project"] = serde_json::to_value(&path).unwrap();
+                    path
+                },
+                "missing or ambiguous owner; journal entries do not include the project file",
+            ),
+            (
+                |root, journal| {
+                    let path = root.join(".git/HEAD");
+                    let entry = Replacement {
+                        path: path.clone(),
+                        expected: None,
+                        desired: Some(VfsSnapshot::file(SECRET)),
+                    };
+                    journal["entries"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::to_value(entry).unwrap());
+                    path
+                },
+                "out of scope; write target is inside private project state",
+            ),
+            (
+                |root, journal| {
+                    journal["entries"][0]["expected"] =
+                        serde_json::to_value(VfsSnapshot::file(SECRET)).unwrap();
+                    root.join("test.project.json")
+                },
+                "inconsistent journal evidence; recorded project state is not a valid project",
+            ),
+        ];
+        for (edit, reason) in cases {
+            let (fs, _temp, root, directory) = document_journal();
+            fs.remove_file(directory.join("commit")).unwrap();
+            let mut path = PathBuf::new();
+            edit_intent(&fs, &directory, |journal| path = edit(&root, journal));
+            assert_conflict(&recover(&fs, &directory).unwrap_err(), &path, reason);
+        }
+    }
+
+    #[test]
+    fn refusal_reasons_name_leftover_and_marker_contradictions() {
+        let (fs, _temp, _root, directory) = document_journal();
+        let output = directory.join("output-0");
+        fs.write(&output, SECRET).unwrap();
+        assert_conflict(
+            &recover(&fs, &directory).unwrap_err(),
+            &output,
+            &format!(
+                "leftover output entry is not part of the intended output; expected file of {} \
+                 bytes, found file of 21 bytes",
+                DOCUMENT_AFTER.len()
+            ),
+        );
+
+        let (fs, _temp, _root, directory) = document_journal();
+        fs.remove_file(stage(&directory, 0)).unwrap();
+        assert_conflict(
+            &recover(&fs, &directory).unwrap_err(),
+            &stage(&directory, 0),
+            &format!(
+                "stage entry contradicts the commit marker; expected file of {} bytes, found \
+                 absent",
+                DOCUMENT_BEFORE.len()
+            ),
+        );
+
+        let (fs, _temp, _root, directory) = document_journal();
+        fs.remove_file(directory.join("commit")).unwrap();
+        fs.write(directory.join("rollback"), ROLLBACK).unwrap();
+        assert_conflict(
+            &recover(&fs, &directory).unwrap_err(),
+            &stage(&directory, 0),
+            &format!(
+                "stage entry contradicts the rollback marker; expected absent, found file of {} \
+                 bytes",
+                DOCUMENT_BEFORE.len()
+            ),
+        );
+
+        // Promotion recovery reports a second output endpoint the same way.
+        let (fs, _temp, root) = fixture(false);
+        fs.write(root.join("src/Before.luau"), "before").unwrap();
+        let destination = root.join("dst/After");
+        let directory = root.join("cache/tx");
+        let promotion = Promotion {
+            destination: destination.clone(),
+            originals: vec![Relocation {
+                source: root.join("src/Before.luau"),
+                destination: destination.join("init.luau"),
+                expected: VfsSnapshot::file("before"),
+            }],
+        };
+        execute_promotion(&fs, &directory, promotion, Vec::new()).unwrap();
+        fs.remove_file(directory.join("commit")).unwrap();
+        fs.create_dir(directory.join("reclaimed")).unwrap();
+        fs.write(directory.join("reclaimed/init.luau"), SECRET)
+            .unwrap();
+        fs.write(directory.join("reclaimed/extra.luau"), SECRET)
+            .unwrap();
+        assert_conflict(
+            &recover(&fs, &directory).unwrap_err(),
+            &directory.join("reclaimed"),
+            "leftover reclaimed entry is not part of the intended output; expected directory \
+             with 1 file and 0 directories, found directory with 2 files and 0 directories",
+        );
+    }
+
+    #[test]
+    fn refusal_reasons_name_package_and_staged_backup_checks() {
+        let path = Path::new("/project");
+        assert_conflict(
+            &conflict(
+                path,
+                Reason::Package("recorded package root differs from the project root"),
+            ),
+            path,
+            "package ownership mismatch; recorded package root differs from the project root",
+        );
+        let staged = Reason::Staged(SnapshotMismatch::between(
+            Some(&VfsSnapshot::file("old")),
+            Some(&VfsSnapshot::file(SECRET)),
+        ));
+        assert_conflict(
+            &conflict(path, staged),
+            path,
+            "staged backup differs, file bytes changed; expected file of 3 bytes, found file of \
+             21 bytes",
+        );
+    }
+
+    #[test]
+    fn refusal_reasons_never_disclose_planted_payloads() {
+        let mut messages = vec![
+            move_refusal(&VfsSnapshot::file(SECRET), VfsSnapshot::file("old"))
+                .0
+                .to_string(),
+            move_refusal(
+                &tree((0..3).map(|index| index.to_string())),
+                tree((0..2).map(|index| index.to_string())),
+            )
+            .0
+            .to_string(),
+        ];
+        let (fs, _temp, _root, directory) = document_journal();
+        fs.write(directory.join("output-0"), SECRET).unwrap();
+        messages.push(recover(&fs, &directory).unwrap_err().to_string());
+        let (fs, _temp, root, directory) = document_journal();
+        fs.remove_file(directory.join("commit")).unwrap();
+        edit_intent(&fs, &directory, |journal| {
+            journal["entries"][0]["expected"] =
+                serde_json::to_value(VfsSnapshot::file(SECRET)).unwrap();
+        });
+        messages.push(recover(&fs, &directory).unwrap_err().to_string());
+        fs.write(root.join("test.project.json"), SECRET).unwrap();
+        messages.push(
+            require_expected(
+                &fs.lock(),
+                &root.join("test.project.json"),
+                &VfsSnapshot::file(DOCUMENT_AFTER),
+            )
+            .unwrap_err()
+            .to_string(),
+        );
+        for message in &messages {
+            assert!(message.contains("Relocation state is ambiguous or edited at"));
+            assert!(!message.contains(SECRET), "{message}");
+            assert!(!message.contains("SENTINEL"), "{message}");
         }
     }
 }

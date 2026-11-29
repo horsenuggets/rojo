@@ -201,9 +201,13 @@ impl FsSnapshot {
         {
             let path = base.join(path);
             if !entries.iter().any(|entry| path.starts_with(&entry.path)) {
-                return Err(io::Error::other(
-                    "Document write set changed after preimage capture",
-                ));
+                return Err(io::Error::other(format!(
+                    "Document write set changed after preimage capture ({} at {})",
+                    super::relocation_transaction::Reason::OutOfScope(
+                        "write target is outside every captured preimage"
+                    ),
+                    path.display()
+                )));
             }
         }
         let staged = Vfs::new(memory);
@@ -286,14 +290,10 @@ impl FsSnapshot {
 
     fn check_packages(&self, vfs: &Vfs) -> io::Result<()> {
         for (path, expected) in &self.package_expected {
-            if vfs
-                .read(path)
-                .with_not_found()?
-                .as_ref()
-                .map(|bytes| bytes.as_slice())
-                != expected.as_deref()
-            {
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, format!("Package source changed before persistence at {}. Both edits were preserved", path.display())));
+            let found = vfs.read(path).with_not_found()?;
+            let found = found.as_ref().map(|bytes| bytes.as_slice());
+            if found != expected.as_deref() {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, format!("Package source changed before persistence at {} ({}). Both edits were preserved", path.display(), memofs::SnapshotMismatch::of_bytes(expected.as_deref(), found))));
             }
         }
         if let Some(previous) = &self.package_sources {
@@ -516,10 +516,15 @@ impl FsSnapshot {
                 ));
             }
             let current = lock.read(path).with_not_found()?;
-            if current.as_ref().map(|bytes| bytes.as_slice()) != edit.expected.as_deref() {
+            let current = current.as_ref().map(|bytes| bytes.as_slice());
+            if current != edit.expected.as_deref() {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "LFS attributes changed before persistence",
+                    format!(
+                        "LFS attributes changed before persistence at {} ({})",
+                        path.display(),
+                        memofs::SnapshotMismatch::of_bytes(edit.expected.as_deref(), current)
+                    ),
                 ));
             }
         }
@@ -787,10 +792,12 @@ impl FsSnapshot {
         }
         for (path, previous) in expected {
             let current = lock.read(path).with_not_found()?;
-            if current.as_ref().map(|bytes| bytes.as_slice()) != previous.as_deref() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Filesystem changed before persistence",
+            let current = current.as_ref().map(|bytes| bytes.as_slice());
+            if current != previous.as_deref() {
+                return Err(memofs::persistence_changed(
+                    path,
+                    previous.as_deref(),
+                    current,
                 ));
             }
         }
@@ -840,10 +847,12 @@ impl FsSnapshot {
         }
         for (path, previous) in expected {
             let current = lock.read(path).with_not_found()?;
-            if current.as_ref().map(|bytes| bytes.as_slice()) != previous.as_deref() {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "Filesystem changed before persistence",
+            let current = current.as_ref().map(|bytes| bytes.as_slice());
+            if current != previous.as_deref() {
+                return Err(memofs::persistence_changed(
+                    path,
+                    previous.as_deref(),
+                    current,
                 ));
             }
         }
@@ -1779,5 +1788,95 @@ mod tests {
             .unwrap();
         assert_eq!(&**vfs.read("/project/a").unwrap(), b"new a");
         assert_eq!(&**vfs.read("/project/b").unwrap(), b"old b");
+    }
+
+    const SECRET: &str = "SENTINEL-PAYLOAD-91c4";
+
+    #[test]
+    fn persistence_refusals_name_the_byte_change_without_payloads() {
+        for writer in 0..2 {
+            let vfs = shared_vfs();
+            let expected = HashMap::from([(
+                PathBuf::from("/project/Terrain.rbxm"),
+                Some(b"old".to_vec()),
+            )]);
+            vfs.write("/project/Terrain.rbxm", SECRET).unwrap();
+            let snapshot = FsSnapshot::new().with_added_file("Terrain.rbxm", b"new".to_vec());
+            let error = match writer {
+                0 => snapshot.write_single_file_to_vfs("/project", &vfs, &expected),
+                _ => snapshot.write_model_file_to_vfs(
+                    "/project",
+                    &vfs,
+                    &expected,
+                    Path::new("/project/Terrain.rbxm"),
+                ),
+            }
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Filesystem changed before persistence at {} (file bytes changed; expected \
+                     file of 3 bytes, found file of 21 bytes)",
+                    Path::new("/project/Terrain.rbxm").display()
+                )
+            );
+            assert!(!error.to_string().contains(SECRET));
+        }
+    }
+
+    #[test]
+    fn stale_lfs_attributes_name_the_unexpected_file() {
+        let vfs = shared_vfs();
+        vfs.write("/project/.gitattributes", SECRET).unwrap();
+        let expected = HashMap::from([(
+            PathBuf::from("/project/Terrain.rbxm"),
+            Some(b"old".to_vec()),
+        )]);
+        let error = shared_snapshot("Terrain.rbxm", None)
+            .write_single_file_to_vfs("/project", &vfs, &expected)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "LFS attributes changed before persistence at {} (unexpected entry present; \
+                 expected absent, found file of 21 bytes)",
+                Path::new("/project/.gitattributes").display()
+            )
+        );
+    }
+
+    #[test]
+    fn document_write_set_refusal_names_the_uncaptured_target() {
+        let vfs = Vfs::new(InMemoryFs::new());
+        vfs.set_watch_enabled(false);
+        vfs.create_dir_all("/project").unwrap();
+        vfs.write(
+            "/project/default.project.json",
+            br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        vfs.begin_observation().unwrap();
+        let project = crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+        vfs.read_dir("/project")
+            .unwrap()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap();
+        let baseline = vfs.finish_observation().unwrap();
+        let mut snapshot = FsSnapshot::new();
+        snapshot.guard_document(&project, &baseline).unwrap();
+        snapshot.add_file("/project/Late.luau", SECRET.as_bytes().to_vec());
+        let error = snapshot.write_to_vfs("/project", &vfs).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Document write set changed after preimage capture (out of scope; write target \
+                 is outside every captured preimage at {})",
+                Path::new("/project/Late.luau").display()
+            )
+        );
+        assert!(vfs.read("/project/Late.luau").is_err());
     }
 }

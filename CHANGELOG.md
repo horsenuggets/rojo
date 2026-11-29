@@ -41,6 +41,11 @@ Making a new release? Simply add the new header with the version and date undern
   folder refuse while planning, before the confirmation prompt.
 * Identified refused Studio-upload chunks by escaped tag, exact tag bytes, chunk index,
   and decoded length without disclosing payloads or weakening preservation checks.
+* Made relocation, filesystem observation and persistence refusals name the check that
+  failed, such as changed bytes, added or missing children, wrong kinds, leftover journal
+  entries, contradicting markers or missing evidence. Reasons summarize only entry kinds,
+  byte lengths, counts and child names, never contents or hashes, and refusals still occur
+  in exactly the same cases.
 
 ## `7.7.1-horse.2.16`
 

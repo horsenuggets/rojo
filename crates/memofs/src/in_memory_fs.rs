@@ -229,7 +229,9 @@ impl VfsBackend for InMemoryFs {
         }
         let snapshot = inner.snapshot_tree(source)?;
         if &snapshot != expected {
-            return Err(crate::relocation::changed());
+            return Err(crate::relocation::changed(
+                crate::SnapshotMismatch::between(Some(expected), Some(&snapshot)),
+            ));
         }
         // The shared mutex covers validation, exclusion and the entire subtree move.
         inner.remove(source.to_owned());
@@ -268,7 +270,9 @@ impl VfsBackend for InMemoryFs {
             None => None,
         };
         if contents != expected {
-            return Err(crate::relocation::changed());
+            return Err(crate::relocation::changed(
+                crate::SnapshotMismatch::of_bytes(expected, contents),
+            ));
         }
         inner.load_snapshot(path.to_owned(), VfsSnapshot::file(data.to_owned()))
     }
