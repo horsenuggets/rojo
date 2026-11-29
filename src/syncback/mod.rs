@@ -6,6 +6,7 @@ mod hash;
 mod inline;
 pub(crate) mod lfs;
 mod model_trees;
+pub(crate) mod plan;
 pub(crate) mod promotion;
 mod property_filter;
 mod ref_properties;

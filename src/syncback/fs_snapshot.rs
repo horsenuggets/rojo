@@ -56,6 +56,24 @@ impl DocumentGuard {
     }
 }
 
+/// A guarded document write staged in memory, with every replacement's desired tree.
+struct PreparedDocument<'a> {
+    guard: &'a DocumentGuard,
+    entries: Vec<super::relocation_transaction::Replacement>,
+}
+
+/// What a guarded document write would replace, for previews that must not write.
+pub(crate) struct DocumentPreview {
+    /// The canonical project folder.
+    pub root: PathBuf,
+    /// The selected project file.
+    pub project: PathBuf,
+    /// Each disjoint replacement root with its observed preimage and desired tree.
+    pub entries: Vec<super::relocation_transaction::Replacement>,
+    /// Each shared attributes file the write establishes, with its new byte length.
+    pub shared_edits: Vec<(PathBuf, usize)>,
+}
+
 impl FsSnapshot {
     pub(crate) fn guard_document(
         &mut self,
@@ -164,13 +182,17 @@ impl FsSnapshot {
         Ok(())
     }
 
-    fn write_document_batch(&self, base: &Path, vfs: &Vfs) -> io::Result<bool> {
-        use super::{
-            relocation::execute_document_replacements, relocation_transaction::Replacement,
-        };
+    /// Stages a guarded document write in memory and makes every check a real write
+    /// makes before taking the transaction lock. Returns `None` for other writes.
+    fn prepare_document_batch(
+        &self,
+        base: &Path,
+        vfs: &Vfs,
+    ) -> io::Result<Option<PreparedDocument<'_>>> {
+        use super::relocation_transaction::Replacement;
         use memofs::{InMemoryFs, VfsSnapshot};
         let Some(guard) = &self.document_guard else {
-            return Ok(false);
+            return Ok(None);
         };
         if vfs.canonicalize(base)? != guard.root {
             return Err(io::Error::other(
@@ -223,11 +245,19 @@ impl FsSnapshot {
         self.check_packages(vfs)?;
         guard.check_project(vfs)?;
         guard.baseline.validate(vfs)?;
+        Ok(Some(PreparedDocument { guard, entries }))
+    }
+
+    fn write_document_batch(&self, base: &Path, vfs: &Vfs) -> io::Result<bool> {
+        let Some(PreparedDocument { guard, entries }) = self.prepare_document_batch(base, vfs)?
+        else {
+            return Ok(false);
+        };
         if entries.iter().all(|entry| entry.expected == entry.desired) {
             return Ok(true);
         }
-        let cache = base.join(".rojo/relocations");
-        execute_document_replacements(
+        let cache = guard.root.join(".rojo/relocations");
+        super::relocation::execute_document_replacements(
             vfs,
             &cache.join(uuid::Uuid::new_v4().to_string()),
             &guard.project,
@@ -235,6 +265,33 @@ impl FsSnapshot {
             &guard.baseline,
         )?;
         Ok(true)
+    }
+
+    /// Runs the same staging and checks as [`Self::write_to_vfs`] for a guarded
+    /// document, up to the transaction, and returns what it would replace instead of
+    /// writing. Checks made under the transaction lock can still refuse a real write.
+    pub(crate) fn preview_document_write(
+        &self,
+        base: &Path,
+        vfs: &Vfs,
+    ) -> io::Result<DocumentPreview> {
+        self.check_packages(vfs)?;
+        let Some(PreparedDocument { guard, entries }) = self.prepare_document_batch(base, vfs)?
+        else {
+            return Err(io::Error::other(
+                "Only guarded document syncback can be planned",
+            ));
+        };
+        Ok(DocumentPreview {
+            root: guard.root.clone(),
+            project: guard.project.clone(),
+            entries,
+            shared_edits: self
+                .shared_edits
+                .iter()
+                .map(|(path, edit)| (guard.root.join(path), edit.contents.len()))
+                .collect(),
+        })
     }
 
     /// Filter all operation kinds together, before any persistence. A protected
@@ -1131,6 +1188,90 @@ mod tests {
             );
             assert!(vfs.metadata("/project/Twin/stale").is_err());
         }
+    }
+
+    /// The preview shares the write's staging, so its desired trees are exactly what
+    /// the write then leaves, and a stale baseline refuses both the same way.
+    #[test]
+    fn document_previews_match_the_write_and_share_its_refusals() {
+        for stale in [false, true] {
+            let vfs = Vfs::new(InMemoryFs::new());
+            vfs.set_watch_enabled(false);
+            vfs.create_dir_all("/project/Twin").unwrap();
+            vfs.write(
+                "/project/default.project.json",
+                br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+            )
+            .unwrap();
+            vfs.write("/project/Twin/stale", b"stale").unwrap();
+            vfs.begin_observation().unwrap();
+            let project =
+                crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+            vfs.read_dir("/project")
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.read_dir("/project/Twin")
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            vfs.read("/project/Twin/stale").unwrap();
+            let baseline = vfs
+                .finish_observation()
+                .unwrap()
+                .excluding_validation_subtree(PathBuf::from("/project/.rojo"));
+            let mut snapshot = FsSnapshot::new()
+                .with_added_dir("/project/Twin")
+                .with_added_file("/project/Twin/new", b"incoming".to_vec())
+                .with_added_file("/project/Added.luau", b"added".to_vec());
+            snapshot.remove_dir("/project/Twin");
+            snapshot.guard_document(&project, &baseline).unwrap();
+            if stale {
+                vfs.write("/project/Twin/stale", b"edited").unwrap();
+            }
+            let before = vfs.lock().snapshot_tree(Path::new("/project")).unwrap();
+            let preview = snapshot.preview_document_write(Path::new("/project"), &vfs);
+            assert_eq!(
+                vfs.lock().snapshot_tree(Path::new("/project")).unwrap(),
+                before
+            );
+            let written = snapshot.write_to_vfs("/project", &vfs);
+            if stale {
+                let (preview, written) = (preview.err().unwrap(), written.unwrap_err());
+                assert_eq!(preview.kind(), written.kind());
+                assert_eq!(preview.to_string(), written.to_string());
+                assert_eq!(
+                    vfs.lock().snapshot_tree(Path::new("/project")).unwrap(),
+                    before
+                );
+                continue;
+            }
+            written.unwrap();
+            let preview = preview.unwrap();
+            assert_eq!(preview.root, Path::new("/project"));
+            assert_eq!(preview.project, Path::new("/project/default.project.json"));
+            assert!(preview
+                .entries
+                .iter()
+                .any(|entry| entry.expected != entry.desired));
+            for entry in &preview.entries {
+                assert_eq!(
+                    vfs.lock()
+                        .snapshot_tree(&entry.path)
+                        .with_not_found()
+                        .unwrap(),
+                    entry.desired,
+                    "{}",
+                    entry.path.display()
+                );
+            }
+        }
+        let unguarded = FsSnapshot::new().with_added_file("/project/a", b"a".to_vec());
+        let vfs = shared_vfs();
+        assert!(unguarded
+            .preview_document_write(Path::new("/project"), &vfs)
+            .is_err());
+        assert!(vfs.read("/project/a").is_err());
     }
 
     #[test]

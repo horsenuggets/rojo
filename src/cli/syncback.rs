@@ -18,12 +18,16 @@ use crate::{
     serve_session::ServeSession,
     syncback::{
         from_studio::{inherit_service_properties, studio_services},
+        plan::SyncbackPlan,
         syncback_document, FsSnapshot,
     },
     web::studio_syncback,
 };
 
 use super::{resolve_path, serve::resolve_bind_address, GlobalOptions};
+
+mod plan_output;
+use plan_output::PlanOutput;
 
 const UNKNOWN_INPUT_KIND_ERR: &str = "Could not detect what kind of file was inputted. \
                                        Expected input file to end in .rbxl, .rbxlx, .rbxm, or .rbxmx.";
@@ -71,6 +75,15 @@ pub struct SyncbackCommand {
     #[clap(long)]
     pub dry_run: bool,
 
+    /// If provided, runs the same planning and refusal checks as a real syncback,
+    /// writes a JSON plan of the paths it would add, remove and replace to FILE, and
+    /// changes nothing else. FILE must be outside the project. Checks taken under the
+    /// transaction lock can still refuse a later real syncback, and the plan is stale
+    /// once the filesystem changes. Pending recovery state in `.rojo` is refused
+    /// instead of recovered.
+    #[clap(long, value_name = "FILE", conflicts_with = "dry-run")]
+    pub plan: Option<PathBuf>,
+
     /// If provided, the prompt for writing to the file system is skipped.
     #[clap(long, short = 'y')]
     pub non_interactive: bool,
@@ -84,11 +97,21 @@ impl SyncbackCommand {
         vfs.set_watch_enabled(false);
 
         let project_start_timer = Instant::now();
-        let session_old = ServeSession::new_for_document(vfs, path_old.clone())?;
+        let session_old = if self.plan.is_some() {
+            ServeSession::new_for_document_plan(vfs, path_old.clone())?
+        } else {
+            ServeSession::new_for_document(vfs, path_old.clone())?
+        };
         log::debug!(
             "Finished opening project in {:0.02}s",
             project_start_timer.elapsed().as_secs_f32()
         );
+        // Refuse before waiting on Studio, which can take a while.
+        let plan_output = self
+            .plan
+            .as_deref()
+            .map(|path| PlanOutput::acquire(path, session_old.root_project().folder_location()))
+            .transpose()?;
 
         let dom_start_timer = Instant::now();
         let dom_new = match &self.input {
@@ -141,7 +164,15 @@ impl SyncbackCommand {
             list_files(&snapshot, global.color.into(), base_path)?;
         }
 
-        if !self.dry_run {
+        if let Some(output) = &plan_output {
+            let preview = snapshot.preview_document_write(base_path, session_old.vfs())?;
+            let plan = SyncbackPlan::new(&preview)?;
+            output.write(&plan.to_json()?)?;
+            eprintln!(
+                "Wrote the syncback plan to \"{}\" without changing the project.",
+                output.path().display()
+            );
+        } else if !self.dry_run {
             if !self.non_interactive {
                 eprintln!(
                     "Would write {} files/folders and remove {} files/folders.",
@@ -320,6 +351,72 @@ fn process_model_dom(mut dom: WeakDom) -> anyhow::Result<WeakDom> {
         than one Instance at the Root!"
         );
     }
+}
+
+#[test]
+fn plan_conflicts_with_dry_run_but_accepts_non_interactive() {
+    let parse = |extra: &[&str]| {
+        SyncbackCommand::try_parse_from(
+            ["syncback", "--input", "place.rbxl", "--plan", "plan.json"]
+                .iter()
+                .chain(extra),
+        )
+    };
+    assert!(parse(&["--dry-run"]).is_err());
+    let command = parse(&["--non-interactive"]).unwrap();
+    assert_eq!(command.plan.as_deref(), Some(Path::new("plan.json")));
+    assert!(command.non_interactive && !command.dry_run);
+    assert!(
+        SyncbackCommand::try_parse_from(["syncback", "--input", "place.rbxl", "--dry-run"])
+            .unwrap()
+            .plan
+            .is_none()
+    );
+}
+
+#[test]
+fn plan_output_paths_inside_the_project_are_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = fs_err::canonicalize(directory.path()).unwrap();
+    let root = base.join("project");
+    fs_err::create_dir_all(root.join("src")).unwrap();
+    fs_err::write(root.join("existing.json"), "").unwrap();
+    fs_err::create_dir_all(base.join("outside")).unwrap();
+    for inside in [
+        root.join("plan.json"),
+        root.join("existing.json"),
+        root.join("src/plan.json"),
+        base.join("outside/../project/plan.json"),
+    ] {
+        let error = PlanOutput::acquire(&inside, &root)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("inside the project folder"), "{error}");
+    }
+    assert!(PlanOutput::acquire(&base, &root).is_err());
+    assert_eq!(
+        PlanOutput::acquire(&base.join("plan.json"), &root)
+            .unwrap()
+            .path(),
+        base.join("plan.json")
+    );
+    assert!(PlanOutput::acquire(&base.join("missing/plan.json"), &root).is_err());
+    #[cfg(unix)]
+    {
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        assert!(PlanOutput::acquire(&link.join("plan.json"), &root).is_err());
+        let dangling = base.join("dangling.json");
+        std::os::unix::fs::symlink(root.join("absent.json"), &dangling).unwrap();
+        let error = PlanOutput::acquire(&dangling, &root)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("dangling symbolic link"), "{error}");
+    }
+    // Refusals never create the plan file.
+    assert!(!root.join("plan.json").exists());
 }
 
 #[test]

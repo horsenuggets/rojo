@@ -125,6 +125,36 @@ pub struct ServeSession {
     export_jobs: Arc<crate::web::export::ExportJobs>,
 }
 
+/// What a session does with state an interrupted transaction left in `.rojo`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupRecovery {
+    /// Recover before reading the project, which can write to it.
+    Recover,
+    /// Refuse to start while anything is pending, so starting never writes.
+    RefusePending,
+}
+
+fn refuse_pending_recovery(vfs: &Vfs, project: &Project) -> io::Result<()> {
+    let pending = crate::syncback::relocation::pending_recovery(vfs, project)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let root = project.folder_location();
+    let directories: Vec<_> = pending
+        .iter()
+        .map(|path| {
+            format!(
+                "\"{}\"",
+                crate::path_serializer::display_absolute(path.strip_prefix(root).unwrap_or(path))
+            )
+        })
+        .collect();
+    Err(io::Error::other(format!(
+        "Refused to plan because an interrupted syncback left recovery state in {}. Planning never recovers, since recovery writes to the project. Run Rojo+ once without \"--plan\" to recover, then plan again",
+        directories.join(", ")
+    )))
+}
+
 // Validate relayout witnesses before either recovery pass mutates sources. Legacy
 // records remain conservative; paths alone cannot prove historical package ownership.
 fn preflight_startup_recovery(
@@ -257,7 +287,23 @@ impl ServeSession {
         vfs: Vfs,
         start_path: P,
     ) -> Result<Self, ServeSessionError> {
-        Self::new_with_options(vfs, start_path, None, None, true)
+        Self::new_with_options(vfs, start_path, None, None, true, StartupRecovery::Recover)
+    }
+
+    /// Like [`Self::new_for_document`], but refuses to start while recovery is pending
+    /// instead of recovering, since recovery writes to the project.
+    pub(crate) fn new_for_document_plan<P: AsRef<Path>>(
+        vfs: Vfs,
+        start_path: P,
+    ) -> Result<Self, ServeSessionError> {
+        Self::new_with_options(
+            vfs,
+            start_path,
+            None,
+            None,
+            true,
+            StartupRecovery::RefusePending,
+        )
     }
 
     pub(crate) fn document_baseline(&self) -> &memofs::VfsObservation {
@@ -272,7 +318,14 @@ impl ServeSession {
         pool: Option<Arc<rayon::ThreadPool>>,
         sync_direction: Option<SyncDirection>,
     ) -> Result<Self, ServeSessionError> {
-        Self::new_with_options(vfs, start_path, pool, sync_direction, false)
+        Self::new_with_options(
+            vfs,
+            start_path,
+            pool,
+            sync_direction,
+            false,
+            StartupRecovery::Recover,
+        )
     }
 
     fn new_with_options<P: AsRef<Path>>(
@@ -281,6 +334,7 @@ impl ServeSession {
         pool: Option<Arc<rayon::ThreadPool>>,
         sync_direction: Option<SyncDirection>,
         observe_document: bool,
+        recovery: StartupRecovery,
     ) -> Result<Self, ServeSessionError> {
         let start_time = Instant::now();
         let requested_path = start_path.as_ref();
@@ -305,9 +359,16 @@ impl ServeSession {
         // missing or stale provenance never grants rollback ownership.
         let package_sources =
             crate::package_sources::PackageSources::load(&vfs, root_project.folder_location())?;
-        preflight_startup_recovery(&vfs, &root_project, package_sources.as_ref())?;
-        crate::syncback::relocation::recover_relocations(&vfs, &root_project)?;
-        crate::syncback::relocation::recover_relayouts(&vfs, &root_project)?;
+        match recovery {
+            StartupRecovery::Recover => {
+                preflight_startup_recovery(&vfs, &root_project, package_sources.as_ref())?;
+                crate::syncback::relocation::recover_relocations(&vfs, &root_project)?;
+                crate::syncback::relocation::recover_relayouts(&vfs, &root_project)?;
+            }
+            StartupRecovery::RefusePending => {
+                refuse_pending_recovery(&vfs, &root_project)?;
+            }
+        }
         // Capture the exact reads used by the authoritative tree, after recovery.
         if observe_document {
             vfs.begin_observation()?;
