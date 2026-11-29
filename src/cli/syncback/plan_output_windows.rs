@@ -2,7 +2,7 @@ use std::{
     ffi::OsStr,
     fs::{File, OpenOptions},
     io::{self, Write},
-    mem::zeroed,
+    mem::{offset_of, size_of, zeroed},
     os::windows::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -11,10 +11,15 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use windows_sys::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+use windows_sys::Win32::{
+    Foundation::GENERIC_WRITE,
+    Storage::FileSystem::{
+        FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, GetFileType,
+        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+    },
 };
 
 pub(super) struct Directory {
@@ -43,6 +48,104 @@ fn information(file: &File, directory: bool) -> anyhow::Result<BY_HANDLE_FILE_IN
     Ok(info)
 }
 
+fn open_directory(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        // Metadata-only access does not participate in Windows share checking.
+        .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+struct StagedPlan {
+    file: File,
+    published: bool,
+}
+
+impl StagedPlan {
+    fn create(parent: &Path) -> io::Result<Self> {
+        loop {
+            let path = parent.join(format!(".rojo-plan-{}", uuid::Uuid::new_v4()));
+            match OpenOptions::new()
+                .write(true)
+                .access_mode(DELETE | GENERIC_WRITE | FILE_READ_ATTRIBUTES)
+                // Neither the name nor the contents may be replaced while publishing.
+                .share_mode(FILE_SHARE_READ)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(file) => {
+                    return Ok(Self {
+                        file,
+                        published: false,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn publish(&mut self, path: &Path) -> anyhow::Result<()> {
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let name_bytes = (name.len() - 1) * size_of::<u16>();
+        let buffer_size = (offset_of!(FILE_RENAME_INFO, FileName) + name.len() * size_of::<u16>())
+            .max(size_of::<FILE_RENAME_INFO>());
+        let buffer_size_u32 = u32::try_from(buffer_size)?;
+        // usize storage provides the handle alignment required by FILE_RENAME_INFO,
+        // including space for its variable-length UTF-16 tail and struct padding.
+        let mut buffer = vec![0usize; buffer_size.div_ceil(size_of::<usize>())];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        // SAFETY: The zeroed buffer is aligned and large enough for the SDK layout and
+        // the complete filename. Both owned handles remain alive throughout the call.
+        unsafe {
+            (*info).Anonymous.ReplaceIfExists = true;
+            (*info).RootDirectory = std::ptr::null_mut();
+            (*info).FileNameLength = u32::try_from(name_bytes)?;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+                name.len(),
+            );
+            if SetFileInformationByHandle(
+                self.file.as_raw_handle(),
+                FileRenameInfo,
+                info.cast(),
+                buffer_size_u32,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedPlan {
+    fn drop(&mut self) {
+        if !self.published {
+            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: The owned DELETE-capable handle and fixed-size input remain valid.
+            // Never clean up or change attributes through a potentially substituted name.
+            if unsafe {
+                SetFileInformationByHandle(
+                    self.file.as_raw_handle(),
+                    FileDispositionInfo,
+                    std::ptr::from_ref(&info).cast(),
+                    size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            } == 0
+            {
+                log::warn!(
+                    "Could not remove the staged plan file. {}",
+                    io::Error::last_os_error()
+                );
+            }
+        }
+    }
+}
+
 impl Directory {
     pub(super) fn open(path: &Path) -> anyhow::Result<Self> {
         let mut directory = Self {
@@ -53,11 +156,7 @@ impl Directory {
         // subsequently be redirected by renaming any ancestor or replacing it with a
         // junction. Opening only the final parent would not protect its ancestors.
         for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
-            let file = OpenOptions::new()
-                .access_mode(0)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(ancestor)?;
+            let file = open_directory(ancestor)?;
             information(&file, true)?;
             directory.ancestors.push(file);
         }
@@ -66,8 +165,22 @@ impl Directory {
     }
 
     pub(super) fn validate(&self) -> anyhow::Result<()> {
-        for file in &self.ancestors {
-            information(file, true)?;
+        for (path, file) in self
+            .path
+            .ancestors()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .zip(&self.ancestors)
+        {
+            let retained = information(file, true)?;
+            let bound = information(&open_directory(path)?, true)?;
+            anyhow::ensure!(
+                retained.dwVolumeSerialNumber == bound.dwVolumeSerialNumber
+                    && retained.nFileIndexHigh == bound.nFileIndexHigh
+                    && retained.nFileIndexLow == bound.nFileIndexLow,
+                "The plan output directory binding changed."
+            );
         }
         Ok(())
     }
@@ -99,26 +212,20 @@ impl Directory {
     ) -> anyhow::Result<()> {
         self.validate()?;
         self.validate_destination(name)?;
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".rojo-plan-")
-            .tempfile_in(&self.path)?;
-        temporary.write_all(bytes)?;
-        temporary.as_file().sync_all()?;
+        let mut temporary = StagedPlan::create(&self.path)?;
+        temporary.file.write_all(bytes)?;
+        temporary.file.sync_all()?;
         self.validate_destination(name)?;
         before_publish();
         self.validate()?;
         anyhow::ensure!(
-            information(temporary.as_file(), false)?.nNumberOfLinks == 1,
+            information(&temporary.file, false)?.nNumberOfLinks == 1,
             "The plan temporary file is no longer a fresh regular file."
         );
-        // tempfile uses MoveFileExW with MOVEFILE_REPLACE_EXISTING on Windows. This
-        // replaces the destination entry (including a late symlink), not its inode or
-        // link target. Path-based publication is safe here because every ancestor is
-        // retained without FILE_SHARE_DELETE until publication and cleanup finish.
-        // Keep cleanup local instead of retaining the temporary in an anyhow error.
-        temporary
-            .persist(self.path.join(name))
-            .map_err(|error| error.error)?;
-        Ok(())
+        // Rename the validated object, never reopen its temporary pathname. Win32
+        // rejects a relative RootDirectory rename with ERROR_INVALID_PARAMETER, so use
+        // the absolute destination whose ancestors are pinned against deletion. Only
+        // its final entry is replaced, never a symlink target or hard-linked contents.
+        temporary.publish(&self.path.join(name))
     }
 }

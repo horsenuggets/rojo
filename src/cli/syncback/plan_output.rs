@@ -96,12 +96,121 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let (project, parent, path) = fixture(directory.path());
             fs::hard_link(project.join(target), &path).unwrap();
+            #[cfg(windows)]
+            let attributes = project_attributes(&project);
             let output = PlanOutput::acquire(&path, &project).unwrap();
             for bytes in [b"first".as_slice(), b"second".as_slice()] {
                 output.write(bytes).unwrap();
                 assert_eq!(fs::read(&path).unwrap(), bytes);
                 assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
                 assert_project_unchanged(&project);
+                #[cfg(windows)]
+                assert_eq!(project_attributes(&project), attributes);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn project_attributes(project: &Path) -> [u32; 2] {
+        use std::os::windows::fs::MetadataExt;
+
+        ["src/Old.luau", "default.project.json"].map(|target| {
+            fs::metadata(project.join(target))
+                .unwrap()
+                .file_attributes()
+        })
+    }
+
+    #[cfg(windows)]
+    fn assert_sharing_refusal(result: io::Result<()>) {
+        let error = result.expect_err("The retained handle must prevent substitution.");
+        assert!(
+            error.kind() == io::ErrorKind::PermissionDenied
+                || error.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32),
+            "Unexpected substitution error. {error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ancestor_handles_block_renames_until_output_is_dropped() {
+        for ancestor_depth in [0, 1, 2] {
+            let directory = tempfile::tempdir().unwrap();
+            let (project, parent, path) = fixture(directory.path());
+            let attributes = project_attributes(&project);
+            let ancestor = parent.ancestors().nth(ancestor_depth).unwrap();
+            let detached = directory.path().with_extension("detached");
+            let output = PlanOutput::acquire(&path, &project).unwrap();
+            assert_sharing_refusal(fs::rename(ancestor, &detached));
+            output
+                .anchor
+                .write(&output.name, b"intended plan", || {
+                    assert_sharing_refusal(fs::rename(ancestor, &detached));
+                })
+                .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"intended plan");
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+            assert_project_unchanged(&project);
+            assert_eq!(project_attributes(&project), attributes);
+            drop(output);
+            fs::rename(ancestor, &detached).unwrap();
+            fs::rename(&detached, ancestor).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_staging_handle_blocks_substitution_and_cleans_retained_errors() {
+        for target in ["src/Old.luau", "default.project.json"] {
+            for fail_publication in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let (project, parent, path) = fixture(directory.path());
+                let path = path.with_file_name("plan-\u{10437}-\u{8a08}\u{753b}.json");
+                let attributes = project_attributes(&project);
+                let replacement = parent.join("replacement");
+                fs::hard_link(project.join(target), &replacement).unwrap();
+                let output = PlanOutput::acquire(&path, &project).unwrap();
+                let bytes = b"{\"intended\":true}\n";
+                let result = output.anchor.write(&output.name, bytes, || {
+                    let staged: Vec<_> = fs::read_dir(&parent)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .filter(|path| {
+                            path.file_name()
+                                .unwrap()
+                                .to_string_lossy()
+                                .starts_with(".rojo-plan-")
+                        })
+                        .collect();
+                    assert_eq!(staged.len(), 1);
+                    let staged = &staged[0];
+                    assert_sharing_refusal(fs::rename(staged, parent.join("stolen")));
+                    assert_sharing_refusal(fs::remove_file(staged));
+                    assert_sharing_refusal(fs::rename(&replacement, staged));
+                    assert!(fs::hard_link(project.join(target), staged).is_err());
+                    let writer = fs::OpenOptions::new().write(true).open(staged);
+                    assert_sharing_refusal(writer.map(drop));
+                    assert_project_unchanged(&project);
+                    assert_eq!(project_attributes(&project), attributes);
+                    if fail_publication {
+                        fs::create_dir(&path).unwrap();
+                    }
+                });
+                if fail_publication {
+                    assert!(result.is_err());
+                    assert!(path.is_dir());
+                    assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+                } else {
+                    result.as_ref().unwrap();
+                    assert_eq!(fs::read(&path).unwrap(), bytes);
+                }
+                // Keep the result alive while checking cleanup and managed hardlinks.
+                assert_eq!(fs::read_dir(&parent).unwrap().count(), 2);
+                assert!(!parent.join("stolen").exists());
+                assert_project_unchanged(&project);
+                assert_eq!(project_attributes(&project), attributes);
+                drop(result);
             }
         }
     }
