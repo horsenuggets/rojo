@@ -20,9 +20,7 @@ use super::build::{xml_encode_config, OutputKind};
 
 mod binary;
 
-pub(crate) use binary::{
-    read_document_metadata, read_upload_document_metadata, write_document_metadata,
-};
+pub(crate) use binary::ensure_upload_safe;
 
 const MAX_RESPONSE_SIZE: u64 = 272 * 1024 * 1024;
 

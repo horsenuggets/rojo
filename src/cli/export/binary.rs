@@ -10,6 +10,8 @@ use rbx_dom_weak::{
 
 use crate::web::export::{CaptureReferenceTarget, CaptureResult, CaptureRoot, Scope};
 
+/// Studio's generated document metadata key. Only the key is matched, never its value.
+const GENERATED_DOCUMENT_METADATA: &str = "ExplicitAutoJoints";
 const MAGIC: &[u8; 14] = b"<roblox!\x89\xff\r\n\x1a\n";
 const HEADER_LEN: usize = 32;
 const MAX_ENCODED_BYTES: usize = 272 * 1024 * 1024;
@@ -532,88 +534,14 @@ fn asset_content_maps(reader: &mut Reader<'_>, count: usize, xml: bool) -> anyho
 /// Upload-only syncback does not pass through the XML export gate. In particular,
 /// never let the decoder's unknown-type skip turn a successful upload into data loss.
 /// Other known types keep their existing upload behavior; maps use the bounded gate.
+///
+/// Studio stamps a generated `ExplicitAutoJoints` entry into the leading META chunk of
+/// nearly every document it saves. It is internal state, not something a developer
+/// would edit, so it is skipped rather than stored. Any other document metadata, and
+/// any META chunk that is not exactly one well-formed leading chunk, is still refused.
 pub(crate) fn ensure_upload_safe(bytes: &[u8]) -> anyhow::Result<()> {
-    validate_upload(bytes, false).map(|_| ())
-}
-
-pub(crate) fn read_upload_document_metadata(
-    bytes: &[u8],
-) -> anyhow::Result<Option<crate::NativeDocumentMetadata>> {
-    validate_upload(bytes, true)
-}
-
-pub(crate) fn read_document_metadata(
-    bytes: &[u8],
-) -> anyhow::Result<Option<crate::NativeDocumentMetadata>> {
-    metadata_from_model(&Model::parse(bytes)?)
-}
-
-fn metadata_from_model(model: &Model<'_>) -> anyhow::Result<Option<crate::NativeDocumentMetadata>> {
-    let mut metadata = None;
-    for (index, chunk) in model.chunks.iter().enumerate() {
-        if &chunk.name != b"META" {
-            continue;
-        }
-        ensure!(
-            index == 0 && metadata.is_none(),
-            "Native document metadata must be one leading META chunk."
-        );
-        let mut reader = Reader::new(&chunk.data);
-        let count = reader.u32()? as usize;
-        ensure!(
-            count <= reader.remaining.len() / 8,
-            "Native document metadata count exceeds its payload."
-        );
-        let mut entries = Vec::new();
-        for _ in 0..count {
-            let key = std::str::from_utf8(reader.string()?)
-                .context("Native document metadata key is not UTF-8")?
-                .to_owned();
-            let value = std::str::from_utf8(reader.string()?)
-                .context("Native document metadata value is not UTF-8")?
-                .to_owned();
-            entries.push([key, value]);
-        }
-        reader.finish()?;
-        metadata = Some(crate::NativeDocumentMetadata::try_from(entries)?);
-    }
-    Ok(metadata)
-}
-
-pub(crate) fn write_document_metadata(
-    bytes: &[u8],
-    metadata: Option<&crate::NativeDocumentMetadata>,
-) -> anyhow::Result<Vec<u8>> {
-    ensure_upload_safe(bytes)?;
     let model = Model::parse(bytes)?;
-    ensure!(
-        metadata_from_model(&model)?.is_none(),
-        "Native serializer unexpectedly emitted document metadata."
-    );
-    let mut output = bytes[..HEADER_LEN].to_vec();
-    if let Some(metadata) = metadata {
-        let mut payload = Vec::new();
-        write_u32(&mut payload, metadata.entries().len().try_into()?);
-        for [key, value] in metadata.entries() {
-            write_string(&mut payload, key.as_bytes())?;
-            write_string(&mut payload, value.as_bytes())?;
-        }
-        append_chunk(&mut output, b"META", &payload)?;
-    }
-    output.extend_from_slice(&bytes[HEADER_LEN..]);
-    Ok(output)
-}
-
-fn validate_upload(
-    bytes: &[u8],
-    preserve_metadata: bool,
-) -> anyhow::Result<Option<crate::NativeDocumentMetadata>> {
-    let model = Model::parse(bytes)?;
-    let metadata = if preserve_metadata {
-        metadata_from_model(&model)?
-    } else {
-        None
-    };
+    let mut skipped_metadata = false;
     for (chunk_index, chunk) in model.chunks.iter().enumerate() {
         match &chunk.name {
             b"PROP" => {
@@ -632,7 +560,9 @@ fn validate_upload(
                 }
             }
             b"INST" | b"PRNT" | b"SSTR" | b"END\0" => {}
-            b"META" if preserve_metadata => {}
+            b"META" if chunk_index == 0 && is_generated_document_metadata(&chunk.data) => {
+                skipped_metadata = true;
+            }
             _ => bail!(
                 "Typed upload cannot preserve native chunk {:?} (tag bytes {:02x?}, index {}, decoded length {}).",
                 String::from_utf8_lossy(&chunk.name),
@@ -642,7 +572,37 @@ fn validate_upload(
             ),
         }
     }
-    Ok(metadata)
+    if skipped_metadata {
+        log::info!("Skipped generated document metadata \"{GENERATED_DOCUMENT_METADATA}\".");
+    }
+    Ok(())
+}
+
+/// True only for a well-formed META payload with at least one entry whose keys are all
+/// the generated key. Malformed payloads return false so they keep the payload-free
+/// chunk refusal, and values are never reported.
+fn is_generated_document_metadata(data: &[u8]) -> bool {
+    let parse = || -> anyhow::Result<bool> {
+        let mut reader = Reader::new(data);
+        let count = reader.u32()? as usize;
+        // Each entry needs two u32 lengths. Bound the count before iterating.
+        if count == 0 || count > reader.remaining.len() / 8 {
+            return Ok(false);
+        }
+        for _ in 0..count {
+            if reader.string()? != GENERATED_DOCUMENT_METADATA.as_bytes() {
+                return Ok(false);
+            }
+            // The decoder rejects non-UTF-8 values, so refuse them here with the same
+            // payload-free chunk diagnostic instead of accepting what cannot decode.
+            if std::str::from_utf8(reader.string()?).is_err() {
+                return Ok(false);
+            }
+        }
+        reader.finish()?;
+        Ok(true)
+    };
+    parse().unwrap_or(false)
 }
 
 fn xml_text(bytes: &[u8]) -> anyhow::Result<&str> {
@@ -1693,42 +1653,18 @@ mod tests {
         .dom)
     }
 
-    #[test]
-    fn native_document_metadata_round_trips_exact_decoded_bytes_and_presence() {
-        let original = fixture(Scope::Model).model_contents;
-        let entries = crate::NativeDocumentMetadata::try_from(vec![
-            ["key".into(), "first".into()],
-            ["é".into(), "\0\r\n".into()],
-            ["key".into(), "last".into()],
-        ])
-        .unwrap();
-        let empty = crate::NativeDocumentMetadata::try_from(Vec::new()).unwrap();
-        for metadata in [None, Some(&empty), Some(&entries)] {
-            let bytes = write_document_metadata(&original, metadata).unwrap();
-            let document = crate::NativeDocument::from_binary(&bytes).unwrap();
-            assert_eq!(document.metadata.as_ref(), metadata);
-            let mut rebuilt = Vec::new();
-            rbx_binary::to_writer(&mut rebuilt, &document.dom, document.dom.root().children())
-                .unwrap();
-            let rebuilt = write_document_metadata(&rebuilt, document.metadata.as_ref()).unwrap();
-            let payload = |bytes: &[u8]| {
-                Model::parse(bytes)
-                    .unwrap()
-                    .chunks
-                    .into_iter()
-                    .find(|chunk| &chunk.name == b"META")
-                    .map(|chunk| chunk.data)
-            };
-            assert_eq!(payload(&bytes), payload(&rebuilt));
-            assert_eq!(read_document_metadata(&rebuilt).unwrap().as_ref(), metadata);
-            if metadata.is_some() {
-                assert!(ensure_upload_safe(&bytes).is_err());
-            }
+    fn metadata_entries(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut data = Vec::new();
+        write_u32(&mut data, entries.len() as u32);
+        for (key, value) in entries {
+            write_string(&mut data, key).unwrap();
+            write_string(&mut data, value).unwrap();
         }
+        data
     }
 
     #[test]
-    fn native_document_metadata_rejects_malformed_or_unowned_data() {
+    fn upload_skips_only_generated_leading_document_metadata() {
         let original = fixture(Scope::Model).model_contents;
         let leading = |payload: &[u8]| {
             let mut bytes = original[..HEADER_LEN].to_vec();
@@ -1736,35 +1672,80 @@ mod tests {
             bytes.extend_from_slice(&original[HEADER_LEN..]);
             bytes
         };
-        let mut invalid_utf8 = Vec::new();
-        write_u32(&mut invalid_utf8, 1);
-        write_string(&mut invalid_utf8, &[0xff]).unwrap();
-        write_string(&mut invalid_utf8, b"secret").unwrap();
-        for payload in [vec![], vec![1, 0, 0, 0], vec![0, 0, 0, 0, 1], invalid_utf8] {
-            let error = format!(
-                "{:#}",
-                crate::NativeDocument::from_binary(&leading(&payload)).unwrap_err()
+        let generated: &[u8] = b"ExplicitAutoJoints";
+        let mut trailing = metadata_payload();
+        trailing.push(0);
+        let mut truncated = metadata_payload();
+        truncated.pop();
+        let mut overflowing = metadata_payload();
+        overflowing[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        for (payload, accepted) in [
+            (metadata_payload(), true),
+            (metadata_entries(&[(generated, b"secret value")]), true),
+            (metadata_entries(&[(generated, b"")]), true),
+            (
+                metadata_entries(&[(generated, b"true"), (generated, b"second secret")]),
+                true,
+            ),
+            (metadata_entries(&[(generated, b"\xff secret")]), false),
+            (metadata_entries(&[]), false),
+            (metadata_entries(&[(b"SecretKey", b"secret value")]), false),
+            (metadata_entries(&[(b"explicitautojoints", b"true")]), false),
+            (
+                metadata_entries(&[(generated, b"true"), (b"SecretKey", b"secret value")]),
+                false,
+            ),
+            (trailing, false),
+            (truncated, false),
+            (overflowing, false),
+            (Vec::new(), false),
+        ] {
+            let bytes = leading(&payload);
+            let result = ensure_upload_safe(&bytes);
+            assert_eq!(result.is_ok(), accepted, "{payload:?}");
+            if accepted {
+                rbx_binary::from_reader(bytes.as_slice()).unwrap();
+            } else {
+                let error = format!("{:#}", result.unwrap_err());
+                assert_eq!(
+                    error,
+                    format!(
+                        "Typed upload cannot preserve native chunk \"META\" (tag bytes {:02x?}, index 0, decoded length {}).",
+                        b"META",
+                        payload.len()
+                    )
+                );
+                assert!(!error.contains("secret") && !error.contains("Secret"));
+            }
+        }
+
+        // Generated metadata must not hide a duplicate, a misplaced copy, or another chunk.
+        let valid = leading(&metadata_payload());
+        for (bytes, tag) in [
+            (inject(&valid, b"META", &metadata_payload()), *b"META"),
+            (inject(&original, b"META", &metadata_payload()), *b"META"),
+            (inject(&valid, b"FUTR", b"secret"), *b"FUTR"),
+        ] {
+            let index = Model::parse(&bytes)
+                .unwrap()
+                .chunks
+                .iter()
+                .rposition(|chunk| chunk.name == tag)
+                .unwrap();
+            assert_ne!(index, 0);
+            let error = ensure_upload_safe(&bytes).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("index {index},")),
+                "Refused the wrong chunk. {error}"
             );
             assert!(!error.contains("secret"));
         }
-        let valid = leading(&metadata_payload());
-        assert!(
-            crate::NativeDocument::from_binary(&inject(&valid, b"META", &metadata_payload()))
-                .is_err()
-        );
-        assert!(crate::NativeDocument::from_binary(&inject(
-            &original,
-            b"META",
-            &metadata_payload()
-        ))
-        .is_err());
-        assert!(crate::NativeDocument::from_binary(&inject(&valid, b"FUTR", b"secret")).is_err());
         let mut reserved = valid.clone();
         reserved[HEADER_LEN + 12] = 1;
-        assert!(crate::NativeDocument::from_binary(&reserved).is_err());
+        assert!(ensure_upload_safe(&reserved).is_err());
         let mut truncated = valid;
         truncated.pop();
-        assert!(crate::NativeDocument::from_binary(&truncated).is_err());
+        assert!(ensure_upload_safe(&truncated).is_err());
     }
 
     #[test]

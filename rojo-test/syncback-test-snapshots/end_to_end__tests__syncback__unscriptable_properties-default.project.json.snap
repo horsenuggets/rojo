@@ -12,12 +12,6 @@ expression: default.project.json
             }
         }
     },
-    "nativeDocumentMetadata": [
-        [
-            "ExplicitAutoJoints",
-            "true"
-        ]
-    ],
     "syncbackRules": {
         "syncUnscriptable": true
     }

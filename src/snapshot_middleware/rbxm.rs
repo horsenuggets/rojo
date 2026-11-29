@@ -17,15 +17,7 @@ pub fn snapshot_rbxm(
     path: &Path,
     name: &str,
 ) -> anyhow::Result<Option<InstanceSnapshot>> {
-    let bytes = vfs.read(path)?;
-    anyhow::ensure!(
-        crate::cli::read_document_metadata(bytes.as_slice())
-            .with_context(|| format!("Malformed rbxm file: {}", path.display()))?
-            .is_none(),
-        "Native document metadata cannot be imported from a model subtree at path {}.",
-        path.display()
-    );
-    let temp_tree = rbx_binary::from_reader(bytes.as_slice())
+    let temp_tree = rbx_binary::from_reader(vfs.read(path)?.as_slice())
         .with_context(|| format!("Malformed rbxm file: {}", path.display()))?;
 
     let root_instance = temp_tree.root();
@@ -489,20 +481,12 @@ mod test {
 
     #[test]
     fn model_from_vfs() {
-        use rbx_dom_weak::{InstanceBuilder, WeakDom};
-
-        let dom = WeakDom::new(
-            InstanceBuilder::new("DataModel").with_child(
-                InstanceBuilder::new("Folder")
-                    .with_name("OriginalName")
-                    .with_child(InstanceBuilder::new("Folder").with_name("Child")),
-            ),
-        );
-        let mut bytes = Vec::new();
-        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
         let mut imfs = InMemoryFs::new();
-        imfs.load_snapshot("/foo.rbxm", VfsSnapshot::file(bytes))
-            .unwrap();
+        imfs.load_snapshot(
+            "/foo.rbxm",
+            VfsSnapshot::file(include_bytes!("../../assets/test-folder.rbxm").to_vec()),
+        )
+        .unwrap();
 
         let vfs = Vfs::new(imfs);
 
@@ -517,47 +501,12 @@ mod test {
 
         assert_eq!(instance_snapshot.name, "foo");
         assert_eq!(instance_snapshot.class_name, "Folder");
-        assert_eq!(instance_snapshot.children.len(), 1);
-        assert_eq!(instance_snapshot.children[0].name, "Child");
-        assert_eq!(instance_snapshot.children[0].class_name, "Folder");
-        assert!(instance_snapshot.children[0].children.is_empty());
-    }
+        assert_eq!(instance_snapshot.children, Vec::new());
 
-    #[test]
-    fn model_from_vfs_refuses_document_metadata() {
-        let mut imfs = InMemoryFs::new();
-        imfs.load_snapshot(
-            "/foo.rbxm",
-            VfsSnapshot::file(include_bytes!("../../assets/test-folder.rbxm").to_vec()),
-        )
-        .unwrap();
-        let vfs = Vfs::new(imfs);
-
-        let error = snapshot_rbxm(
-            &InstanceContext::default(),
-            &vfs,
-            Path::new("/foo.rbxm"),
-            "foo",
-        )
-        .unwrap_err();
-
-        assert_eq!(
-            format!("{error:#}"),
-            "Native document metadata cannot be imported from a model subtree at path /foo.rbxm."
-        );
-    }
-
-    #[test]
-    fn malformed_model_from_vfs_reports_path_without_payload() {
-        let mut imfs = InMemoryFs::new();
-        imfs.load_snapshot("/a.rbxm", VfsSnapshot::file("private-model-payload"))
-            .unwrap();
-        let vfs = Vfs::new(imfs);
-
-        let error = snapshot_rbxm(&InstanceContext::default(), &vfs, Path::new("/a.rbxm"), "a")
-            .unwrap_err();
-
-        assert_eq!(error.to_string(), "Malformed rbxm file: /a.rbxm");
-        assert!(!format!("{error:#}").contains("private-model-payload"));
+        // We intentionally don't assert on properties. rbx_binary does not
+        // distinguish between String and BinaryString. The sample model was
+        // created by Roblox Studio and has an empty BinaryString "Tags"
+        // property that currently deserializes incorrectly.
+        // See: https://github.com/Roblox/rbx-dom/issues/49
     }
 }

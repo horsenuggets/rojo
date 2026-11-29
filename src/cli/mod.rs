@@ -21,10 +21,8 @@ use thiserror::Error;
 
 pub use self::build::BuildCommand;
 pub use self::doc::DocCommand;
+pub(crate) use self::export::ensure_upload_safe;
 pub use self::export::ExportCommand;
-pub(crate) use self::export::{
-    read_document_metadata, read_upload_document_metadata, write_document_metadata,
-};
 pub use self::fmt_project::FmtProjectCommand;
 pub use self::init::{InitCommand, InitKind};
 pub use self::plugin::{PluginCommand, PluginSubcommand};

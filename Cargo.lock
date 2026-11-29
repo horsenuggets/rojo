@@ -2247,7 +2247,6 @@ dependencies = [
  "walkdir",
  "windows-sys 0.61.2",
  "winreg 0.10.1",
- "xml",
  "yaml-rust2",
  "zstd",
 ]

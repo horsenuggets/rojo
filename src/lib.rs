@@ -14,7 +14,6 @@ mod json;
 mod lua_ast;
 mod message_queue;
 mod multimap;
-mod native_document;
 mod package_sources;
 mod path_serializer;
 mod project;
@@ -31,7 +30,6 @@ mod web;
 
 // TODO: Work out what we should expose publicly
 
-pub use native_document::{NativeDocument, NativeDocumentMetadata};
 pub use project::*;
 pub use rojo_ref::*;
 pub use session_id::SessionId;
@@ -40,5 +38,5 @@ pub use snapshot::{
     RojoDescendants, RojoTree,
 };
 pub use snapshot_middleware::{snapshot_from_vfs, Middleware, ScriptType};
-pub use syncback::{syncback_document, syncback_loop, FsSnapshot, SyncbackData, SyncbackSnapshot};
+pub use syncback::{syncback_loop, FsSnapshot, SyncbackData, SyncbackSnapshot};
 pub use web::interface as web_api;

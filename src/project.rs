@@ -70,10 +70,6 @@ pub struct Project {
     /// describe at least one instance.
     pub tree: ProjectNode,
 
-    /// Ordered metadata for this root serialization document, not an instance property.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub native_document_metadata: Option<crate::NativeDocumentMetadata>,
-
     /// If specified, sets the default port that `rojo serve` should use when
     /// using this project for live sync.
     #[serde(skip_serializing_if = "Option::is_none")]

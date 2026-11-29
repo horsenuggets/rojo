@@ -90,10 +90,6 @@ impl ServeCommand {
             self.sync_direction,
         )?);
 
-        anyhow::ensure!(
-            session.tree().root().metadata().native_document_metadata.is_none(),
-            "Live synchronization cannot preserve native document metadata. Use an offline document round trip."
-        );
         let (ip, port) = resolve_bind_address(&session, self.address, self.port)?;
 
         // The CLI flag, when given, replaces the project's list rather than

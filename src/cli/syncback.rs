@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write as _},
+    io::{self, BufReader, Write as _},
     mem::forget,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::Context;
 use clap::Parser;
+use fs_err::File;
 use memofs::Vfs;
 use rbx_dom_weak::WeakDom;
 use termcolor::{BufferWriter, Color, ColorChoice, ColorSpec, WriteColor};
@@ -90,11 +91,11 @@ impl SyncbackCommand {
         );
 
         let dom_start_timer = Instant::now();
-        let document = match &self.input {
+        let dom_new = match &self.input {
             Some(input) => {
                 let path_new = resolve_path(input)?;
                 let input_kind = FileKind::from_path(&path_new).context(UNKNOWN_INPUT_KIND_ERR)?;
-                read_document(&path_new, input_kind)?
+                read_dom(&path_new, input_kind)?
             }
             None => self.receive_from_studio(&session_old, global.color.into())?,
         };
@@ -106,7 +107,7 @@ impl SyncbackCommand {
         let mut dom_old = session_old.tree();
 
         log::debug!("Old root: {}", dom_old.inner().root().class);
-        log::debug!("New root: {}", document.dom.root().class);
+        log::debug!("New root: {}", dom_new.root().class);
 
         if log::log_enabled!(log::Level::Trace) {
             log::trace!("Children of old root:");
@@ -115,8 +116,8 @@ impl SyncbackCommand {
                 log::trace!("{} (class: {})", inst.name(), inst.class_name());
             }
             log::trace!("Children of new root:");
-            for child in document.dom.root().children() {
-                let inst = document.dom.get_by_ref(*child).unwrap();
+            for child in dom_new.root().children() {
+                let inst = dom_new.get_by_ref(*child).unwrap();
                 log::trace!("{} (class: {})", inst.name, inst.class);
             }
         }
@@ -126,7 +127,7 @@ impl SyncbackCommand {
         let snapshot = syncback_document(
             session_old.vfs(),
             &mut dom_old,
-            document,
+            dom_new,
             session_old.root_project(),
             session_old.document_baseline(),
         )?;
@@ -183,7 +184,7 @@ impl SyncbackCommand {
         &self,
         session: &ServeSession,
         color: ColorChoice,
-    ) -> anyhow::Result<crate::NativeDocument> {
+    ) -> anyhow::Result<WeakDom> {
         let services = studio_services(session.tree().inner())?;
         let (ip, port) = resolve_bind_address(session, self.address, self.port)?;
 
@@ -219,10 +220,7 @@ impl SyncbackCommand {
         }
 
         inherit_service_properties(&mut dom, session.tree().inner());
-        Ok(crate::NativeDocument {
-            dom,
-            metadata: place.metadata,
-        })
+        Ok(dom)
     }
 }
 
@@ -257,34 +255,43 @@ fn show_waiting_message(ip: IpAddr, port: u16, color: ColorChoice) -> io::Result
     writer.print(&buffer)
 }
 
-fn read_document(path: &Path, file_kind: FileKind) -> anyhow::Result<crate::NativeDocument> {
-    let content = fs_err::read(path)?;
-    let mut document = match file_kind {
-        FileKind::Rbxl | FileKind::Rbxm => {
-            let metadata = crate::cli::read_document_metadata(&content)?;
-            if metadata.is_some() {
-                crate::NativeDocument::from_binary(&content)?
-            } else {
-                crate::NativeDocument::without_metadata(
-                    rbx_binary::from_reader(content.as_slice()).with_context(|| {
-                        format!("Could not deserialize binary file at {}", path.display())
-                    })?,
-                )
-            }
+fn read_dom(path: &Path, file_kind: FileKind) -> anyhow::Result<WeakDom> {
+    match file_kind {
+        FileKind::Rbxl => read_binary_dom(path, "place"),
+        FileKind::Rbxlx => {
+            rbx_xml::from_reader(BufReader::new(File::open(path)?), xml_decode_config())
+                .with_context(|| {
+                    format!("Could not deserialize XML place file at {}", path.display())
+                })
         }
-        FileKind::Rbxlx | FileKind::Rbxmx => {
-            crate::native_document::ensure_xml_without_metadata(&content)?;
-            crate::NativeDocument::without_metadata(
-                rbx_xml::from_reader(content.as_slice(), xml_decode_config()).with_context(
-                    || format!("Could not deserialize XML file at {}", path.display()),
-                )?,
-            )
+        FileKind::Rbxm => process_model_dom(read_binary_dom(path, "model")?),
+        FileKind::Rbxmx => {
+            let temp_tree =
+                rbx_xml::from_reader(BufReader::new(File::open(path)?), xml_decode_config())
+                    .with_context(|| {
+                        format!("Could not deserialize XML model file at {}", path.display())
+                    })?;
+            process_model_dom(temp_tree)
         }
-    };
-    if matches!(file_kind, FileKind::Rbxm | FileKind::Rbxmx) {
-        document.dom = process_model_dom(document.dom)?;
     }
-    Ok(document)
+}
+
+/// Binary inputs pass the same guard as Studio uploads, so generated document metadata
+/// is skipped while other metadata and undecodable chunks refuse instead of vanishing.
+fn read_binary_dom(path: &Path, kind: &str) -> anyhow::Result<WeakDom> {
+    let content = fs_err::read(path)?;
+    crate::cli::ensure_upload_safe(&content).with_context(|| {
+        format!(
+            "Cannot preserve the binary {kind} file at {}",
+            path.display()
+        )
+    })?;
+    rbx_binary::from_reader(content.as_slice()).with_context(|| {
+        format!(
+            "Could not deserialize binary {kind} file at {}",
+            path.display()
+        )
+    })
 }
 
 fn process_model_dom(mut dom: WeakDom) -> anyhow::Result<WeakDom> {

@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use memofs::{IoResultExt, Vfs};
@@ -32,8 +32,28 @@ pub struct FsSnapshot {
 struct DocumentGuard {
     root: PathBuf,
     project: PathBuf,
+    project_expected: std::sync::Arc<Vec<u8>>,
     entries: Vec<super::relocation_transaction::Replacement>,
     baseline: memofs::VfsObservation,
+}
+
+impl DocumentGuard {
+    /// Name the project specifically, since a concurrent project edit is the most
+    /// likely conflict and the generic observation error would not say so.
+    fn check_project(&self, vfs: &Vfs) -> io::Result<()> {
+        let current = vfs.read(&self.project).with_not_found()?;
+        if current.as_ref().map(|bytes| bytes.as_slice()) != Some(self.project_expected.as_slice())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "Project file changed before persistence at {}. No files were written",
+                    self.project.display()
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl FsSnapshot {
@@ -52,6 +72,23 @@ impl FsSnapshot {
             .chain(self.shared_edits.keys().map(PathBuf::as_path))
         {
             let mut path = base.join(path);
+            // Mounts join `$path` without normalizing it, so `..` can lexically stay
+            // under the root while naming an outside file. Refuse those while planning,
+            // before any prompt, rather than only when the transaction validates paths.
+            let normalized = crate::package_sources::normalize(&path);
+            anyhow::ensure!(
+                normalized.starts_with(base) && normalized != base,
+                "Document syncback cannot write \"{}\" because it is outside the project folder \"{}\". No files were written.",
+                normalized.display(),
+                base.display()
+            );
+            anyhow::ensure!(
+                !path
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir | Component::CurDir)),
+                "Document syncback cannot write through the path alias \"{}\". Use a $path without \"..\" components. No files were written.",
+                path.display()
+            );
             if self.added_dirs.contains(&path)
                 && !self.removed_dirs.contains(&path)
                 && !self.removed_files.contains(&path)
@@ -73,8 +110,8 @@ impl FsSnapshot {
             );
             roots.insert(path);
         }
-        // Even metadata-unchanged captures must not overwrite a project edited while
-        // the upload or confirmation prompt was running.
+        // Even captures that leave the project unchanged must not overwrite a project
+        // edited while the upload or confirmation prompt was running.
         roots.insert(project.file_location.clone());
         let roots: Vec<_> = roots
             .iter()
@@ -93,18 +130,10 @@ impl FsSnapshot {
                 path,
             });
         }
-        self.package_expected.insert(
-            project.file_location.clone(),
-            Some(
-                baseline
-                    .file_bytes(&project.file_location)?
-                    .as_ref()
-                    .clone(),
-            ),
-        );
         self.document_guard = Some(DocumentGuard {
             root: base.to_owned(),
             project: project.file_location.clone(),
+            project_expected: baseline.file_bytes(&project.file_location)?,
             entries,
             baseline: baseline.clone(),
         });
@@ -124,6 +153,7 @@ impl FsSnapshot {
                 "Document syncback cannot be rebased after staging",
             ));
         }
+        guard.check_project(vfs)?;
         let base = guard.root.as_path();
         let mut memory = InMemoryFs::new();
         memory.load_snapshot(base, VfsSnapshot::empty_dir())?;
@@ -167,6 +197,7 @@ impl FsSnapshot {
             entry.desired = staged.lock().snapshot_tree(&entry.path).with_not_found()?;
         }
         self.check_packages(vfs)?;
+        guard.check_project(vfs)?;
         guard.baseline.validate(vfs)?;
         if entries.iter().all(|entry| entry.expected == entry.desired) {
             return Ok(true);
@@ -1101,8 +1132,7 @@ mod tests {
             .finish_observation()
             .unwrap()
             .excluding_validation_subtree(PathBuf::from("/project/.rojo"));
-        let selected =
-            br#"{"name":"Selected","tree":{"$className":"Folder"},"nativeDocumentMetadata":[]}"#;
+        let selected = br#"{"name":"Selected","tree":{"$className":"Folder"},"servePort":34567}"#;
         let nested = br#"{"name":"Nested","tree":{"$className":"Folder","$properties":{"Archivable":false}}}"#;
         let mut snapshot = FsSnapshot::new()
             .with_added_file("/project/selected.project.json", selected.to_vec())
@@ -1122,14 +1152,66 @@ mod tests {
         let reloaded =
             crate::Project::load_initial_project(&vfs, Path::new("/project/selected.project.json"))
                 .unwrap();
-        assert_eq!(
-            reloaded.native_document_metadata.unwrap().entries(),
-            &[] as &[[String; 2]]
-        );
+        assert_eq!(reloaded.serve_port, Some(34567));
         let reloaded =
             crate::Project::load_initial_project(&vfs, Path::new("/project/nested.project.json"))
                 .unwrap();
-        assert!(reloaded.native_document_metadata.is_none());
+        assert!(reloaded.serve_port.is_none());
+    }
+
+    #[test]
+    fn document_guard_refuses_targets_outside_the_root_before_planning_completes() {
+        for (target, outside) in [
+            ("/project/../shared/Code.luau", true),
+            ("/project/src/../../shared/Code.luau", true),
+            ("/shared/Code.luau", true),
+            ("/project/src/../src/Code.luau", false),
+        ] {
+            let vfs = Vfs::new(InMemoryFs::new());
+            vfs.set_watch_enabled(false);
+            vfs.create_dir_all("/project/src").unwrap();
+            vfs.create_dir_all("/shared").unwrap();
+            vfs.write(
+                "/project/default.project.json",
+                br#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+            )
+            .unwrap();
+            vfs.write("/shared/Code.luau", b"return 1").unwrap();
+            vfs.write("/project/src/Code.luau", b"return 1").unwrap();
+            vfs.begin_observation().unwrap();
+            let project =
+                crate::Project::load_initial_project(&vfs, Path::new("/project")).unwrap();
+            let baseline = vfs
+                .finish_observation()
+                .unwrap()
+                .excluding_validation_subtree(PathBuf::from("/project/.rojo"));
+            let mut snapshot = FsSnapshot::new().with_added_file(target, b"return 2".to_vec());
+            let error = snapshot
+                .guard_document(&project, &baseline)
+                .unwrap_err()
+                .to_string();
+            if outside {
+                assert!(
+                    error.contains("is outside the project folder \"/project\""),
+                    "{error}"
+                );
+            } else {
+                assert!(
+                    error.contains("cannot write through the path alias"),
+                    "{error}"
+                );
+            }
+            assert!(snapshot.document_guard.is_none());
+            assert_eq!(
+                vfs.read("/shared/Code.luau").unwrap().as_slice(),
+                b"return 1"
+            );
+            assert_eq!(
+                vfs.read("/project/src/Code.luau").unwrap().as_slice(),
+                b"return 1"
+            );
+            assert!(vfs.metadata("/project/.rojo").is_err());
+        }
     }
 
     #[test]

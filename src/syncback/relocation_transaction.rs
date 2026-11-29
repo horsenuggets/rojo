@@ -3504,7 +3504,7 @@ mod tests {
     }
 
     #[test]
-    fn native_document_transactions_recover_metadata_and_sources_together_after_restart() {
+    fn native_document_transactions_recover_project_and_sources_together_after_restart() {
         for (committed, concurrent, missing_project) in [
             (true, false, false),
             (false, false, false),
@@ -3512,7 +3512,10 @@ mod tests {
             (false, false, true),
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().canonicalize().unwrap();
+            // Journals record the session's VFS spelling, which never carries the
+            // Windows `\\?\` prefix that `std::fs::canonicalize` adds. A mismatched
+            // spelling is a foreign journal and correctly refuses recovery.
+            let root = dunce::canonicalize(temp.path()).unwrap();
             let fs = Vfs::new(StdBackend::new().unwrap());
             fs.set_watch_enabled(false);
             fs.create_dir_all(root.join("src")).unwrap();
@@ -3520,7 +3523,7 @@ mod tests {
             let project = root.join("test.project.json");
             let source = root.join("src/Code.luau");
             let before = br#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#;
-            let after = br#"{"name":"Test","nativeDocumentMetadata":[["key","first"],["key","last"]],"tree":{"$className":"Folder","$path":"src"}}"#;
+            let after = br#"{"name":"Test","servePort":34567,"tree":{"$className":"Folder","$path":"src"}}"#;
             fs.write(&project, before).unwrap();
             fs.write(&source, "return 1").unwrap();
             let directory = root.join(".rojo/relocations/document-batch");
@@ -3562,10 +3565,7 @@ mod tests {
                 assert_eq!(fs.snapshot_tree(&directory).unwrap(), evidence);
             } else {
                 let session = result.unwrap();
-                assert_eq!(
-                    session.root_project().native_document_metadata.is_some(),
-                    committed
-                );
+                assert_eq!(session.root_project().serve_port.is_some(), committed);
                 assert_eq!(
                     std::fs::read(&project).unwrap(),
                     if committed {
@@ -3602,8 +3602,8 @@ mod tests {
                         });
                         let before =
                             br#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#;
-                        let after = br#"{"name":"Test","nativeDocumentMetadata":[],"tree":{"$className":"Folder","$path":"src"}}"#;
-                        let editor = br#"{"name":"Editor","nativeDocumentMetadata":[],"tree":{"$className":"Folder","$path":"src"}}"#;
+                        let after = br#"{"name":"Test","servePort":34567,"tree":{"$className":"Folder","$path":"src"}}"#;
+                        let editor = br#"{"name":"Editor","servePort":34567,"tree":{"$className":"Folder","$path":"src"}}"#;
                         let source_snapshot = |contents| {
                             let file = VfsSnapshot::file(contents);
                             if source_directory {
@@ -3718,7 +3718,7 @@ mod tests {
                 let project = root.join("test.project.json");
                 let source = root.join("src/Code.luau");
                 let before = br#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#;
-                let after = br#"{"name":"Test","nativeDocumentMetadata":[],"tree":{"$className":"Folder","$path":"src"}}"#;
+                let after = br#"{"name":"Test","servePort":34567,"tree":{"$className":"Folder","$path":"src"}}"#;
                 fs.write(&project, before).unwrap();
                 if !added {
                     fs.write(&source, "return 1").unwrap();
@@ -3798,8 +3798,7 @@ mod tests {
         fs.write(&target, "untouched").unwrap();
         for external in [false, true] {
             let after = if external {
-                br#"{"name":"Test","nativeDocumentMetadata":[],"tree":{"$className":"Folder"}}"#
-                    .as_slice()
+                br#"{"name":"Test","servePort":34567,"tree":{"$className":"Folder"}}"#.as_slice()
             } else {
                 before.as_slice()
             };
@@ -3816,7 +3815,7 @@ mod tests {
                 });
             } else {
                 // The document journal must bind an owning root project even when
-                // the operation contains no metadata change.
+                // the operation leaves that project unchanged.
                 entries[0].path = root.join("state.json");
                 fs.write(&entries[0].path, before).unwrap();
             }
@@ -3842,7 +3841,7 @@ mod tests {
             fs.create_dir_all(root.join(".rojo/relocations")).unwrap();
             let project = root.join("selected.project.json");
             let before = br#"{"name":"Selected","tree":{"$className":"Folder"}}"#;
-            let after = br#"{"name":"Selected","tree":{"$className":"Folder"},"nativeDocumentMetadata":[]}"#;
+            let after = br#"{"name":"Selected","tree":{"$className":"Folder"},"servePort":34567}"#;
             fs.write(&project, before).unwrap();
             let directory = root.join(".rojo/relocations/document");
             execute_document_replacements(

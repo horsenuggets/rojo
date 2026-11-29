@@ -3,9 +3,7 @@ use std::{fs, path::Path, process::Command};
 use insta::assert_snapshot;
 use tempfile::tempdir;
 
-use crate::rojo_test::io_util::{
-    copy_recursive, get_working_dir_path, BUILD_TESTS_PATH, ROJO_PATH,
-};
+use crate::rojo_test::io_util::{get_working_dir_path, BUILD_TESTS_PATH, ROJO_PATH};
 
 macro_rules! gen_build_tests {
     ( $($test_name: ident,)* ) => {
@@ -52,12 +50,15 @@ gen_build_tests! {
     project_composed_file,
     project_root_name,
     rbxm_in_folder,
+    rbxmx_in_folder,
+    rbxmx_ref,
     script_meta_disabled,
     server_in_folder,
     server_init,
     txt,
     txt_in_folder,
     unresolved_values,
+    weldconstraint,
     sync_rule_alone,
     sync_rule_complex,
     sync_rule_nested_projects,
@@ -65,21 +66,6 @@ gen_build_tests! {
     no_name_project,
     no_name_top_level_project,
     plugin_init,
-}
-
-#[test]
-fn build_rbxmx_in_folder() {
-    run_build_test_with_xml_metadata("rbxmx_in_folder", "folder/test-model.rbxmx");
-}
-
-#[test]
-fn build_rbxmx_ref() {
-    run_build_test_with_xml_metadata("rbxmx_ref", "model.rbxmx");
-}
-
-#[test]
-fn build_weldconstraint() {
-    run_build_test_with_xml_metadata("weldconstraint", "two-parts-welded.rbxmx");
 }
 
 #[test]
@@ -1993,60 +1979,10 @@ fn automated_release_rejects_existing_unprefixed_and_historical_tags() {
     }
 }
 
-fn run_build_test_with_xml_metadata(test_name: &str, relative_xml_path: &str) {
-    let _ = env_logger::try_init();
-
-    let input_path = Path::new(BUILD_TESTS_PATH).join(test_name);
-    let xml_path = input_path.join(relative_xml_path);
-    let original_xml = fs::read(&xml_path).expect("Couldn't read original XML fixture");
-    let output_dir = tempdir().expect("couldn't create temporary directory");
-    let output_path = output_dir.path().join(format!("{}.rbxmx", test_name));
-    let sentinel = b"Existing output must not be overwritten";
-    fs::write(&output_path, sentinel).unwrap();
-
-    let output = Command::new(ROJO_PATH)
-        .arg("build")
-        .arg(&input_path)
-        .arg("-o")
-        .arg(&output_path)
-        .env("RUST_LOG", "error")
-        .current_dir(get_working_dir_path())
-        .output()
-        .expect("Couldn't start Rojo");
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "Rojo accepted XML document metadata for {test_name}"
-    );
-    assert!(
-        diagnostic.contains("XML document metadata cannot be preserved"),
-        "Missing XML document metadata refusal for {test_name}. {diagnostic}"
-    );
-    assert_eq!(fs::read(&output_path).unwrap(), sentinel);
-
-    let control_dir = tempdir().expect("couldn't create temporary directory");
-    copy_recursive(&input_path, control_dir.path()).expect("Couldn't copy build fixture");
-    let control_xml_path = control_dir.path().join(relative_xml_path);
-    let control_xml =
-        fs::read_to_string(&control_xml_path).expect("Couldn't read copied XML fixture");
-    assert_eq!(control_xml.as_bytes(), original_xml.as_slice());
-    let metadata = r#"<Meta name="ExplicitAutoJoints">true</Meta>"#;
-    assert_eq!(control_xml.matches(metadata).count(), 1);
-    // Remove only the document metadata in the temporary copy so the original
-    // graph, references, and welds still exercise their unchanged snapshots.
-    fs::write(&control_xml_path, control_xml.replacen(metadata, "", 1)).unwrap();
-    run_build_test_at_path(test_name, control_dir.path());
-
-    assert_eq!(fs::read(&xml_path).unwrap(), original_xml);
-}
-
 fn run_build_test(test_name: &str) {
-    let input_path = Path::new(BUILD_TESTS_PATH).join(test_name);
-    run_build_test_at_path(test_name, &input_path);
-}
-
-fn run_build_test_at_path(test_name: &str, input_path: &Path) {
     let working_dir = get_working_dir_path();
+
+    let input_path = Path::new(BUILD_TESTS_PATH).join(test_name);
 
     let output_dir = tempdir().expect("couldn't create temporary directory");
     let output_path = output_dir.path().join(format!("{}.rbxmx", test_name));

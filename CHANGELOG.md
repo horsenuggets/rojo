@@ -31,11 +31,13 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
-* Preserved ordered native document metadata, including duplicate keys and empty-chunk
-  presence, through root Studio uploads, guarded directory syncback, project reloads and
-  binary builds. Unsupported nested, XML and live conversions fail before discarding it.
-  Syncback binds writes to the initial managed filesystem observations, refusing concurrent
-  edits and directory replacements whose existing contents were not completely observed.
+* Skipped the generated `ExplicitAutoJoints` document metadata that Studio adds to nearly
+  every upload and binary `--input` file, instead of refusing it. It is never stored in
+  project or meta files. Any other document metadata still refuses.
+* Bound syncback writes to the initial managed filesystem observations, refusing
+  concurrent edits and directory replacements whose existing contents were not completely
+  observed. Targets outside the project folder now refuse while planning, before the
+  confirmation prompt.
 * Identified refused Studio-upload chunks by escaped tag, exact tag bytes, chunk index,
   and decoded length without disclosing payloads or weakening preservation checks.
 

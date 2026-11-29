@@ -2,7 +2,6 @@
 source: tests/rojo_test/syncback_util.rs
 expression: "String::from_utf8_lossy(&output.stdout)"
 ---
-Writing default.project.json
 Writing src/module.meta.json
 Writing src/module.modulescript
 Writing src/text.text

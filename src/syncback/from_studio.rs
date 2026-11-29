@@ -36,7 +36,6 @@ pub struct ManifestEntry {
 #[derive(Debug)]
 pub struct AssembledPlace {
     pub dom: WeakDom,
-    pub metadata: Option<crate::NativeDocumentMetadata>,
 
     /// Manifest entries that Studio left out of the serialized buffer.
     pub dropped: Vec<ManifestEntry>,
@@ -126,14 +125,13 @@ pub fn assemble_place(
     manifest: &[ManifestEntry],
     current_camera: Option<&[usize]>,
 ) -> anyhow::Result<AssembledPlace> {
-    let document = if bytes.is_empty() {
-        crate::NativeDocument::without_metadata(WeakDom::new(InstanceBuilder::new("DataModel")))
+    let mut dom = if bytes.is_empty() {
+        WeakDom::new(InstanceBuilder::new("DataModel"))
     } else {
-        crate::NativeDocument::from_binary(bytes)
-            .context("Cannot preserve the serialized place from Studio")?
+        crate::cli::ensure_upload_safe(bytes)
+            .context("Cannot preserve the serialized place from Studio")?;
+        rbx_binary::from_reader(bytes).context("Could not decode the place from Studio")?
     };
-    let mut dom = document.dom;
-    let metadata = document.metadata;
     let root_ref = dom.root_ref();
     dom.root_mut().class = ustr("DataModel");
     dom.root_mut().name = "DataModel".to_owned();
@@ -205,11 +203,7 @@ pub fn assemble_place(
         }
     }
 
-    Ok(AssembledPlace {
-        dom,
-        metadata,
-        dropped,
-    })
+    Ok(AssembledPlace { dom, dropped })
 }
 
 /// Copies each service's properties from the project's tree, keeping any the
