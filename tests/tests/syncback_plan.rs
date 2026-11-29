@@ -171,8 +171,25 @@ fn plans_write_only_their_file_repeat_exactly_and_match_the_real_write() {
     assert!(changed_fixtures > 10);
 }
 
-/// A small project whose place adds a script, removes another and adds metadata, each
-/// holding a sentinel that must never reach the plan.
+/// Insert an uncompressed leading META chunk with one entry, as Studio saves it.
+fn with_leading_metadata(bytes: &[u8], key: &str, value: &str) -> Vec<u8> {
+    let mut payload = 1_u32.to_le_bytes().to_vec();
+    for text in [key, value] {
+        payload.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        payload.extend_from_slice(text.as_bytes());
+    }
+    let mut output = bytes[..32].to_vec();
+    output.extend_from_slice(b"META");
+    output.extend_from_slice(&0_u32.to_le_bytes());
+    output.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    output.extend_from_slice(&0_u32.to_le_bytes());
+    output.extend_from_slice(&payload);
+    output.extend_from_slice(&bytes[32..]);
+    output
+}
+
+/// A small project whose place adds a script and removes another, each holding a
+/// sentinel that must never reach the plan.
 fn sentinel_project(base: &Path) -> (PathBuf, PathBuf) {
     let project = base.join("project");
     fs_err::create_dir_all(project.join("src")).unwrap();
@@ -197,27 +214,13 @@ fn sentinel_project(base: &Path) -> (PathBuf, PathBuf) {
     );
     let mut bytes = Vec::new();
     rbx_binary::to_writer(&mut bytes, &dom, &[storage]).unwrap();
-
-    // Insert a native document metadata chunk after the header, as Studio writes it.
-    let mut payload = 1_u32.to_le_bytes().to_vec();
-    for value in ["PlanKey", PAYLOAD_SENTINEL] {
-        payload.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        payload.extend_from_slice(value.as_bytes());
-    }
-    let mut place = bytes[..32].to_vec();
-    place.extend_from_slice(b"META");
-    place.extend_from_slice(&0_u32.to_le_bytes());
-    place.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    place.extend_from_slice(&0_u32.to_le_bytes());
-    place.extend_from_slice(&payload);
-    place.extend_from_slice(&bytes[32..]);
     let input = base.join("input.rbxl");
-    fs_err::write(&input, place).unwrap();
+    fs_err::write(&input, bytes).unwrap();
     (project, input)
 }
 
 #[test]
-fn plans_describe_changes_without_contents_or_metadata_values() {
+fn plans_describe_changes_without_contents() {
     let dir = tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let (project, input) = sentinel_project(&base);
@@ -233,24 +236,56 @@ fn plans_describe_changes_without_contents_or_metadata_values() {
         .iter()
         .map(|file| file["path"].as_str().unwrap())
         .collect();
-    assert_eq!(added, ["default.project.json", "src/Module.luau"]);
+    assert_eq!(added, ["src/Module.luau"]);
     assert_eq!(plan["removedFiles"], json!(["src/Old.luau"]));
-    assert_eq!(
-        plan["metadata"],
-        json!({
-            "changed": true,
-            "presentBefore": false,
-            "presentAfter": true,
-            "keysAdded": ["PlanKey"],
-            "keysRemoved": [],
-            "keysModified": [],
-        })
-    );
+    assert!(plan.get("metadata").is_none(), "{text}");
     // The real write must still carry the payloads the plan leaves out.
     assert_success(&syncback(&project, &input, &[]));
-    assert!(fs_err::read_to_string(project.join("default.project.json"))
+    assert!(fs_err::read_to_string(project.join("src/Module.luau"))
         .unwrap()
         .contains(PAYLOAD_SENTINEL));
+}
+
+/// Plans read binary inputs under the same metadata rule as the real write. Generated
+/// `ExplicitAutoJoints` metadata is skipped, and any other metadata refuses without
+/// echoing its value or writing a plan.
+#[test]
+fn plans_follow_the_write_metadata_rule() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (project, input) = sentinel_project(&base);
+    let plain = base.join("plain.json");
+    assert_success(&plan(&project, &input, &plain));
+    let place = fs_err::read(&input).unwrap();
+
+    let generated = base.join("generated.rbxl");
+    fs_err::write(
+        &generated,
+        with_leading_metadata(&place, "ExplicitAutoJoints", "true"),
+    )
+    .unwrap();
+    let file = base.join("generated.json");
+    assert_success(&plan(&project, &generated, &file));
+    assert_eq!(fs_err::read(&file).unwrap(), fs_err::read(&plain).unwrap());
+
+    let other = base.join("other.rbxl");
+    fs_err::write(
+        &other,
+        with_leading_metadata(&place, "OtherKey", PAYLOAD_SENTINEL),
+    )
+    .unwrap();
+    let before = fixture_tree(&base);
+    let file = base.join("other.json");
+    for output in [
+        plan(&project, &other, &file),
+        syncback(&project, &other, &[]),
+    ] {
+        assert!(!output.status.success());
+        let stderr = stderr(&output);
+        assert!(stderr.contains("native chunk \"META\""), "{stderr}");
+        assert!(!stderr.contains(PAYLOAD_SENTINEL), "{stderr}");
+        assert_eq!(fixture_tree(&base), before);
+    }
 }
 
 #[test]

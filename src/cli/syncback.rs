@@ -142,7 +142,6 @@ impl SyncbackCommand {
             }
         }
 
-        let planned_metadata = plan_path.as_ref().map(|_| document.metadata.clone());
         let syncback_timer = Instant::now();
         eprintln!("Beginning syncback...");
         let snapshot = syncback_document(
@@ -164,11 +163,7 @@ impl SyncbackCommand {
 
         if let Some(plan_path) = &plan_path {
             let preview = snapshot.preview_document_write(base_path, session_old.vfs())?;
-            let plan = SyncbackPlan::new(
-                &preview,
-                session_old.root_project().native_document_metadata.as_ref(),
-                planned_metadata.flatten().as_ref(),
-            )?;
+            let plan = SyncbackPlan::new(&preview)?;
             fs_err::write(plan_path, plan.to_json()?)?;
             eprintln!(
                 "Wrote the syncback plan to \"{}\" without changing the project.",

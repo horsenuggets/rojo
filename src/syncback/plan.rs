@@ -1,8 +1,7 @@
 //! The JSON plan that `rojo syncback --plan` writes instead of changing the project.
 //!
-//! A plan describes paths, byte lengths, counts and metadata keys only. It never holds
-//! file contents, metadata values or hashes, since small files can be brute-forced
-//! from a hash.
+//! A plan describes paths, byte lengths and counts only. It never holds file contents
+//! or hashes, since small files can be brute-forced from a hash.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -34,7 +33,6 @@ pub(crate) struct SyncbackPlan {
     shared_edits: Vec<PlannedFile>,
     /// The disjoint trees the write replaces as one transaction.
     replacement_roots: Vec<PlannedRoot>,
-    metadata: MetadataChange,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -66,18 +64,6 @@ enum PreimageKind {
     Directory,
 }
 
-/// Native document metadata keys whose values change, without any of the values.
-#[derive(Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct MetadataChange {
-    changed: bool,
-    present_before: bool,
-    present_after: bool,
-    keys_added: Vec<String>,
-    keys_removed: Vec<String>,
-    keys_modified: Vec<String>,
-}
-
 #[derive(Default)]
 struct TreeChanges {
     added_files: BTreeSet<PlannedFile>,
@@ -87,20 +73,13 @@ struct TreeChanges {
 }
 
 impl SyncbackPlan {
-    /// Builds a plan from a staged document write and the native document metadata
-    /// before and after it.
-    pub(crate) fn new(
-        preview: &DocumentPreview,
-        metadata_before: Option<&crate::NativeDocumentMetadata>,
-        metadata_after: Option<&crate::NativeDocumentMetadata>,
-    ) -> io::Result<Self> {
+    /// Builds a plan from a staged document write.
+    pub(crate) fn new(preview: &DocumentPreview) -> io::Result<Self> {
         build(
             &preview.root,
             &preview.project,
             &preview.entries,
             &preview.shared_edits,
-            metadata_before.map(|metadata| metadata.entries()),
-            metadata_after.map(|metadata| metadata.entries()),
         )
     }
 
@@ -118,8 +97,6 @@ fn build(
     project: &Path,
     entries: &[Replacement],
     shared_edits: &[(std::path::PathBuf, usize)],
-    metadata_before: Option<&[[String; 2]]>,
-    metadata_after: Option<&[[String; 2]]>,
 ) -> io::Result<SyncbackPlan> {
     let mut changes = TreeChanges::default();
     let mut replacement_roots = Vec::new();
@@ -157,7 +134,6 @@ fn build(
         removed_dirs: changes.removed_dirs.into_iter().collect(),
         shared_edits: shared,
         replacement_roots,
-        metadata: metadata_change(metadata_before, metadata_after),
     })
 }
 
@@ -296,41 +272,6 @@ fn preimage(snapshot: Option<&VfsSnapshot>) -> io::Result<Preimage> {
     Ok(Preimage { kind, files, dirs })
 }
 
-fn group_metadata(entries: Option<&[[String; 2]]>) -> BTreeMap<&str, Vec<&str>> {
-    let mut keys: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for [key, value] in entries.unwrap_or_default() {
-        keys.entry(key).or_default().push(value);
-    }
-    keys
-}
-
-/// Groups values by key, so a key is modified when its ordered values change.
-fn metadata_change(
-    before: Option<&[[String; 2]]>,
-    after: Option<&[[String; 2]]>,
-) -> MetadataChange {
-    let (old, new) = (group_metadata(before), group_metadata(after));
-    let mut change = MetadataChange {
-        changed: before != after,
-        present_before: before.is_some(),
-        present_after: after.is_some(),
-        ..Default::default()
-    };
-    for (key, values) in &new {
-        match old.get(key) {
-            None => change.keys_added.push((*key).to_owned()),
-            Some(previous) if previous != values => change.keys_modified.push((*key).to_owned()),
-            Some(_) => {}
-        }
-    }
-    change.keys_removed = old
-        .keys()
-        .filter(|key| !new.contains_key(*key))
-        .map(|key| (*key).to_owned())
-        .collect();
-    change
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,13 +287,6 @@ mod tests {
             expected,
             desired,
         }
-    }
-
-    fn entries(pairs: &[(&str, &str)]) -> Vec<[String; 2]> {
-        pairs
-            .iter()
-            .map(|(key, value)| [(*key).to_owned(), (*value).to_owned()])
-            .collect()
     }
 
     fn sample() -> SyncbackPlan {
@@ -390,12 +324,6 @@ mod tests {
                 replacement("Added.luau", None, Some(VfsSnapshot::file("12345"))),
             ],
             &[(PathBuf::from("/project/.gitattributes"), 7)],
-            Some(&entries(&[("kept", "a"), ("edited", "1"), ("gone", "z")])),
-            Some(&entries(&[
-                ("kept", "a"),
-                ("edited", "2"),
-                ("new", "SECRET"),
-            ])),
         )
         .unwrap()
     }
@@ -469,68 +397,13 @@ mod tests {
     }
 
     #[test]
-    fn plans_never_hold_contents_or_metadata_values() {
+    fn plans_never_hold_contents() {
         let json = String::from_utf8(sample().to_json().unwrap()).unwrap();
-        for payload in ["same", "newer", "abc", "12345", "SECRET", "\"z\""] {
+        for payload in ["same", "newer", "abc", "12345", "\"old\"", "gone\""] {
             assert!(!json.contains(payload), "{payload} leaked into {json}");
         }
         assert!(json.ends_with("}\n"));
         assert_eq!(sample().to_json().unwrap(), json.as_bytes());
-    }
-
-    /// Walks absent, empty and keyed metadata on both sides of the change.
-    #[test]
-    fn metadata_changes_report_keys_and_presence_only() {
-        let cases: [Option<Vec<[String; 2]>>; 6] = [
-            None,
-            Some(Vec::new()),
-            Some(entries(&[("a", "1")])),
-            Some(entries(&[("a", "2")])),
-            Some(entries(&[("a", "1"), ("a", "2")])),
-            Some(entries(&[("a", "1"), ("b", "1")])),
-        ];
-        for before in &cases {
-            for after in &cases {
-                let change = metadata_change(before.as_deref(), after.as_deref());
-                assert_eq!(change.changed, before != after);
-                assert_eq!(change.present_before, before.is_some());
-                assert_eq!(change.present_after, after.is_some());
-                let keys = |entries: &Option<Vec<[String; 2]>>| -> BTreeSet<String> {
-                    entries
-                        .iter()
-                        .flatten()
-                        .map(|[key, _]| key.clone())
-                        .collect()
-                };
-                let (old, new) = (keys(before), keys(after));
-                assert_eq!(
-                    change.keys_added,
-                    new.difference(&old).cloned().collect::<Vec<_>>()
-                );
-                assert_eq!(
-                    change.keys_removed,
-                    old.difference(&new).cloned().collect::<Vec<_>>()
-                );
-                for key in &change.keys_modified {
-                    assert!(old.contains(key) && new.contains(key));
-                }
-                // Same keys with different values or duplicates are modifications.
-                if !change.changed {
-                    assert!(change.keys_modified.is_empty());
-                }
-            }
-        }
-        let change = metadata_change(
-            Some(&entries(&[("a", "1")])),
-            Some(&entries(&[("a", "1"), ("a", "2")])),
-        );
-        assert_eq!(change.keys_modified, ["a"]);
-        // Reordering distinct keys changes the document but no single key.
-        let change = metadata_change(
-            Some(&entries(&[("a", "1"), ("b", "1")])),
-            Some(&entries(&[("b", "1"), ("a", "1")])),
-        );
-        assert!(change.changed && change.keys_modified.is_empty());
     }
 
     #[test]
