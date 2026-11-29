@@ -26,6 +26,9 @@ use crate::{
 
 use super::{resolve_path, serve::resolve_bind_address, GlobalOptions};
 
+mod plan_output;
+use plan_output::PlanOutput;
+
 const UNKNOWN_INPUT_KIND_ERR: &str = "Could not detect what kind of file was inputted. \
                                        Expected input file to end in .rbxl, .rbxlx, .rbxm, or .rbxmx.";
 
@@ -104,10 +107,10 @@ impl SyncbackCommand {
             project_start_timer.elapsed().as_secs_f32()
         );
         // Refuse before waiting on Studio, which can take a while.
-        let plan_path = self
+        let plan_output = self
             .plan
             .as_deref()
-            .map(|path| plan_output_path(path, session_old.root_project().folder_location()))
+            .map(|path| PlanOutput::acquire(path, session_old.root_project().folder_location()))
             .transpose()?;
 
         let dom_start_timer = Instant::now();
@@ -161,13 +164,13 @@ impl SyncbackCommand {
             list_files(&snapshot, global.color.into(), base_path)?;
         }
 
-        if let Some(plan_path) = &plan_path {
+        if let Some(output) = &plan_output {
             let preview = snapshot.preview_document_write(base_path, session_old.vfs())?;
             let plan = SyncbackPlan::new(&preview)?;
-            fs_err::write(plan_path, plan.to_json()?)?;
+            output.write(&plan.to_json()?)?;
             eprintln!(
                 "Wrote the syncback plan to \"{}\" without changing the project.",
-                plan_path.display()
+                output.path().display()
             );
         } else if !self.dry_run {
             if !self.non_interactive {
@@ -250,41 +253,6 @@ impl SyncbackCommand {
         inherit_service_properties(&mut dom, session.tree().inner());
         Ok(dom)
     }
-}
-
-/// Resolves where `--plan` writes, following symbolic links, and refuses anything
-/// inside the project so that planning never changes it.
-fn plan_output_path(path: &Path, root: &Path) -> anyhow::Result<PathBuf> {
-    let path = resolve_path(path)?;
-    let canonical = match fs_err::canonicalize(&path) {
-        Ok(canonical) => canonical,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // A dangling link would be followed by the write, wherever it points.
-            anyhow::ensure!(
-                fs_err::symlink_metadata(&path).is_err(),
-                "Refused to write the plan through the dangling symbolic link \"{}\".",
-                path.display()
-            );
-            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                anyhow::bail!("The plan path \"{}\" has no file name.", path.display());
-            };
-            fs_err::canonicalize(parent)?.join(name)
-        }
-        Err(error) => return Err(error.into()),
-    };
-    let root = fs_err::canonicalize(root)?;
-    anyhow::ensure!(
-        !canonical.starts_with(&root),
-        "Refused to write the plan to \"{}\", which is inside the project folder \"{}\". Choose a path outside the project.",
-        canonical.display(),
-        root.display()
-    );
-    anyhow::ensure!(
-        !canonical.is_dir(),
-        "Refused to write the plan to \"{}\", which is a directory.",
-        canonical.display()
-    );
-    Ok(canonical)
 }
 
 fn plural(count: usize, singular: &str, plural: &str) -> String {
@@ -420,23 +388,31 @@ fn plan_output_paths_inside_the_project_are_refused() {
         root.join("src/plan.json"),
         base.join("outside/../project/plan.json"),
     ] {
-        let error = plan_output_path(&inside, &root).unwrap_err().to_string();
+        let error = PlanOutput::acquire(&inside, &root)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("inside the project folder"), "{error}");
     }
-    assert!(plan_output_path(&base, &root).is_err());
+    assert!(PlanOutput::acquire(&base, &root).is_err());
     assert_eq!(
-        plan_output_path(&base.join("plan.json"), &root).unwrap(),
+        PlanOutput::acquire(&base.join("plan.json"), &root)
+            .unwrap()
+            .path(),
         base.join("plan.json")
     );
-    assert!(plan_output_path(&base.join("missing/plan.json"), &root).is_err());
+    assert!(PlanOutput::acquire(&base.join("missing/plan.json"), &root).is_err());
     #[cfg(unix)]
     {
         let link = base.join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
-        assert!(plan_output_path(&link.join("plan.json"), &root).is_err());
+        assert!(PlanOutput::acquire(&link.join("plan.json"), &root).is_err());
         let dangling = base.join("dangling.json");
         std::os::unix::fs::symlink(root.join("absent.json"), &dangling).unwrap();
-        let error = plan_output_path(&dangling, &root).unwrap_err().to_string();
+        let error = PlanOutput::acquire(&dangling, &root)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(error.contains("dangling symbolic link"), "{error}");
     }
     // Refusals never create the plan file.

@@ -220,6 +220,29 @@ fn sentinel_project(base: &Path) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+fn plans_replace_outside_hard_links_without_changing_project_files() {
+    for target in ["src/Old.luau", "default.project.json"] {
+        let dir = tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (project, input) = sentinel_project(&base);
+        let file = base.join("plan.json");
+        fs_err::hard_link(project.join(target), &file).unwrap();
+        let before = without(&fixture_tree(&base), &base, &[&file]);
+
+        for _ in 0..2 {
+            assert_success(&plan(&project, &input, &file));
+            assert_eq!(
+                without(&fixture_tree(&base), &base, &[&file]),
+                before,
+                "Planning changed the project through a hard link to {target}"
+            );
+            let output: Value = serde_json::from_slice(&fs_err::read(&file).unwrap()).unwrap();
+            assert_eq!(output["version"], 1);
+        }
+    }
+}
+
+#[test]
 fn plans_describe_changes_without_contents() {
     let dir = tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
