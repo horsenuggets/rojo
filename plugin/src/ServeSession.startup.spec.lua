@@ -83,6 +83,41 @@ return function()
 		return session, control
 	end
 
+	for _, identity in
+		{
+			{ projectName = "Other", sessionId = "replacement" },
+			{ projectName = "Startup", sessionId = "changed-again" },
+		}
+	do
+		it(`should refuse recovery handshake {identity.projectName}/{identity.sessionId} before reading`, function()
+			local session, control = fixture()
+			session.__expectedServerIdentity = { projectName = "Startup", sessionId = "replacement" }
+			session.__apiContext.connect = function()
+				return Promise.resolve(identity)
+			end
+			session:start()
+			expect(session:getStatus()).to.equal(ServeSession.Status.Disconnected)
+			expect(#control.reads).to.equal(0)
+			expect(#control.hydrated).to.equal(0)
+			expect(#control.applied).to.equal(0)
+			expect(control.sockets).to.equal(0)
+		end)
+	end
+
+	it("should start recovery after its actual handshake matches the probed identity", function()
+		local session, control = fixture()
+		session.__expectedServerIdentity = { projectName = "Startup", sessionId = "replacement" }
+		session.__apiContext.connect = function()
+			return Promise.resolve({ projectName = "Startup", sessionId = "replacement", rootInstanceId = "ROOT" })
+		end
+		session:start()
+		expect(#control.reads).to.equal(1)
+		control.answer(1)
+		expect(session:getStatus()).to.equal(ServeSession.Status.Connected)
+		expect(control.sockets).to.equal(1)
+		session:stop()
+	end)
+
 	for _, closed in { false, true } do
 		it(`should finalize a current rejected startup read with API closed {closed}`, function()
 			local session, control = fixture()

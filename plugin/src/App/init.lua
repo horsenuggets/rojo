@@ -29,6 +29,7 @@ local ignorePlaceIds = require(Plugin.ignorePlaceIds)
 local timeUtil = require(Plugin.timeUtil)
 local Theme = require(script.Theme)
 
+local LiveEditReconnect = require(script.LiveEditReconnect)
 local Page = require(script.Page)
 local Notifications = require(script.Components.Notifications)
 local Tooltip = require(script.Components.Tooltip)
@@ -72,6 +73,7 @@ function App:init()
 	self.knownProjects = {}
 	self.notifId = 0
 	self.liveEditConnection = self:readLiveEditMarker()
+	self.sessionGeneration = 0
 
 	self.waypointConnection = ChangeHistoryService.OnUndo:Connect(function(action: string)
 		-- A plain prefix comparison, because "+" in the prefix is special in patterns.
@@ -761,10 +763,12 @@ local function finishSession(self, lifetime, details, stop)
 	})
 end
 
-function App:startSession()
+function App:startSession(reconnectInfo)
 	if self.serveSession ~= nil or (self.sessionLifetime and self.sessionLifetime.active) then
 		return
 	end
+	self.sessionGeneration = (self.sessionGeneration or 0) + 1
+	local generation = self.sessionGeneration
 	self.liveEditConnection = self:readLiveEditMarker()
 	if self.liveEditMarkerError ~= nil then
 		self:setState({ appStatus = AppStatus.Error, errorMessage = self.liveEditMarkerError })
@@ -803,7 +807,6 @@ function App:startSession()
 	end
 
 	local host, port = self:getHostAndPort()
-
 	local baseUrl = toBaseUrl(host, port)
 	local apiContext = ApiContext.new(baseUrl)
 	if not isCurrent() then
@@ -816,6 +819,10 @@ function App:startSession()
 	local twoWaySync = if liveEdit then true else Settings:get("twoWaySync")
 
 	local marker = if liveEdit then self.liveEditConnection else nil
+	-- Session-bound markers and retained drafts must never adopt a replacement ID.
+	local legacyLiveEdit = marker ~= nil and marker.sessionId == nil
+	local recovery = self.liveEditRecovery
+	local recovering = legacyLiveEdit and recovery ~= nil and recovery.baseUrl == baseUrl
 	local key = if marker and marker.sessionId
 		then DirectionPolicy.resumeKey(baseUrl, marker.sessionId, marker.direction)
 		else nil
@@ -838,6 +845,12 @@ function App:startSession()
 			twoWaySync = twoWaySync,
 			twoWaySyncAuthority = if liveEdit then "Filesystem" else nil,
 			liveEditMarker = marker,
+			expectedServerIdentity = if recovering
+				then {
+					projectName = recovery.projectName,
+					sessionId = reconnectInfo and reconnectInfo.sessionId,
+				}
+				else nil,
 		})
 	end
 	if not isCurrent() then
@@ -925,6 +938,7 @@ function App:startSession()
 	end
 	self.cleanupPostcommit = cleanupPostcommit
 
+	local connectedProject = nil
 	serveSession:onStatusChanged(function(status, details)
 		if not isCurrent() then
 			return
@@ -951,6 +965,10 @@ function App:startSession()
 				text = "Connecting to session...",
 			})
 		elseif status == ServeSession.Status.Connected then
+			connectedProject = details
+			if recovering and self.liveEditRecovery == recovery then
+				self.liveEditRecovery = nil
+			end
 			self.knownProjects[details] = true
 			self:setPriorSyncInfo(host, port, details)
 			if not isStatusCurrent() then
@@ -975,7 +993,58 @@ function App:startSession()
 				text = string.format("Connected to session '%s' at %s.", details, address),
 			})
 		elseif status == ServeSession.Status.Disconnected then
+			local previous = nil
+			if details ~= nil and legacyLiveEdit and next(self.resumableSessions or {}) == nil then
+				previous = self.liveEditRecovery
+				if connectedProject ~= nil then
+					previous = {
+						baseUrl = baseUrl,
+						projectName = connectedProject,
+						sessionId = apiContext.__sessionId,
+					}
+					-- Publish recovery review before cleanup can reentrantly start a retry.
+					self.liveEditRecovery = previous
+				end
+			end
 			finishSession(self, lifetime, details, false)
+			if previous ~= nil and previous.baseUrl == baseUrl then
+				local function canReconnect()
+					if
+						generation ~= self.sessionGeneration
+						or self.sessionLifetime ~= lifetime
+						or self.liveEditRecovery ~= previous
+						or self.serveSession ~= nil
+						or next(self.resumableSessions or {}) ~= nil
+					then
+						return false
+					end
+					local currentHost, currentPort = self:getHostAndPort()
+					local currentMarker = self:readLiveEditMarker()
+					return currentMarker ~= nil
+						and currentMarker.sessionId == nil
+						and toBaseUrl(currentMarker.host, currentMarker.port) == baseUrl
+						and toBaseUrl(currentHost, currentPort) == baseUrl
+				end
+				if canReconnect() then
+					task.spawn(function()
+						LiveEditReconnect(previous, {
+							connect = function(info)
+								self:startSession(info)
+							end,
+							isCurrent = canReconnect,
+							read = function()
+								local probe = ApiContext.new(baseUrl)
+								local ok, info = probe:connect():await()
+								probe:disconnect()
+								return if ok then info else nil
+							end,
+							wait = function()
+								task.wait(1)
+							end,
+						})
+					end)
+				end
+			end
 		end
 	end)
 
@@ -988,20 +1057,22 @@ function App:startSession()
 			return "Accept"
 		end
 
-		-- Play solo auto-connect does not require confirmation
-		if self:isAutoConnectPlaytestServerAvailable() then
+		-- Play solo auto-connect skips initial confirmation, not recovery review.
+		if not recovering and self:isAutoConnectPlaytestServerAvailable() then
 			Log.trace("Accepting patch without confirmation because play solo auto-connect is enabled")
 			return "Accept"
 		end
 
 		-- A live edit place was built from the same tree the server sends, so
 		-- its initial patch only lines the two up.
-		if liveEdit then
+		if liveEdit and not recovering then
 			Log.trace("Accepting patch without confirmation because this is a live edit place")
 			return "Accept"
 		end
 
-		local confirmationBehavior = Settings:get("confirmationBehavior")
+		-- A restart can leave Studio edits that never reached disk. Reconnect
+		-- automatically only for an empty diff; review divergent drafts first.
+		local confirmationBehavior = if recovering then "Always" else Settings:get("confirmationBehavior")
 		if confirmationBehavior == "Initial" then
 			-- Only confirm if we haven't synced this project yet this session
 			if self.knownProjects[serverInfo.projectName] then
@@ -1087,7 +1158,13 @@ function App:startSession()
 			return "Abort"
 		end
 		local response = self.confirmationEvent:Wait()
-		return if isConfirmationCurrent() then response else "Abort"
+		if not isConfirmationCurrent() then
+			return "Abort"
+		end
+		if response == "Abort" then
+			self.sessionGeneration += 1
+		end
+		return response
 	end)
 
 	if isCurrent() then
@@ -1096,6 +1173,8 @@ function App:startSession()
 end
 
 function App:endSession()
+	-- Stop automatic probes, but keep the confirmation requirement for a later retry.
+	self.sessionGeneration = (self.sessionGeneration or 0) + 1
 	local lifetime = self.sessionLifetime
 	if lifetime == nil or not lifetime.active then
 		return
@@ -1226,6 +1305,7 @@ function App:render()
 						errorMessage = self.state.errorMessage,
 
 						onClose = function()
+							self:endSession()
 							self:setState({
 								appStatus = AppStatus.NotConnected,
 								toolbarIcon = Assets.Images.PluginButton,

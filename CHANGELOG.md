@@ -33,6 +33,11 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## `7.7.1-horse.2.18`
 
+* Destroyed allocated Studio addition clones when pruning fails, retaining warnings and
+  leaving their originals untracked.
+* Reconnected legacy marked live-edit places when the same project returns with a new
+  server session. Recovery retries are bounded and cancellable, and divergent drafts
+  require confirmation. Session-bound directional places retain their recovery safeguards.
 * Added repeatable `rojo syncback --from-studio --exclude-studio-child SERVICE/CHILD`
   capture exclusions. Names match case-sensitively at exactly one mapped service's direct
   child boundary, including every same-named sibling. The plugin checks only the child's
