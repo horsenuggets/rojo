@@ -779,10 +779,9 @@ impl ApiService {
         })
     }
 
-    /// Returns a list of all referent properties that point towards the
-    /// provided IDs. Used because the plugin does not store a RojoTree,
-    /// and referent properties need to be updated after the serialize
-    /// endpoint is used.
+    /// Returns referent properties owned by or pointing towards the provided IDs.
+    /// Binary replacements lose outgoing references to objects outside the serialized
+    /// subset, and incoming references still point to the old instances.
     async fn handle_api_ref_patch(self, request: Request<Body>) -> Response<Body> {
         let session_id = self.serve_session.session_id();
         let body = body::to_bytes(request.into_body()).await.unwrap();
@@ -812,8 +811,8 @@ impl ApiService {
                 let Variant::Ref(prop_value) = prop_value else {
                     continue;
                 };
-                if let Some(target_id) = request.ids.get(prop_value) {
-                    let instance_id = instance.id();
+                let instance_id = instance.id();
+                if request.ids.contains(&instance_id) || request.ids.contains(prop_value) {
                     let update =
                         instance_updates
                             .entry(instance_id)
@@ -827,7 +826,7 @@ impl ApiService {
                             });
                     update
                         .changed_properties
-                        .insert(*prop_name, Some(Variant::Ref(*target_id)));
+                        .insert(*prop_name, Some(Variant::Ref(*prop_value)));
                 }
             }
         }
@@ -1110,6 +1109,87 @@ fn parent_requirements(class: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::session_id::SessionId;
+
+    #[tokio::test]
+    async fn binary_replacement_ref_patch_restores_outgoing_and_incoming_references() {
+        use memofs::{InMemoryFs, Vfs, VfsSnapshot};
+
+        let mut backend = InMemoryFs::new();
+        backend
+            .load_snapshot(
+                "/project",
+                VfsSnapshot::dir([
+                    (
+                        "default.project.json",
+                        VfsSnapshot::file(
+                            r#"{"name":"References","tree":{"$className":"Folder","$path":"src"}}"#,
+                        ),
+                    ),
+                    (
+                        "src",
+                        VfsSnapshot::dir([(
+                            "init.meta.json",
+                            VfsSnapshot::file(
+                                r#"{"children":[
+                                    {"className":"Part","name":"A","attributes":{"Rojo_Id":"a"}},
+                                    {"className":"Part","name":"B","attributes":{"Rojo_Id":"b"}},
+                                    {"className":"Motor6D","name":"Joint","attributes":{"Rojo_Target_Part0":"a","Rojo_Target_Part1":"b"}},
+                                    {"className":"ObjectValue","name":"Incoming","attributes":{"Rojo_Target_Value":"b"}},
+                                    {"className":"ObjectValue","name":"Unrelated","attributes":{"Rojo_Target_Value":"a"}}
+                                ]}"#,
+                            ),
+                        )]),
+                    ),
+                ]),
+            )
+            .unwrap();
+        let session = Arc::new(ServeSession::new(Vfs::new(backend), "/project").unwrap());
+        let ids: HashMap<_, _> = {
+            let tree = session.tree();
+            tree.descendants(tree.get_root_id())
+                .map(|instance| (instance.name().to_owned(), instance.id()))
+                .collect()
+        };
+        let request = RefPatchRequest {
+            session_id: session.session_id(),
+            ids: [ids["Joint"], ids["B"]].into_iter().collect(),
+        };
+        let response = call(
+            session.clone(),
+            "127.0.0.1:1".parse().unwrap(),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/ref-patch")
+                .body(Body::from(serialize_msgpack(&request).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = body::to_bytes(response.into_body()).await.unwrap();
+        let response: RefPatchResponse<'_> = deserialize_msgpack(&bytes).unwrap();
+        let updates: HashMap<_, _> = response
+            .patch
+            .updated
+            .into_iter()
+            .map(|update| (update.id, update.changed_properties))
+            .collect();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[&ids["Joint"]].len(), 2);
+        assert_eq!(
+            updates[&ids["Joint"]][&ustr("Part0")],
+            Some(Variant::Ref(ids["A"]))
+        );
+        assert_eq!(
+            updates[&ids["Joint"]][&ustr("Part1")],
+            Some(Variant::Ref(ids["B"]))
+        );
+        assert_eq!(updates[&ids["Incoming"]].len(), 1);
+        assert_eq!(
+            updates[&ids["Incoming"]][&ustr("Value")],
+            Some(Variant::Ref(ids["B"]))
+        );
+        assert!(!updates.contains_key(&ids["Unrelated"]));
+    }
 
     fn recovery_session() -> (tempfile::TempDir, Arc<ServeSession>, Ref) {
         recovery_session_with_rules(serde_json::json!({}))
