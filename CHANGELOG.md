@@ -31,6 +31,12 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Silently skipped Studio additions whose clones are nil, without tracking or serializing
+  them. Clone and pruning failures still warn, and failed copies are destroyed.
+* Reconnected marked live-edit places when the same project returns with a new server
+  session, cancelling retries on disconnect and requiring confirmation for divergent
+  recovery drafts instead of silently overwriting them.
+
 ## `7.7.1-horse.2.10`
 
 * Stopped queued two-way sync writes from reaching the server after the filesystem replaced

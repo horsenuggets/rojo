@@ -28,6 +28,7 @@ local ignorePlaceIds = require(Plugin.ignorePlaceIds)
 local timeUtil = require(Plugin.timeUtil)
 local Theme = require(script.Theme)
 
+local LiveEditReconnect = require(script.LiveEditReconnect)
 local Page = require(script.Page)
 local Notifications = require(script.Components.Notifications)
 local Tooltip = require(script.Components.Tooltip)
@@ -71,6 +72,7 @@ function App:init()
 	self.knownProjects = {}
 	self.notifId = 0
 	self.liveEditConnection = self:readLiveEditMarker()
+	self.sessionGeneration = 0
 
 	self.waypointConnection = ChangeHistoryService.OnUndo:Connect(function(action: string)
 		-- A plain prefix comparison, because "+" in the prefix is special in patterns.
@@ -680,6 +682,12 @@ function App:useRunningConnectionInfo()
 end
 
 function App:startSession()
+	self.sessionGeneration += 1
+	local generation = self.sessionGeneration
+	local host, port = self:getHostAndPort()
+	local baseUrl = toBaseUrl(host, port)
+	local recovery = self.liveEditRecovery
+	local recovering = recovery ~= nil and recovery.baseUrl == baseUrl
 	local claimedLock, priorOwner = self:claimSyncLock()
 	if not claimedLock then
 		local msg = string.format("Could not sync because user '%s' is already syncing", tostring(priorOwner))
@@ -698,9 +706,6 @@ function App:startSession()
 		return
 	end
 
-	local host, port = self:getHostAndPort()
-
-	local baseUrl = toBaseUrl(host, port)
 	local apiContext = ApiContext.new(baseUrl)
 
 	-- A live edit place is a throwaway copy of the filesystem, so it always
@@ -772,6 +777,7 @@ function App:startSession()
 		end)
 	end)
 
+	local connectedProject = nil
 	serveSession:onStatusChanged(function(status, details)
 		if status == ServeSession.Status.Connecting then
 			if self.dismissSyncReminder then
@@ -787,6 +793,10 @@ function App:startSession()
 				text = "Connecting to session...",
 			})
 		elseif status == ServeSession.Status.Connected then
+			connectedProject = details
+			if self.liveEditRecovery == recovery then
+				self.liveEditRecovery = nil
+			end
 			self.knownProjects[details] = true
 			self:setPriorSyncInfo(host, port, details)
 			self:setRunningConnectionInfo(baseUrl)
@@ -827,6 +837,42 @@ function App:startSession()
 					text = tostring(details),
 					timeout = 10,
 				})
+				if liveEdit and generation == self.sessionGeneration then
+					local previous = self.liveEditRecovery
+					if connectedProject ~= nil then
+						previous = {
+							baseUrl = baseUrl,
+							projectName = connectedProject,
+							sessionId = apiContext.__sessionId,
+						}
+						self.liveEditRecovery = previous
+					end
+					if previous ~= nil and previous.baseUrl == baseUrl then
+						task.spawn(function()
+							LiveEditReconnect(previous, {
+								connect = function()
+									self:startSession()
+								end,
+								isCurrent = function()
+									local currentHost, currentPort = self:getHostAndPort()
+									return generation == self.sessionGeneration
+										and self.liveEditRecovery == previous
+										and self.serveSession == nil
+										and toBaseUrl(currentHost, currentPort) == baseUrl
+								end,
+								read = function()
+									local probe = ApiContext.new(baseUrl)
+									local ok, info = probe:connect():await()
+									probe:disconnect()
+									return if ok then info else nil
+								end,
+								wait = function()
+									task.wait(1)
+								end,
+							})
+						end)
+					end
+				end
 			else
 				self:setState({
 					appStatus = AppStatus.NotConnected,
@@ -846,20 +892,22 @@ function App:startSession()
 			return "Accept"
 		end
 
-		-- Play solo auto-connect does not require confirmation
-		if self:isAutoConnectPlaytestServerAvailable() then
+		-- Play solo auto-connect skips initial confirmation, not recovery review.
+		if not recovering and self:isAutoConnectPlaytestServerAvailable() then
 			Log.trace("Accepting patch without confirmation because play solo auto-connect is enabled")
 			return "Accept"
 		end
 
 		-- A live edit place was built from the same tree the server sends, so
 		-- its initial patch only lines the two up.
-		if liveEdit then
+		if liveEdit and not recovering then
 			Log.trace("Accepting patch without confirmation because this is a live edit place")
 			return "Accept"
 		end
 
-		local confirmationBehavior = Settings:get("confirmationBehavior")
+		-- A restart can leave Studio edits that never reached disk. Reconnect
+		-- automatically only for an empty diff; review divergent drafts first.
+		local confirmationBehavior = if recovering then "Always" else Settings:get("confirmationBehavior")
 		if confirmationBehavior == "Initial" then
 			-- Only confirm if we haven't synced this project yet this session
 			if self.knownProjects[serverInfo.projectName] then
@@ -935,12 +983,13 @@ function App:startSession()
 		return self.confirmationEvent:Wait()
 	end)
 
-	serveSession:start()
-
 	self.serveSession = serveSession
+	serveSession:start()
 end
 
 function App:endSession()
+	self.sessionGeneration += 1
+	-- Stop automatic probes, but keep the confirmation requirement for a later retry.
 	if self.serveSession == nil then
 		return
 	end
@@ -1083,6 +1132,7 @@ function App:render()
 						errorMessage = self.state.errorMessage,
 
 						onClose = function()
+							self:endSession()
 							self:setState({
 								appStatus = AppStatus.NotConnected,
 								toolbarIcon = Assets.Images.PluginButton,
