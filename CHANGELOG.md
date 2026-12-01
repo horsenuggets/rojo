@@ -31,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.18`
+
 * Preserved moved instance identities when a held directory creation event snapshots the
   destination before its rename arrives, using unique native ownership in the served tree.
 * Destroyed allocated Studio addition clones when pruning fails, retaining warnings and
