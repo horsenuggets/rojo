@@ -33,6 +33,11 @@ Making a new release? Simply add the new header with the version and date undern
 
 * Preserved moved instance identities when a held directory creation event snapshots the
   destination before its rename arrives, using unique native ownership in the served tree.
+* Destroyed allocated Studio addition clones when pruning fails, retaining warnings and
+  leaving their originals untracked.
+* Reconnected legacy marked live-edit places when the same project returns with a new
+  server session. Recovery retries are bounded and cancellable, and divergent drafts
+  require confirmation. Session-bound directional places retain their recovery safeguards.
 * Added repeatable `rojo syncback --from-studio --exclude-studio-child SERVICE/CHILD`
   capture exclusions. Names match case-sensitively at exactly one mapped service's direct
   child boundary, including every same-named sibling. The plugin checks only the child's

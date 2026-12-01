@@ -1,5 +1,303 @@
 return function()
 	local App = require(script.Parent)({}).component
+	local Plugin = script:FindFirstAncestor("Rojo").Plugin
+	local ApiContext = require(Plugin.ApiContext)
+	local PatchSet = require(Plugin.PatchSet)
+	local Promise = require(script:FindFirstAncestor("Rojo").Packages.Promise)
+	local ServeSession = require(Plugin.ServeSession)
+
+	local function confirmDraft(session)
+		local patch = PatchSet.newEmpty()
+		patch.added.NEW = { Id = "NEW", ClassName = "Folder", Name = "Unsaved", Properties = {}, Children = {} }
+		local patchTree = require(Plugin.PatchTree)
+		local oldBuild = patchTree.build
+		patchTree.build = function()
+			return {}
+		end
+		local ok, decision = pcall(session.confirm, {}, patch, { projectName = "Fixture" })
+		patchTree.build = oldBuild
+		assert(ok, tostring(decision))
+		return decision
+	end
+
+	local function withSessions(test)
+		local oldApiNew, oldSessionNew = ApiContext.new, ServeSession.new
+		local sessions, probes = {}, {}
+		ApiContext.new = function(baseUrl)
+			return {
+				__baseUrl = baseUrl,
+				__sessionId = "old",
+				connect = function()
+					table.insert(probes, baseUrl)
+					return Promise.resolve({ projectName = "Fixture", sessionId = "new" })
+				end,
+				disconnect = function() end,
+			}
+		end
+		ServeSession.new = function(config)
+			local session = { config = config }
+			session.getResumeKey = function()
+				return session.resumeKey
+			end
+			session.getSyncDirection = function()
+				return config.liveEditMarker and config.liveEditMarker.direction or "bidirectional"
+			end
+			session.resume = function(_, apiContext, marker)
+				config.apiContext, config.liveEditMarker = apiContext, marker
+			end
+			for _, name in { "hookPrecommit", "hookPostcommit" } do
+				session[name] = function()
+					return function() end
+				end
+			end
+			session.setSyncResultCallback = function() end
+			session.setUpdateLoadingTextCallback = function() end
+			session.onStatusChanged = function(_, callback)
+				session.status = callback
+			end
+			session.setConfirmCallback = function(_, callback)
+				session.confirm = callback
+			end
+			session.start = function() end
+			session.stop = function()
+				session.status(ServeSession.Status.Disconnected)
+			end
+			table.insert(sessions, session)
+			return session
+		end
+		local app = setmetatable({
+			readLiveEditMarker = function(self)
+				return self.liveEditConnection
+			end,
+			knownProjects = {},
+			liveEditConnection = { host = "localhost", port = "34901" },
+			sessionGeneration = 0,
+			confirmationEvent = {
+				Wait = function()
+					return "Abort"
+				end,
+			},
+			claimSyncLock = function()
+				return true
+			end,
+			getHostAndPort = function()
+				return "localhost", "34901"
+			end,
+			isAutoConnectPlaytestServerAvailable = function()
+				return false
+			end,
+			addNotification = function() end,
+			clearRunningConnectionInfo = function() end,
+			releaseSyncLock = function() end,
+			setPriorSyncInfo = function() end,
+			setRunningConnectionInfo = function() end,
+			state = {},
+			setState = function(self, update)
+				local changes = if type(update) == "function" then update(self.state) else update
+				for key, value in changes or {} do
+					self.state[key] = value
+				end
+			end,
+		}, { __index = App })
+		local ok, problem = pcall(test, app, sessions, probes)
+		app:endSession()
+		ApiContext.new, ServeSession.new = oldApiNew, oldSessionNew
+		assert(ok, tostring(problem))
+	end
+
+	for _, autoConnectPlaytest in { false, true } do
+		it(`should review recovery drafts with playtest auto-connect set to {autoConnectPlaytest}`, function()
+			withSessions(function(app, sessions)
+				app.isAutoConnectPlaytestServerAvailable = function()
+					return autoConnectPlaytest
+				end
+				app:startSession()
+				sessions[1].status(ServeSession.Status.Connected, "Fixture")
+				sessions[1].status(ServeSession.Status.Disconnected, "Server changed ID")
+				local deadline = os.clock() + 5
+				while #sessions < 2 and os.clock() < deadline do
+					task.wait()
+				end
+				expect(#sessions).to.equal(2)
+				expect(sessions[2].config.expectedServerIdentity.projectName).to.equal("Fixture")
+				expect(sessions[2].config.expectedServerIdentity.sessionId).to.equal("new")
+				expect(confirmDraft(sessions[2])).to.equal("Abort")
+				expect(sessions[2].confirm({}, PatchSet.newEmpty(), {})).to.equal("Accept")
+			end)
+		end)
+	end
+
+	for _, autoConnectPlaytest in { false, true } do
+		it(`should review manual recovery retries with playtest auto-connect set to {autoConnectPlaytest}`, function()
+			for _, disconnectFirst in { false, true } do
+				withSessions(function(app, sessions)
+					app.isAutoConnectPlaytestServerAvailable = function()
+						return autoConnectPlaytest
+					end
+					app:startSession()
+					sessions[1].status(ServeSession.Status.Connected, "Fixture")
+					sessions[1].status(ServeSession.Status.Disconnected, "Server changed ID")
+					if disconnectFirst then
+						app:endSession()
+					end
+					app:startSession()
+					expect(confirmDraft(sessions[2])).to.equal("Abort")
+					expect(sessions[2].confirm({}, PatchSet.newEmpty(), {})).to.equal("Accept")
+				end)
+			end
+		end)
+	end
+
+	it("should retain the original endpoint's recovery after connecting elsewhere", function()
+		withSessions(function(app, sessions)
+			local port = "34901"
+			app.getHostAndPort = function()
+				return "localhost", port
+			end
+			app:startSession()
+			sessions[1].status(ServeSession.Status.Connected, "Fixture")
+			sessions[1].status(ServeSession.Status.Disconnected, "Server changed ID")
+			local recovery = app.liveEditRecovery
+			app:endSession()
+			port = "34902"
+			app:startSession()
+			sessions[2].status(ServeSession.Status.Connected, "Other")
+			expect(app.liveEditRecovery).to.equal(recovery)
+			app:endSession()
+			port = "34901"
+			app:startSession()
+			expect(sessions[3].config.expectedServerIdentity.projectName).to.equal("Fixture")
+			expect(sessions[3].config.expectedServerIdentity.sessionId).to.equal(nil)
+			expect(confirmDraft(sessions[3])).to.equal("Abort")
+		end)
+	end)
+
+	it("should stop automatic retries after abort while retaining later recovery review", function()
+		withSessions(function(app, sessions)
+			app:startSession()
+			sessions[1].status(ServeSession.Status.Connected, "Fixture")
+			sessions[1].status(ServeSession.Status.Disconnected, "Server changed ID")
+			app:startSession()
+			local recovery = app.liveEditRecovery
+			expect(confirmDraft(sessions[2])).to.equal("Abort")
+			sessions[2].status(ServeSession.Status.Disconnected, "Sync aborted")
+			task.wait(1.1)
+			expect(#sessions).to.equal(2)
+			expect(app.liveEditRecovery).to.equal(recovery)
+			app:startSession()
+			expect(confirmDraft(sessions[3])).to.equal("Abort")
+		end)
+	end)
+
+	it("should retain recovery identity and budget after a failed replacement handshake", function()
+		withSessions(function(app, sessions)
+			app:startSession()
+			sessions[1].status(ServeSession.Status.Connected, "Fixture")
+			sessions[1].status(ServeSession.Status.Disconnected, "Server changed ID")
+			local deadline = os.clock() + 5
+			while #sessions < 2 and os.clock() < deadline do
+				task.wait()
+			end
+			expect(#sessions).to.equal(2)
+			local recovery = app.liveEditRecovery
+			recovery.remainingProbes = 1
+			sessions[2].status(ServeSession.Status.Disconnected, "The initial read failed")
+			deadline = os.clock() + 5
+			while #sessions < 3 and os.clock() < deadline do
+				task.wait()
+			end
+			expect(#sessions).to.equal(3)
+			expect(app.liveEditRecovery).to.equal(recovery)
+			expect(recovery.remainingProbes).to.equal(0)
+			expect(confirmDraft(sessions[3])).to.equal("Abort")
+			sessions[3].status(ServeSession.Status.Connected, "Fixture")
+			expect(app.liveEditRecovery).to.equal(nil)
+		end)
+	end)
+
+	it("should cancel recovery when the user disconnects and leave manual places alone", function()
+		for _, marked in { false, true } do
+			withSessions(function(app, sessions)
+				if not marked then
+					app.liveEditConnection = nil
+				end
+				app:startSession()
+				sessions[1].status(ServeSession.Status.Connected, "Fixture")
+				sessions[1].status(ServeSession.Status.Disconnected, "Server changed ID")
+				app:endSession()
+				task.wait()
+				expect(#sessions).to.equal(1)
+			end)
+		end
+	end)
+
+	it("should require recovery review for a retry started reentrantly during cleanup", function()
+		withSessions(function(app, sessions)
+			app:startSession()
+			sessions[1].status(ServeSession.Status.Connected, "Fixture")
+			app.releaseSyncLock = function()
+				app.releaseSyncLock = function() end
+				app:startSession()
+			end
+			sessions[1].status(ServeSession.Status.Disconnected, "Server changed ID")
+			expect(#sessions).to.equal(2)
+			expect(app.serveSession).to.equal(sessions[2])
+			expect(confirmDraft(sessions[2])).to.equal("Abort")
+		end)
+	end)
+
+	for _, retained in { false, true } do
+		it(`should preserve session-bound directional identity with retained drafts set to {retained}`, function()
+			withSessions(function(app, sessions, probes)
+				local Policy = require(Plugin.DirectionPolicy)
+				local marker = Policy.marker("localhost:34901", "old", "studio-to-fs")
+				local key = Policy.resumeKey("http://localhost:34901", "old", "studio-to-fs")
+				app.liveEditConnection = marker
+				app:startSession()
+				local original = sessions[1]
+				original.status(ServeSession.Status.Connected, "Fixture")
+				if retained then
+					original.resumeKey = key
+				end
+				original.status(ServeSession.Status.Disconnected, "The live edit server changed identity")
+				task.wait(1.1)
+				expect(#sessions).to.equal(1)
+				expect(#probes).to.equal(0)
+				expect(app.liveEditRecovery).to.equal(nil)
+				expect(app.liveEditConnection).to.equal(marker)
+				expect(marker.sessionId).to.equal("old")
+				expect(marker.direction).to.equal("studio-to-fs")
+				expect(app.state.appStatus).to.equal("Error")
+				if retained then
+					expect(app.resumableSessions[key]).to.equal(original)
+					app:startSession()
+					expect(app.serveSession).to.equal(original)
+					expect(original.config.liveEditMarker.sessionId).to.equal("old")
+					original.status(ServeSession.Status.Disconnected, "The live edit server changed identity")
+					expect(app.resumableSessions[key]).to.equal(original)
+					expect(app.liveEditRecovery).to.equal(nil)
+				end
+			end)
+		end)
+	end
+
+	it("should refuse a legacy recovery retry while directional drafts are retained", function()
+		withSessions(function(app, sessions, probes)
+			app:startSession()
+			sessions[1].status(ServeSession.Status.Connected, "Fixture")
+			sessions[1].status(ServeSession.Status.Disconnected, "Server changed ID")
+			local recovery = app.liveEditRecovery
+			local draft = {}
+			app.resumableSessions = { other = draft }
+			app:startSession()
+			expect(app.serveSession).to.equal(nil)
+			expect(#sessions).to.equal(1)
+			expect(#probes).to.equal(0)
+			expect(app.resumableSessions.other).to.equal(draft)
+			expect(app.liveEditRecovery).to.equal(recovery)
+			expect(app.state.errorMessage:find("automatic takeover was refused", 1, true) ~= nil).to.equal(true)
+		end)
+	end)
 
 	it("should not show sync reminders for the fork", function()
 		expect(App.checkSyncReminder({})).to.equal(nil)
@@ -64,14 +362,10 @@ return function()
 	end)
 
 	describe("session ownership", function()
-		local Plugin = script:FindFirstAncestor("Rojo").Plugin
-		local ApiContext = require(Plugin.ApiContext)
-		local PatchSet = require(Plugin.PatchSet)
 		local PatchTree = require(Plugin.PatchTree)
 		local InstanceMap = require(Plugin.InstanceMap)
 		local Timer = require(Plugin.Timer)
 		local createSourceSetter = require(Plugin.Reconciler.setSource)
-		local ServeSession = require(Plugin.ServeSession)
 		local Settings = require(Plugin.Settings)
 		local originalApiNew, originalSessionNew, originalGet
 		local app, options, onStart, onStop, onApi
