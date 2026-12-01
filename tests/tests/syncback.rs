@@ -3453,6 +3453,17 @@ fn script_kind_suffixes_round_trip() {
                     read_files(&project)
                 };
                 let first = sync(&input);
+                for (file, contents) in &first {
+                    if file.ends_with(".meta.json") {
+                        let metadata: serde_json::Value = serde_json::from_str(contents).unwrap();
+                        assert!(
+                            metadata["properties"].get("RunContext").is_none(),
+                            "Redundant RunContext in {file} with emitLegacyScripts {emit_legacy:?}, \
+                             instancesAsDirectories {directories}, custom rules {custom_rules}."
+                        );
+                        assert_ne!(metadata, serde_json::json!({}), "Empty metadata {file}");
+                    }
+                }
                 for (name, _, _, extension) in cases {
                     for children in [false, true] {
                         let file = if children {
@@ -3557,6 +3568,32 @@ fn script_kind_suffixes_round_trip() {
                     }
                 }
                 pretty_assertions::assert_eq!(sync(&output_path), first);
+
+                for (name, _, context, _) in cases {
+                    for children in [false, true] {
+                        let file = if children {
+                            format!("src/{name}WithChildren/init.meta.json")
+                        } else {
+                            format!("src/{name}.meta.json")
+                        };
+                        let mut metadata: serde_json::Value = first
+                            .get(&file)
+                            .map(|contents| serde_json::from_str(contents).unwrap())
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        if let Some(context) = context {
+                            metadata["properties"] = serde_json::json!({"RunContext": context});
+                        } else if first.contains_key(&file) {
+                            continue;
+                        }
+                        fs_err::write(
+                            project.join(&file),
+                            serde_json::to_vec_pretty(&metadata).unwrap(),
+                        )
+                        .unwrap();
+                    }
+                }
+                pretty_assertions::assert_eq!(sync(&output_path), first);
+                pretty_assertions::assert_eq!(sync(&input), updated);
             }
         }
     }
@@ -3859,6 +3896,7 @@ fn script_suffix_migration_review_regressions() {
                 "custom",
                 "nested",
                 "staged_collision",
+                "shared_sidecar",
                 "adjacent",
                 "fixed",
                 "ignored_context",
@@ -3995,6 +4033,30 @@ fn script_suffix_migration_review_regressions() {
                                     .with_property("Source", source),
                             );
                         }
+                    }
+                    "shared_sidecar" => {
+                        fs_err::create_dir_all(project.join("src/Holder")).unwrap();
+                        let parent =
+                            dom.insert(parent, InstanceBuilder::new("Folder").with_name("Holder"));
+                        for extension in ["lua", "luau"] {
+                            fs_err::write(
+                                project.join(format!("src/Holder/Effect.server.{extension}")),
+                                "return 1",
+                            )
+                            .unwrap();
+                        }
+                        dom.insert(
+                            parent,
+                            InstanceBuilder::new("Script")
+                                .with_name("Effect")
+                                .with_property("Source", "return 2")
+                                .with_property("RunContext", Enum::from_u32(contexts["Server"])),
+                        );
+                        fs_err::write(
+                            project.join("src/Holder/Effect.meta.json"),
+                            r#"{"properties":{"RunContext":"Server"}}"#,
+                        )
+                        .unwrap();
                     }
                     "adjacent" => {
                         fs_err::write(
@@ -4133,6 +4195,7 @@ fn script_suffix_migration_review_regressions() {
                     "custom"
                         | "nested"
                         | "staged_collision"
+                        | "shared_sidecar"
                         | "adjacent"
                         | "fixed"
                         | "ignored_context"
@@ -4162,10 +4225,10 @@ fn script_suffix_migration_review_regressions() {
                 if case.starts_with("ignore_")
                     || case.starts_with("rule_")
                     || (case.starts_with("nested_new_rule_") && !case.ends_with("valid"))
-                    || case == "staged_collision"
+                    || matches!(case, "staged_collision" | "shared_sidecar")
                 {
                     assert!(!output.status.success(), "{case} {output:?}");
-                    let message = if case == "staged_collision" {
+                    let message = if matches!(case, "staged_collision" | "shared_sidecar") {
                         "same destination"
                     } else if case.starts_with("rule_") || case.starts_with("nested_new_rule_") {
                         "incompatible sync rule"
@@ -4938,23 +5001,27 @@ fn check_jsonc_metadata_writer(
             );
         }
         assert!(!meta_path.with_extension("json").exists());
-        let updated: serde_json::Value =
-            serde_json::from_slice(&fs_err::read(&meta_path).unwrap()).unwrap();
-        if clearing {
-            assert_eq!(
-                updated,
-                if initializer {
-                    serde_json::json!({"childOrder": [{"file": "Retained"}]})
-                } else {
-                    serde_json::json!({})
-                }
-            );
+        if clearing && extension == "luau" && !initializer {
+            assert!(!meta_path.exists());
         } else {
-            assert_eq!(updated["name"], new_name);
-            if preserve_identity {
-                assert_eq!(updated["id"], "owner");
-                assert_eq!(updated["$schema"], "schema.json");
-                assert_eq!(updated["ignoreUnknownInstances"], true);
+            let updated: serde_json::Value =
+                serde_json::from_slice(&fs_err::read(&meta_path).unwrap()).unwrap();
+            if clearing {
+                assert_eq!(
+                    updated,
+                    if initializer {
+                        serde_json::json!({"childOrder": [{"file": "Retained"}]})
+                    } else {
+                        serde_json::json!({})
+                    }
+                );
+            } else {
+                assert_eq!(updated["name"], new_name);
+                if preserve_identity {
+                    assert_eq!(updated["id"], "owner");
+                    assert_eq!(updated["$schema"], "schema.json");
+                    assert_eq!(updated["ignoreUnknownInstances"], true);
+                }
             }
         }
         let files = read_files(&src);

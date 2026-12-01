@@ -1,7 +1,7 @@
 use std::{path::Path, str};
 
 use anyhow::Context as _;
-use memofs::{DirEntry, Vfs};
+use memofs::{DirEntry, IoResultExt as _, Vfs};
 use rbx_dom_weak::{
     types::{Enum, Variant},
     ustr, HashMapExt as _, UstrMap,
@@ -95,6 +95,41 @@ fn run_context_is_implied(snapshot: &SyncbackSnapshot) -> bool {
         snapshot.new_inst().properties.get(&ustr("RunContext"))
             == Some(&Variant::Enum(Enum::from_u32(value)))
     })
+}
+
+/// Equivalent instance trees can still contain an obsolete context override.
+/// Revisit those scripts so a full export can remove redundant sidecars too.
+pub(crate) fn needs_script_metadata_cleanup(
+    vfs: &Vfs,
+    old: crate::snapshot::InstanceWithMeta,
+    middleware: super::Middleware,
+) -> anyhow::Result<bool> {
+    let context_is_implied = implied_run_context(
+        middleware,
+        old.metadata().context.emit_legacy_scripts,
+    )
+    .is_some_and(|context| {
+        old.properties().get(&ustr("RunContext")) == Some(&Variant::Enum(Enum::from_u32(context)))
+    });
+    for path in &old.metadata().relevant_paths {
+        if !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".meta.json") || name.ends_with(".meta.jsonc"))
+        {
+            continue;
+        }
+        let Some(contents) = vfs.read(path).with_not_found()? else {
+            continue;
+        };
+        let metadata: serde_json::Value = crate::json::from_slice(&contents)?;
+        if metadata.as_object().is_some_and(|fields| fields.is_empty())
+            || (context_is_implied && metadata["properties"].get("RunContext").is_some())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Core routine for turning Lua files into snapshots.
@@ -297,6 +332,36 @@ pub(super) fn track_init_file(snapshot: &mut InstanceSnapshot, init_path: &Path)
     }
 }
 
+/// Full exports can remove empty sidecars because script suffixes declare their
+/// class and context. Scoped writes must clear overrides without removing paths,
+/// which requires the full export's transactional persistence.
+fn write_script_metadata<T: serde::Serialize>(
+    snapshot: &SyncbackSnapshot,
+    output: &mut FsSnapshot,
+    path: &Path,
+    metadata: &T,
+    empty: bool,
+) -> anyhow::Result<()> {
+    if empty && !snapshot.is_scoped() {
+        let (path, exists) = super::meta_file::metadata_write_path(snapshot.vfs(), path)?;
+        if exists {
+            // A newly created script can share its sidecar stem with another source.
+            // Only the sole tracked owner may remove that sidecar.
+            anyhow::ensure!(
+                snapshot.exclusively_owns_path(&path),
+                crate::syncback::OwnershipConflict(format!(
+                    "Another source owns the same destination {}",
+                    path.display()
+                ))
+            );
+            output.remove_file(path);
+        }
+        Ok(())
+    } else {
+        super::meta_file::write_metadata(snapshot.vfs(), output, path, metadata, empty)
+    }
+}
+
 pub fn syncback_lua<'sync>(
     snapshot: &SyncbackSnapshot<'sync>,
 ) -> anyhow::Result<SyncbackReturn<'sync>> {
@@ -349,8 +414,8 @@ pub fn syncback_lua<'sync>(
             .path
             .parent_err()?
             .join(format!("{}.meta.json", snapshot.file_stem()));
-        super::meta_file::write_metadata(
-            snapshot.vfs(),
+        write_script_metadata(
+            snapshot,
             &mut fs_snapshot,
             &meta_path,
             &meta,
@@ -440,8 +505,8 @@ pub fn syncback_lua_init<'sync>(
         }
 
         let meta_path = snapshot.path.join("init.meta.json");
-        super::meta_file::write_metadata(
-            snapshot.vfs(),
+        write_script_metadata(
+            snapshot,
             &mut dir_syncback.fs_snapshot,
             &meta_path,
             &meta,

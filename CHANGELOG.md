@@ -31,6 +31,10 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Removed script metadata sidecars when their last override is the RunContext already
+  declared by the script suffix. Full syncback also cleans up redundant context overrides
+  on unchanged scripts, while preserving other metadata and directory child order.
+
 ## `7.7.1-horse.2.18`
 
 * Preserved moved instance identities when a held directory creation event snapshots the
