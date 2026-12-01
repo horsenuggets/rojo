@@ -293,7 +293,7 @@ pub fn recover(vfs: &Vfs, journal_dir: &Path) -> io::Result<Recovery> {
     let intent: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     if matches!(
         intent.get("kind").and_then(serde_json::Value::as_str),
-        Some("replacement" | "document")
+        Some("replacement" | "document" | "structural")
     ) {
         let journal: ReplacementJournal =
             serde_json::from_value(intent).map_err(io::Error::other)?;
@@ -309,7 +309,10 @@ pub fn recover(vfs: &Vfs, journal_dir: &Path) -> io::Result<Recovery> {
                     return Err(recovery_refused(journal_dir, &reason));
                 }
             }
-        } else if journal.script.is_none() && journal.kind != "document" {
+        } else if journal.script.is_none()
+            && journal.kind != "document"
+            && journal.kind != "structural"
+        {
             return Err(recovery_refused(
                 journal_dir,
                 "Legacy package journal has no durable ownership evidence",
@@ -365,7 +368,7 @@ fn recover_locked(fs: &mut VfsLock<'_>, journal_dir: &Path) -> io::Result<Recove
     let intent: serde_json::Value = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     if matches!(
         intent.get("kind").and_then(serde_json::Value::as_str),
-        Some("replacement" | "document")
+        Some("replacement" | "document" | "structural")
     ) {
         let journal: ReplacementJournal =
             serde_json::from_value(intent).map_err(io::Error::other)?;
@@ -839,6 +842,16 @@ struct ReplacementJournal {
     document_project: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     script: Option<ScriptReplacementEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    structural: Option<StructuralReplacementEvidence>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StructuralReplacementEvidence {
+    moves: Vec<Relocation>,
+    absent_paths: Vec<PathBuf>,
+    promotion_destination: Option<PathBuf>,
+    package_guards: Vec<(PathBuf, Option<VfsSnapshot>)>,
 }
 
 /// Distinguishes narrowly scoped application script writes from legacy package
@@ -1230,6 +1243,9 @@ fn validate_replacement_ownership(
     if journal.kind == "document" {
         return validate_document_ownership(fs, directory, journal);
     }
+    if journal.kind == "structural" {
+        return validate_structural_replacements(fs, directory, journal);
+    }
     if let Some(script) = &journal.script {
         let root = script.project.parent().ok_or_else(|| {
             conflict(
@@ -1376,6 +1392,263 @@ fn validate_replacement_ownership(
     Ok(())
 }
 
+fn metadata_name_change(expected: Option<&VfsSnapshot>, desired: &VfsSnapshot) -> bool {
+    let VfsSnapshot::File { contents } = desired else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(mut after)) = crate::json::from_slice(contents) else {
+        return false;
+    };
+    if after.remove("name").is_some_and(|name| !name.is_string()) {
+        return false;
+    }
+    let mut before = match expected {
+        Some(VfsSnapshot::File { contents }) => match crate::json::from_slice(contents) {
+            Ok(serde_json::Value::Object(value)) => value,
+            _ => return false,
+        },
+        None => serde_json::Map::new(),
+        _ => return false,
+    };
+    before.remove("name");
+    before == after
+}
+
+fn metadata_only_change(expected: &VfsSnapshot, desired: &VfsSnapshot, metadata: bool) -> bool {
+    if expected == desired {
+        return true;
+    }
+    if metadata {
+        return metadata_name_change(Some(expected), desired);
+    }
+    let (VfsSnapshot::Dir { children: before }, VfsSnapshot::Dir { children: after }) =
+        (expected, desired)
+    else {
+        return false;
+    };
+    before.keys().chain(after.keys()).all(|name| {
+        let previous = before.get(name);
+        let next = after.get(name);
+        if previous == next {
+            true
+        } else if matches!(name.as_str(), "init.meta.json" | "init.meta.jsonc") {
+            next.is_some_and(|next| metadata_name_change(previous, next))
+        } else {
+            false
+        }
+    })
+}
+
+fn is_metadata_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".meta.json") || name.ends_with(".meta.jsonc"))
+}
+
+fn generated_metadata_path(path: &Path, evidence: &StructuralReplacementEvidence) -> bool {
+    if !evidence.absent_paths.contains(&path.to_owned()) || !is_metadata_path(path) {
+        return false;
+    }
+    let name = path.file_name().unwrap().to_string_lossy();
+    let stem = name
+        .strip_suffix(".meta.jsonc")
+        .or_else(|| name.strip_suffix(".meta.json"))
+        .unwrap();
+    evidence.moves.iter().any(|entry| {
+        if entry.destination.parent() != path.parent()
+            || !matches!(entry.expected, VfsSnapshot::File { .. })
+        {
+            return false;
+        }
+        entry
+            .destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(stem))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    ".lua"
+                        | ".luau"
+                        | ".server.lua"
+                        | ".server.luau"
+                        | ".client.lua"
+                        | ".client.luau"
+                        | ".legacy.lua"
+                        | ".legacy.luau"
+                        | ".local.lua"
+                        | ".local.luau"
+                        | ".plugin.lua"
+                        | ".plugin.luau"
+                        | ".json"
+                        | ".jsonc"
+                        | ".model.json"
+                        | ".rbxm"
+                        | ".rbxmx"
+                        | ".csv"
+                        | ".txt"
+                        | ".toml"
+                        | ".yaml"
+                        | ".yml"
+                )
+            })
+    })
+}
+
+fn validate_structural_replacements(
+    fs: &mut VfsLock<'_>,
+    directory: &Path,
+    journal: &ReplacementJournal,
+) -> io::Result<()> {
+    let evidence = journal
+        .structural
+        .as_ref()
+        .ok_or_else(|| io::Error::other("Structural replacement has no relocation evidence"))?;
+    validate_structural_ownership(fs, directory, journal.ownership.as_ref(), &evidence.moves)?;
+    let guard_paths: Vec<_> = directory
+        .ancestors()
+        .skip(1)
+        .flat_map(|ancestor| {
+            [
+                ancestor.join("wally.toml"),
+                ancestor.join("wally.install.json"),
+            ]
+        })
+        .collect();
+    if evidence.package_guards.len() != guard_paths.len()
+        || evidence
+            .package_guards
+            .iter()
+            .zip(&guard_paths)
+            .any(|((path, _), expected)| path != expected)
+    {
+        return Err(recovery_refused(
+            directory,
+            "Invalid structural package guards",
+        ));
+    }
+    for (path, expected) in &evidence.package_guards {
+        if fs.snapshot_tree(path).with_not_found()? != *expected {
+            return Err(recovery_refused(
+                directory,
+                "Package declarations changed during relocation",
+            ));
+        }
+    }
+    if let Some(destination) = &evidence.promotion_destination {
+        validate_promotion(
+            fs,
+            directory,
+            &Promotion {
+                destination: destination.clone(),
+                originals: evidence.moves.clone(),
+            },
+            false,
+        )?;
+    } else {
+        validate(fs, directory, &evidence.moves, false)?;
+    }
+    for original in &evidence.moves {
+        if !journal.entries.iter().any(|entry| {
+            entry.path == original.source
+                && entry.expected.as_ref() == Some(&original.expected)
+                && entry.desired.is_none()
+        }) {
+            return Err(conflict(
+                &original.source,
+                Reason::Evidence("missing original relocation bytes"),
+            ));
+        }
+    }
+    let check_output = |path: &Path, desired: &VfsSnapshot| {
+        if let Some(original) = evidence
+            .moves
+            .iter()
+            .find(|entry| entry.destination == path)
+        {
+            metadata_only_change(&original.expected, desired, is_metadata_path(path))
+        } else {
+            generated_metadata_path(path, evidence) && metadata_name_change(None, desired)
+        }
+    };
+    for entry in &journal.entries {
+        if entry.expected.is_some() {
+            if !evidence
+                .moves
+                .iter()
+                .any(|original| original.source == entry.path)
+            {
+                return Err(conflict(
+                    &entry.path,
+                    Reason::Evidence("unbound relocation source"),
+                ));
+            }
+        } else if let Some(desired) = &entry.desired {
+            if evidence.promotion_destination.as_ref() == Some(&entry.path) {
+                let VfsSnapshot::Dir { children } = desired else {
+                    return Err(conflict(
+                        &entry.path,
+                        Reason::Evidence("promotion output is not a directory"),
+                    ));
+                };
+                if !children
+                    .iter()
+                    .all(|(name, child)| check_output(&entry.path.join(name), child))
+                    || !evidence.moves.iter().all(|original| {
+                        original
+                            .destination
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| children.contains_key(name))
+                    })
+                {
+                    return Err(conflict(
+                        &entry.path,
+                        Reason::Evidence("promotion changes more than name metadata"),
+                    ));
+                }
+            } else if evidence.promotion_destination.is_some()
+                || !check_output(&entry.path, desired)
+            {
+                return Err(conflict(
+                    &entry.path,
+                    Reason::Evidence("relocation changes more than name metadata"),
+                ));
+            }
+        } else if !evidence.absent_paths.contains(&entry.path) {
+            return Err(conflict(
+                &entry.path,
+                Reason::Evidence("unbound relocation absence guard"),
+            ));
+        }
+    }
+    for path in &evidence.absent_paths {
+        if !journal
+            .entries
+            .iter()
+            .any(|entry| entry.expected.is_none() && path.starts_with(&entry.path))
+        {
+            return Err(conflict(
+                path,
+                Reason::Evidence("missing relocation absence guard"),
+            ));
+        }
+    }
+    for original in &evidence.moves {
+        if !journal.entries.iter().any(|entry| {
+            entry.desired.is_some()
+                && (entry.path == original.destination
+                    || evidence.promotion_destination.as_ref() == Some(&entry.path))
+        }) {
+            return Err(conflict(
+                &original.destination,
+                Reason::Evidence("missing relocation output"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_ownership_evidence(
     fs: &mut VfsLock<'_>,
     directory: &Path,
@@ -1506,8 +1779,13 @@ fn validate_replacements(
     journal: &ReplacementJournal,
 ) -> io::Result<()> {
     if journal.version != JOURNAL_VERSION
-        || !matches!(journal.kind.as_str(), "replacement" | "document")
+        || !matches!(
+            journal.kind.as_str(),
+            "replacement" | "document" | "structural"
+        )
         || (journal.kind == "document") != journal.document_project.is_some()
+        || (journal.kind == "structural") != journal.structural.is_some()
+        || (journal.structural.is_some() && journal.script.is_some())
     {
         return Err(io::Error::other("Unknown replacement journal"));
     }
@@ -1531,6 +1809,92 @@ fn validate_replacements(
     Ok(())
 }
 
+/// Relocates exact preimages while changing only logical-name metadata in the output.
+/// Original bytes remain staged until commit, so recovery never reconstructs metadata.
+pub(crate) fn execute_transformed_relocation(
+    vfs: &Vfs,
+    directory: &Path,
+    moves: Vec<Relocation>,
+    absent_paths: Vec<PathBuf>,
+    promotion_destination: Option<PathBuf>,
+    outputs: Vec<(PathBuf, VfsSnapshot)>,
+) -> io::Result<()> {
+    let journal = transformed_relocation_journal(
+        vfs,
+        directory,
+        moves,
+        absent_paths,
+        promotion_destination,
+        outputs,
+    )?;
+    execute_replacement_journal(vfs, directory, journal, &Default::default())
+}
+
+fn transformed_relocation_journal(
+    vfs: &Vfs,
+    directory: &Path,
+    moves: Vec<Relocation>,
+    absent_paths: Vec<PathBuf>,
+    promotion_destination: Option<PathBuf>,
+    outputs: Vec<(PathBuf, VfsSnapshot)>,
+) -> io::Result<ReplacementJournal> {
+    let package_guards = directory
+        .ancestors()
+        .skip(1)
+        .flat_map(|ancestor| {
+            [
+                ancestor.join("wally.toml"),
+                ancestor.join("wally.install.json"),
+            ]
+        })
+        .map(|path| {
+            vfs.snapshot_tree(&path)
+                .with_not_found()
+                .map(|snapshot| (path, snapshot))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let ownership = capture_structural_ownership(vfs, directory, &moves)?;
+    let mut entries: Vec<_> = moves
+        .iter()
+        .map(|entry| Replacement {
+            path: entry.source.clone(),
+            expected: Some(entry.expected.clone()),
+            desired: None,
+        })
+        .collect();
+    entries.extend(outputs.into_iter().map(|(path, desired)| Replacement {
+        path,
+        expected: None,
+        desired: Some(desired),
+    }));
+    for path in &absent_paths {
+        // Promotion children are guarded by their absent container. Generated sidecars
+        // already have an absence-checked output entry instead of a second probe.
+        if !entries.iter().any(|entry| path.starts_with(&entry.path)) {
+            entries.push(Replacement {
+                path: path.clone(),
+                expected: None,
+                desired: None,
+            });
+        }
+    }
+    let journal = ReplacementJournal {
+        version: JOURNAL_VERSION,
+        kind: "structural".into(),
+        entries,
+        ownership,
+        document_project: None,
+        script: None,
+        structural: Some(StructuralReplacementEvidence {
+            moves,
+            absent_paths,
+            promotion_destination,
+            package_guards,
+        }),
+    };
+    Ok(journal)
+}
+
 /// Reuse relocation's durable staging, no-clobber moves, and recovery protocol
 /// for a package batch. The VFS lock prevents publishing intermediate watcher states.
 pub(crate) fn execute_replacements(
@@ -1545,6 +1909,7 @@ pub(crate) fn execute_replacements(
         ownership: Some(ReplacementOwnership::capture(vfs, directory)?),
         document_project: None,
         script: None,
+        structural: None,
     };
     execute_replacement_journal(vfs, directory, journal, &Default::default())
 }
@@ -1569,6 +1934,7 @@ pub(crate) fn execute_document_replacements(
             .transpose()?,
         document_project: Some(project.to_owned()),
         script: None,
+        structural: None,
     };
     execute_replacement_journal(vfs, directory, journal, &Default::default())
 }
@@ -1649,6 +2015,7 @@ pub(crate) fn execute_script_replacements_guarded(
             project_guards,
             migration_ownership: migration_ownership.cloned(),
         }),
+        structural: None,
     };
     execute_replacement_journal(vfs, directory, journal, expected)
 }
@@ -1705,6 +2072,33 @@ fn execute_replacement_journal(
                     .filter(|script| script.destination == entry.path)
                 {
                     fs.copy_permissions(&script.source, &output)?;
+                } else if let Some(evidence) = &journal.structural {
+                    for original in &evidence.moves {
+                        let Ok(suffix) = original.destination.strip_prefix(&entry.path) else {
+                            continue;
+                        };
+                        let destination_snapshot = if suffix.as_os_str().is_empty() {
+                            Some(desired)
+                        } else if let VfsSnapshot::Dir { children } = desired {
+                            suffix.to_str().and_then(|name| children.get(name))
+                        } else {
+                            None
+                        };
+                        if let Some(destination_snapshot) = destination_snapshot {
+                            let target = if suffix.as_os_str().is_empty() {
+                                output.clone()
+                            } else {
+                                output.join(suffix)
+                            };
+                            copy_retained_permissions(
+                                &mut fs,
+                                &original.source,
+                                &target,
+                                &original.expected,
+                                destination_snapshot,
+                            )?;
+                        }
+                    }
                 }
                 flush_tree(&mut fs, &output)?;
                 fs.sync_path(directory)?;
@@ -2402,6 +2796,7 @@ mod tests {
                 .collect(),
             ownership: None,
             document_project: None,
+            structural: None,
             script: Some(ScriptReplacementEvidence {
                 project: guards[0].0.clone(),
                 expected: VfsSnapshot::file(guards[0].1.clone().unwrap()),
@@ -2675,6 +3070,7 @@ mod tests {
             ],
             ownership: None,
             document_project: None,
+            structural: None,
             script: Some(ScriptReplacementEvidence {
                 expected: VfsSnapshot::file(ownership.declarations[&project].clone().unwrap()),
                 project,
@@ -3055,6 +3451,7 @@ mod tests {
             ownership: None,
             document_project: None,
             script: None,
+            structural: None,
         };
         let memory = Vfs::new(InMemoryFs::new());
         assert!(validate_replacements(&memory.lock(), directory, &journal).is_ok());
@@ -4364,6 +4761,281 @@ mod tests {
         );
     }
 
+    fn transformed_directory_fixture(
+        fs: &Vfs,
+        root: &Path,
+        metadata: bool,
+        promotion: bool,
+    ) -> (PathBuf, ReplacementJournal) {
+        let source = root.join("src/Model");
+        let destination = if promotion {
+            root.join("src/Container/Model.__2")
+        } else {
+            root.join("src/Model.__2")
+        };
+        let mut before = VfsSnapshot::dir([
+            ("Child.luau", VfsSnapshot::file("return 1")),
+            ("unmanaged.bin", VfsSnapshot::file("kept bytes")),
+        ]);
+        if metadata {
+            let VfsSnapshot::Dir { children } = &mut before else {
+                unreachable!()
+            };
+            children.insert(
+                "init.meta.jsonc".into(),
+                VfsSnapshot::file(
+                    "{ // preserved property\n \"properties\": {\"Archivable\": false}}",
+                ),
+            );
+        }
+        let mut after = before.clone();
+        let VfsSnapshot::Dir { children } = &mut after else {
+            unreachable!()
+        };
+        children.insert(
+            if metadata {
+                "init.meta.jsonc"
+            } else {
+                "init.meta.json"
+            }
+            .into(),
+            VfsSnapshot::file(if metadata {
+                r#"{"name":"Model","properties":{"Archivable":false}}"#
+            } else {
+                r#"{"name":"Model"}"#
+            }),
+        );
+        materialize(&mut fs.lock(), &source, &before).unwrap();
+        let directory = root.join(".rojo/relocations/duplicate");
+        fs.create_dir_all(directory.parent().unwrap()).unwrap();
+        let outputs = if promotion {
+            vec![(
+                root.join("src/Container"),
+                VfsSnapshot::dir([("Model.__2", after)]),
+            )]
+        } else {
+            vec![(destination.clone(), after)]
+        };
+        let journal = transformed_relocation_journal(
+            fs,
+            &directory,
+            vec![Relocation {
+                source,
+                destination,
+                expected: before,
+            }],
+            vec![],
+            promotion.then(|| root.join("src/Container")),
+            outputs,
+        )
+        .unwrap();
+        (directory, journal)
+    }
+
+    #[test]
+    fn transformed_relocation_restart_recovers_metadata_at_every_boundary() {
+        for real in [false, true] {
+            for metadata in [false, true] {
+                for promotion in [false, true] {
+                    for phase in 0..5 {
+                        let (fs, _temp, root) = fixture(real);
+                        let (directory, journal) =
+                            transformed_directory_fixture(&fs, &root, metadata, promotion);
+                        {
+                            let mut lock = fs.lock();
+                            validate_replacements(&lock, &directory, &journal).unwrap();
+                            validate_replacement_ownership(&mut lock, &directory, &journal)
+                                .unwrap();
+                            publish_intent(
+                                &mut lock,
+                                &directory,
+                                &serde_json::to_vec(&journal).unwrap(),
+                            )
+                            .unwrap();
+                            let output = journal.entries[1].desired.as_ref().unwrap();
+                            if phase >= 1 {
+                                materialize(&mut lock, &directory.join("output-1"), output)
+                                    .unwrap();
+                            }
+                            if phase >= 2 {
+                                transfer(
+                                    &mut lock,
+                                    &journal.entries[0].path,
+                                    &stage(&directory, 0),
+                                    journal.entries[0].expected.as_ref().unwrap(),
+                                )
+                                .unwrap();
+                            }
+                            if phase >= 3 {
+                                transfer(
+                                    &mut lock,
+                                    &directory.join("output-1"),
+                                    &journal.entries[1].path,
+                                    output,
+                                )
+                                .unwrap();
+                            }
+                            if phase >= 4 {
+                                persist(&mut lock, &directory, "commit", COMMIT).unwrap();
+                            }
+                        }
+                        let restarted = if real {
+                            Vfs::new(StdBackend::new().unwrap())
+                        } else {
+                            fs
+                        };
+                        restarted.set_watch_enabled(false);
+                        let expected = if phase == 4 {
+                            Recovery::Committed
+                        } else {
+                            Recovery::RolledBack
+                        };
+                        assert_eq!(recover(&restarted, &directory).unwrap(), expected, "phase {phase}, real {real}, metadata {metadata}, promotion {promotion}");
+                        assert_eq!(recover(&restarted, &directory).unwrap(), expected);
+                        for entry in &journal.entries {
+                            assert_eq!(
+                                restarted
+                                    .snapshot_tree(&entry.path)
+                                    .with_not_found()
+                                    .unwrap(),
+                                if phase == 4 {
+                                    entry.desired.clone()
+                                } else {
+                                    entry.expected.clone()
+                                }
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transformed_relocation_creates_only_bound_name_sidecars() {
+        for real in [false, true] {
+            let (fs, _temp, root) = fixture(real);
+            let source = root.join("src/Code.server.lua");
+            let destination = root.join("src/Code.__2.server.lua");
+            let source_meta = root.join("src/Code.meta.json");
+            let destination_meta = root.join("src/Code.__2.meta.json");
+            let directory = root.join(".rojo/relocations/duplicate");
+            fs.create_dir_all(directory.parent().unwrap()).unwrap();
+            fs.write(&source, "print('kept')").unwrap();
+            let moves = vec![Relocation {
+                source: source.clone(),
+                destination: destination.clone(),
+                expected: VfsSnapshot::file("print('kept')"),
+            }];
+            let outputs = vec![
+                (destination.clone(), VfsSnapshot::file("print('kept')")),
+                (
+                    destination_meta.clone(),
+                    VfsSnapshot::file(r#"{"name":"Code"}"#),
+                ),
+            ];
+            let absent = vec![source_meta.clone(), destination_meta.clone()];
+            let mut invalid = outputs.clone();
+            invalid[1].0 = root.join("src/Unrelated.meta.json");
+            assert!(execute_transformed_relocation(
+                &fs,
+                &directory,
+                moves.clone(),
+                absent.clone(),
+                None,
+                invalid
+            )
+            .is_err());
+            assert_eq!(fs.read(&source).unwrap().as_slice(), b"print('kept')");
+            execute_transformed_relocation(&fs, &directory, moves, absent, None, outputs).unwrap();
+            assert!(!fs.exists(&source).unwrap());
+            assert!(!fs.exists(&source_meta).unwrap());
+            assert_eq!(fs.read(&destination).unwrap().as_slice(), b"print('kept')");
+            assert_eq!(
+                fs.read(&destination_meta).unwrap().as_slice(),
+                br#"{"name":"Code"}"#
+            );
+        }
+    }
+
+    #[test]
+    fn transformed_relocation_preserves_independently_edited_output() {
+        for real in [false, true] {
+            let (fs, _temp, root) = fixture(real);
+            let (directory, journal) = transformed_directory_fixture(&fs, &root, true, false);
+            {
+                let mut lock = fs.lock();
+                publish_intent(
+                    &mut lock,
+                    &directory,
+                    &serde_json::to_vec(&journal).unwrap(),
+                )
+                .unwrap();
+                transfer(
+                    &mut lock,
+                    &journal.entries[0].path,
+                    &stage(&directory, 0),
+                    journal.entries[0].expected.as_ref().unwrap(),
+                )
+                .unwrap();
+                materialize(
+                    &mut lock,
+                    &journal.entries[1].path,
+                    journal.entries[1].desired.as_ref().unwrap(),
+                )
+                .unwrap();
+            }
+            let edited = journal.entries[1].path.join("init.meta.jsonc");
+            fs.write(&edited, r#"{"name":"Independent"}"#).unwrap();
+            assert!(recover(&fs, &directory).is_err());
+            assert_eq!(
+                fs.read(&edited).unwrap().as_slice(),
+                br#"{"name":"Independent"}"#
+            );
+            assert!(fs.metadata(stage(&directory, 0)).is_ok());
+            assert!(!fs.exists(&journal.entries[0].path).unwrap());
+        }
+    }
+
+    #[test]
+    fn transformed_relocation_rejects_non_metadata_changes_and_preserves_permissions() {
+        let (fs, _temp, root) = fixture(true);
+        let (directory, mut journal) = transformed_directory_fixture(&fs, &root, false, false);
+        let VfsSnapshot::Dir { children } = journal.entries[1].desired.as_mut().unwrap() else {
+            unreachable!()
+        };
+        children.insert("unmanaged.bin".into(), VfsSnapshot::file("not permitted"));
+        assert!(
+            execute_replacement_journal(&fs, &directory, journal, &Default::default()).is_err()
+        );
+        let (fs, _temp, root) = fixture(true);
+        let (directory, journal) = transformed_directory_fixture(&fs, &root, true, false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                journal.entries[0].path.join("unmanaged.bin"),
+                std::fs::Permissions::from_mode(0o751),
+            )
+            .unwrap();
+        }
+        let output = journal.entries[1].path.clone();
+        execute_replacement_journal(&fs, &directory, journal, &Default::default()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(output.join("unmanaged.bin"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o751
+            );
+        }
+        assert_eq!(recover(&fs, &directory).unwrap(), Recovery::Committed);
+    }
+
     #[test]
     fn script_replacement_restart_recovers_source_and_sidecar_at_every_boundary() {
         for real in [false, true] {
@@ -4382,6 +5054,7 @@ mod tests {
                     kind: "replacement".into(),
                     ownership: None,
                     document_project: None,
+                    structural: None,
                     script: Some(ScriptReplacementEvidence {
                         project: project.clone(),
                         expected: fs.snapshot_tree(&project).unwrap(),
@@ -4627,6 +5300,7 @@ mod tests {
             entries: entries.clone(),
             ownership: None,
             document_project: None,
+            structural: None,
             script: Some(ScriptReplacementEvidence {
                 project: project_path.clone(),
                 expected: VfsSnapshot::file(project_bytes),
@@ -6176,6 +6850,7 @@ mod tests {
                     ownership: Some(ReplacementOwnership::capture(&fs, &directory).unwrap()),
                     document_project: None,
                     script: None,
+                    structural: None,
                 };
                 {
                     let mut lock = fs.lock();
