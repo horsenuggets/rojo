@@ -382,7 +382,12 @@ impl JobThreadContext {
     /// A held creation event can snapshot a moved source before its rename arrives.
     /// Recover only still-served native owners, before ordinary patches consume IDs.
     /// API write publication deliberately does not enter this watcher-only path.
-    fn try_apply_watcher_patches(&self, path: PathBuf) -> anyhow::Result<Vec<AppliedPatchSet>> {
+    fn try_apply_watcher_patches(
+        &self,
+        path: PathBuf,
+        pending_events: &[VfsEvent],
+        native_lookahead_done: &mut bool,
+    ) -> anyhow::Result<Vec<AppliedPatchSet>> {
         let mut tree = self.tree.lock().unwrap();
         let (patches, source_count) = self.prepare_filesystem_patches(&mut tree, &path);
         if !self.vfs.is_watch_enabled() || tree.root().metadata().context.omit_import_witness {
@@ -394,10 +399,72 @@ impl JobThreadContext {
                 |_, _| {},
             );
         }
+        // A delayed write to the old path can retire its owner before a later
+        // creation in this same batch is processed. Inspect remaining scopes once
+        // before removal, without draining the watcher or changing publication order.
+        // Repeated genuine removals must not resnapshot the batch quadratically.
+        let mut future = Vec::new();
+        if !*native_lookahead_done
+            && patches.iter().any(|patch| {
+                patch
+                    .patch
+                    .removed_instances
+                    .iter()
+                    .any(|id| tree.source_identity(*id).is_some())
+            })
+        {
+            *native_lookahead_done = true;
+            let mut inspected = HashSet::from([path.clone()]);
+            for event in pending_events {
+                if self.is_in_state_directory(event) {
+                    continue;
+                }
+                let (VfsEvent::Create(path) | VfsEvent::Write(path) | VfsEvent::Remove(path)) =
+                    event
+                else {
+                    continue;
+                };
+                if is_keep_file(path) {
+                    continue;
+                }
+                let path = canonicalize_or_original(&self.vfs, path.clone());
+                if path
+                    .ancestors()
+                    .any(|ancestor| inspected.contains(ancestor))
+                {
+                    continue;
+                }
+                inspected.insert(path.clone());
+                let prepared = self.prepare_filesystem_patches(&mut tree, &path).0;
+                let mut additions = prepared
+                    .iter()
+                    .flat_map(|patch| {
+                        patch
+                            .patch
+                            .added_instances
+                            .iter()
+                            .map(|addition| &addition.instance)
+                    })
+                    .collect::<Vec<_>>();
+                while let Some(snapshot) = additions.pop() {
+                    if let Some(InstigatingSource::Path(source)) =
+                        &snapshot.metadata.instigating_source
+                    {
+                        // A child event can select an entire unserved ancestor.
+                        // Its snapshot already includes later descendant events.
+                        inspected.insert(source.clone());
+                    } else {
+                        additions.extend(&snapshot.children);
+                    }
+                }
+                future.extend(prepared);
+            }
+        }
         let mut candidates: HashMap<memofs::FileIdentity, Option<(PathBuf, PathBuf)>> =
             HashMap::new();
         let mut pending = patches
             .iter()
+            .chain(&future)
             .flat_map(|patch| {
                 patch
                     .patch
@@ -507,7 +574,9 @@ impl JobThreadContext {
             });
         let apply = |tree: &mut RojoTree, capture_before: bool| {
             profiling::scope!("Rojo.ApplyFilesystemPatches");
-            let overlapping = path.filter(|_| source_count > 1 && !patches.is_empty());
+            let overlapping = path.filter(|_| {
+                source_count > 1 && patches.iter().any(|patch| patch.patch != PatchSet::new())
+            });
             if let Some(path) = overlapping {
                 // Overlapping mounts must compute each diff against the result of the
                 // previous one, not apply stale patches prepared against the old tree.
@@ -1028,8 +1097,14 @@ impl JobThreadContext {
             }
         }
         // Descendant echoes must not remove children before their folder is moved.
-        for event in ordinary {
-            self.handle_vfs_event(event);
+        let mut ordinary = ordinary.into_iter();
+        let mut native_lookahead_done = false;
+        while let Some(event) = ordinary.next() {
+            self.handle_vfs_event_with_pending(
+                event,
+                ordinary.as_slice(),
+                &mut native_lookahead_done,
+            );
         }
     }
 
@@ -1316,8 +1391,18 @@ impl JobThreadContext {
             .all(|child| Self::prepare_rename_descendants(tree, root, child, renames, updates))
     }
 
-    #[profiling::function]
+    #[cfg(test)]
     fn handle_vfs_event(&self, event: VfsEvent) {
+        self.handle_vfs_event_with_pending(event, &[], &mut false);
+    }
+
+    #[profiling::function]
+    fn handle_vfs_event_with_pending(
+        &self,
+        event: VfsEvent,
+        pending_events: &[VfsEvent],
+        native_lookahead_done: &mut bool,
+    ) {
         log::trace!("Vfs event: {:?}", event);
 
         // Update the VFS immediately with the event.
@@ -1358,14 +1443,20 @@ impl JobThreadContext {
         // For a given VFS event, we might have many changes to different parts
         // of the tree. Calculate and apply all of these changes.
         let applied = match event {
-            VfsEvent::Create(path) | VfsEvent::Write(path) => {
-                self.try_apply_watcher_patches(canonicalize_or_original(&self.vfs, path))
-            }
+            VfsEvent::Create(path) | VfsEvent::Write(path) => self.try_apply_watcher_patches(
+                canonicalize_or_original(&self.vfs, path),
+                pending_events,
+                native_lookahead_done,
+            ),
             VfsEvent::Remove(path) => match (path.parent(), path.file_name()) {
                 (Some(parent), Some(file_name)) => {
                     let parent_normalized =
                         canonicalize_or_original(&self.vfs, parent.to_path_buf());
-                    self.try_apply_watcher_patches(parent_normalized.join(file_name))
+                    self.try_apply_watcher_patches(
+                        parent_normalized.join(file_name),
+                        pending_events,
+                        native_lookahead_done,
+                    )
                 }
                 _ => {
                     log::warn!("Cannot identify the removed path");
@@ -9617,6 +9708,73 @@ mod tests {
     }
 
     #[test]
+    fn native_only_multi_mount_publication_does_not_reread_later_structure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src/Shared")).unwrap();
+        std::fs::write(root.join("src/Shared/Module.luau"), "return 1\n").unwrap();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"Test","tree":{"$className":"Folder","First":{"$path":"src/Shared"},"Second":{"$path":"src/Shared"}}}"#,
+        )
+        .unwrap();
+        let job = disk_job_with_watch(root, true);
+        let ids = [find(&job, &["First"]), find(&job, &["Second"])];
+        let children = [
+            find(&job, &["First", "Module"]),
+            find(&job, &["Second", "Module"]),
+        ];
+        let root = job.vfs.canonicalize(root).unwrap();
+        let path = root.join("src/Shared");
+        let source = path.join("Module.luau");
+        let before = job.vfs.file_identity(&source).unwrap().unwrap();
+        let replacement = root.join("replacement.luau");
+        std::fs::write(&replacement, "return 1\n").unwrap();
+        let after = job.vfs.file_identity(&replacement).unwrap().unwrap();
+        assert_ne!(before, after);
+        std::fs::rename(&replacement, &source).unwrap();
+        let cursor = job.message_queue.cursor();
+        let metadata = path.join("init.meta.json");
+        {
+            let mut tree = job.tree.lock().unwrap();
+            let (prepared, count) = job.prepare_filesystem_patches(&mut tree, &path);
+            assert_eq!(count, 2);
+            assert_eq!(prepared.len(), 2);
+            assert!(prepared.iter().all(|patch| patch.patch == PatchSet::new()));
+            // A later semantic edit belongs to its own event, not this native refresh.
+            job.vfs
+                .write(&metadata, r#"{"className":"Model"}"#)
+                .unwrap();
+            let applied = job
+                .publish_filesystem_patches(
+                    &mut tree,
+                    prepared,
+                    count,
+                    Some(&path),
+                    |tree, patches| {
+                        assert!(patches.is_empty());
+                        for id in ids {
+                            assert_eq!(tree.get_instance(id).unwrap().class_name(), ustr("Folder"));
+                        }
+                        for child in children {
+                            assert_eq!(tree.source_identity(child), Some(after));
+                        }
+                    },
+                )
+                .unwrap();
+            assert!(applied.is_empty());
+            assert!(tree.source_identity_owners(&before).is_empty());
+            assert_eq!(tree.source_identity_owners(&after).len(), 2);
+        }
+        assert_eq!(job.message_queue.cursor(), cursor);
+        job.handle_vfs_event(VfsEvent::Write(metadata));
+        let tree = job.tree.lock().unwrap();
+        for id in ids {
+            assert_eq!(tree.get_instance(id).unwrap().class_name(), ustr("Model"));
+        }
+    }
+
+    #[test]
     fn directory_rename_refreshes_replaced_child_native_ownership() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -9659,7 +9817,7 @@ mod tests {
 
     #[test]
     fn creation_snapshot_preserves_move_before_late_rename() {
-        for same_batch in [true, false] {
+        for (same_batch, delayed_write) in [(true, false), (false, false), (false, true)] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path();
             std::fs::create_dir(root.join("src")).unwrap();
@@ -9699,6 +9857,10 @@ mod tests {
             assert!(creation
                 .iter()
                 .all(|event| !matches!(event, VfsEvent::Rename { .. } | VfsEvent::Remove(_))));
+            if delayed_write {
+                creation.insert(0, VfsEvent::Write(from.clone()));
+            }
+            let observed_events = format!("{creation:?}");
             std::fs::rename(&from, &to).unwrap();
             let rename = VfsEvent::Rename {
                 from,
@@ -9713,7 +9875,10 @@ mod tests {
                 assert_eq!(
                     find(&job, &["NewParent", "Nested", "Module"]),
                     original,
-                    "The creation snapshot must not consume the served owner before the rename arrives."
+                    "The creation snapshot must not consume the served owner before the rename arrives. \
+                     Held events {observed_events}. Final tree {:#?}",
+                    job.tree.lock().unwrap()
+
                 );
                 job.handle_vfs_events(vec![rename]);
             }
@@ -9745,6 +9910,51 @@ mod tests {
                 Variant::String("return 2\n".into())
             );
         }
+    }
+
+    #[test]
+    fn removal_lookahead_reads_each_new_subtree_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/Module.luau"), "return 1\n").unwrap();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#,
+        )
+        .unwrap();
+        let (backend, recording) =
+            memofs::test_support::RecordingBackend::new(memofs::StdBackend::new().unwrap());
+        let vfs = Arc::new(Vfs::new(backend));
+        vfs.set_watch_enabled(true);
+        let job = disk_job_from_vfs(root, vfs);
+        let original = find(&job, &["Module"]);
+        let root = job.vfs.canonicalize(root).unwrap();
+        let from = root.join("src/Module.luau");
+        let parent = root.join("src/NewParent");
+        std::fs::remove_file(&from).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        let mut events = Vec::new();
+        for index in 0..32 {
+            let path = parent.join(format!("Child{index}.luau"));
+            std::fs::write(&path, "return 0\n").unwrap();
+            events.push(VfsEvent::Create(path));
+        }
+        // Even a child event selects the entire still-unserved NewParent scope.
+        events.push(VfsEvent::Create(parent.clone()));
+        recording.start();
+        job.try_apply_watcher_patches(from, &events, &mut false)
+            .unwrap();
+        let reads: u64 = recording
+            .stop()
+            .iter()
+            .filter(|(call, _)| call.operation == "read_dir" && call.paths == [parent.as_os_str()])
+            .map(|(_, count)| count)
+            .sum();
+        assert_eq!(reads, 1);
+        let tree = job.tree.lock().unwrap();
+        assert!(tree.get_instance(original).is_none());
+        assert!(tree.get_ids_at_path(&parent).is_empty());
     }
 
     #[test]
@@ -10645,6 +10855,10 @@ mod tests {
     fn disk_job_with_watch(root: &Path, watched: bool) -> JobThreadContext {
         let vfs = Arc::new(Vfs::new(memofs::StdBackend::new().unwrap()));
         vfs.set_watch_enabled(watched);
+        disk_job_from_vfs(root, vfs)
+    }
+
+    fn disk_job_from_vfs(root: &Path, vfs: Arc<Vfs>) -> JobThreadContext {
         let path = vfs.canonicalize(root).unwrap().join("default.project.json");
         let project = Project::load_exact(&vfs, &path, Some("Fallback")).unwrap();
         let snapshot = snapshot_from_vfs(&Default::default(), &vfs, &path)
