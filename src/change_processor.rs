@@ -9948,7 +9948,11 @@ mod tests {
         let reads: u64 = recording
             .stop()
             .iter()
-            .filter(|(call, _)| call.operation == "read_dir" && call.paths == [parent.as_os_str()])
+            .filter(|(call, _)| {
+                call.operation == "read_dir"
+                    && call.paths.len() == 1
+                    && Path::new(&call.paths[0]) == parent
+            })
             .map(|(_, count)| count)
             .sum();
         assert_eq!(reads, 1);
