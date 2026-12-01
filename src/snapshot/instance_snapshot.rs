@@ -15,13 +15,17 @@ use super::InstanceMetadata;
 // Possible future improvements:
 // - Use refcounted/interned strings
 // - Replace use of Variant with a sum of Variant + borrowed value
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstanceSnapshot {
     /// A temporary ID applied to the snapshot that's used for Ref properties.
     pub snapshot_id: Ref,
 
     /// Rojo-specific metadata associated with the instance.
     pub metadata: InstanceMetadata,
+
+    /// Watched physical ownership is server bookkeeping, not semantic metadata.
+    #[serde(skip)]
+    pub(crate) source_identity: Option<memofs::FileIdentity>,
 
     /// Correpsonds to the Name property of the instance.
     pub name: Cow<'static, str>,
@@ -38,11 +42,24 @@ pub struct InstanceSnapshot {
     pub children: Vec<InstanceSnapshot>,
 }
 
+// Native observations must not change snapshot or containing PatchSet equality.
+impl PartialEq for InstanceSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot_id == other.snapshot_id
+            && self.metadata == other.metadata
+            && self.name == other.name
+            && self.class_name == other.class_name
+            && self.properties == other.properties
+            && self.children == other.children
+    }
+}
+
 impl InstanceSnapshot {
     pub fn new() -> Self {
         Self {
             snapshot_id: Ref::none(),
             metadata: InstanceMetadata::default(),
+            source_identity: None,
             name: Cow::Borrowed("DEFAULT"),
             class_name: ustr("DEFAULT"),
             properties: UstrMap::new(),
@@ -146,6 +163,7 @@ impl InstanceSnapshot {
         Self {
             snapshot_id: id,
             metadata: InstanceMetadata::default(),
+            source_identity: None,
             name: Cow::Owned(instance.name),
             class_name: instance.class,
             properties,

@@ -67,6 +67,10 @@ pub struct RojoTree {
     /// called "path aliasing" in various Rojo documentation.
     path_to_ids: MultiMap<PathBuf, Ref>,
 
+    /// Original served ownership must not depend on later watcher cache observations.
+    source_identity_to_ids: MultiMap<memofs::FileIdentity, Ref>,
+    source_identities: HashMap<Ref, memofs::FileIdentity>,
+
     /// A map of specified RojoRefs to underlying Refs they represent.
     /// This field is a MultiMap to allow for the possibility of the user specifying
     /// the same RojoRef for multiple different instances. An entry containing
@@ -93,6 +97,8 @@ impl RojoTree {
             inner: WeakDom::new(root_builder),
             metadata_map: HashMap::new(),
             path_to_ids: MultiMap::new(),
+            source_identity_to_ids: MultiMap::new(),
+            source_identities: HashMap::new(),
             specified_id_to_refs: MultiMap::new(),
             track_retired_sources: true,
             retired_sources: Default::default(),
@@ -102,6 +108,7 @@ impl RojoTree {
         let root_ref = tree.inner.root_ref();
 
         tree.insert_metadata(root_ref, snapshot.metadata);
+        tree.set_source_identity(root_ref, snapshot.source_identity);
 
         for child in snapshot.children {
             tree.insert_instance(root_ref, child);
@@ -133,6 +140,8 @@ impl RojoTree {
             inner,
             metadata_map: self.metadata_map.clone(),
             path_to_ids: self.path_to_ids.clone(),
+            source_identity_to_ids: self.source_identity_to_ids.clone(),
+            source_identities: self.source_identities.clone(),
             specified_id_to_refs: self.specified_id_to_refs.clone(),
             track_retired_sources: false,
             retired_sources: Default::default(),
@@ -364,6 +373,7 @@ impl RojoTree {
         // Explicitly reused IDs must never inherit a prior incarnation's authority.
         self.retired_sources.forget(referent);
         self.insert_metadata(referent, snapshot.metadata);
+        self.set_source_identity(referent, snapshot.source_identity);
         inserted.push((snapshot_id, referent));
 
         for (index, child) in snapshot.children.into_iter().enumerate() {
@@ -521,6 +531,28 @@ impl RojoTree {
         self.path_to_ids.get(path)
     }
 
+    pub(crate) fn source_identity(&self, id: Ref) -> Option<memofs::FileIdentity> {
+        self.source_identities.get(&id).copied()
+    }
+
+    /// Refresh native ownership independently of semantic metadata and recovery state.
+    pub(crate) fn set_source_identity(&mut self, id: Ref, identity: Option<memofs::FileIdentity>) {
+        if self.source_identity(id) == identity {
+            return;
+        }
+        if let Some(previous) = self.source_identities.remove(&id) {
+            self.source_identity_to_ids.remove(previous, id);
+        }
+        if let Some(identity) = identity.filter(|_| self.metadata_map.contains_key(&id)) {
+            self.source_identities.insert(id, identity);
+            self.source_identity_to_ids.insert(identity, id);
+        }
+    }
+
+    pub(crate) fn source_identity_owners(&self, identity: &memofs::FileIdentity) -> &[Ref] {
+        self.source_identity_to_ids.get(identity)
+    }
+
     pub fn get_metadata(&self, id: Ref) -> Option<&InstanceMetadata> {
         self.metadata_map.get(&id)
     }
@@ -569,6 +601,7 @@ impl RojoTree {
     fn remove_metadata(&mut self, id: Ref) {
         let metadata = self.metadata_map.remove(&id).unwrap();
 
+        self.set_source_identity(id, None);
         if let Some(specified) = &metadata.specified_id {
             self.specified_id_to_refs.remove(specified, id);
         }
@@ -735,6 +768,34 @@ mod test {
 
     use super::{RojoTree, SnapshotReferents};
     use std::path::PathBuf;
+
+    #[test]
+    fn native_ownership_index_tracks_aliases_updates_removals_and_candidates() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let vfs = memofs::Vfs::new(memofs::StdBackend::new().unwrap());
+        let identity = vfs.file_identity(file.path()).unwrap().unwrap();
+        let snapshot = InstanceSnapshot {
+            source_identity: Some(identity),
+            ..InstanceSnapshot::new()
+        };
+        let mut tree = RojoTree::new(snapshot.clone());
+        let root = tree.get_root_id();
+        assert_eq!(tree.source_identity_owners(&identity), &[root]);
+        let alias = tree.insert_instance(root, snapshot);
+        assert_eq!(tree.source_identity_owners(&identity).len(), 2);
+        let mut candidate = tree.clone_for_mapping();
+        candidate.update_metadata(alias, InstanceMetadata::new());
+        assert_eq!(candidate.source_identity(alias), Some(identity));
+        candidate.set_source_identity(alias, None);
+        assert_eq!(candidate.source_identity_owners(&identity), &[root]);
+        assert_eq!(tree.source_identity_owners(&identity).len(), 2);
+        tree.remove(alias);
+        assert_eq!(tree.source_identity(alias), None);
+        assert_eq!(tree.source_identity_owners(&identity), &[root]);
+        tree.set_source_identity(root, None);
+        assert!(tree.source_identity_owners(&identity).is_empty());
+        assert_eq!(tree.source_identity(root), None);
+    }
 
     #[test]
     fn property_overrides_are_visible_only_while_reading() {

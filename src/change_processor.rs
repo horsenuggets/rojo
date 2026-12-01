@@ -19,8 +19,9 @@ use crate::{
     serve_session::SyncDirection,
     snapshot::{
         apply_patch_set, compute_patch_set, compute_saved_patch_set, compute_shallow_patch_set,
-        AppliedPatchSet, AppliedPatchUpdate, InstanceContext, InstanceSnapshot, InstanceWithMeta,
-        InstigatingSource, PatchAdd, PatchSet, PatchUpdate, RojoTree, SnapshotReferents,
+        prepare_patch_set, AppliedPatchSet, AppliedPatchUpdate, InstanceContext, InstanceSnapshot,
+        InstanceWithMeta, InstigatingSource, PatchAdd, PatchSet, PatchUpdate, PreparedPatchSet,
+        RojoTree, SnapshotReferents,
     },
     snapshot_middleware::{
         snapshot_from_vfs, snapshot_project_node, snapshot_shallow_from_vfs, Middleware,
@@ -352,17 +353,7 @@ impl JobThreadContext {
             profiling::scope!("Rojo.WaitForTree");
             self.tree.lock().unwrap()
         };
-        let mut patches = Vec::new();
-        let mut source_count = 0;
-        self.for_each_fs_change(&mut tree, &path, |_, patch| {
-            source_count += 1;
-            if !patch.added_instances.is_empty()
-                || !patch.removed_instances.is_empty()
-                || !patch.updated_instances.is_empty()
-            {
-                patches.push(patch);
-            }
-        });
+        let (patches, source_count) = self.prepare_filesystem_patches(&mut tree, &path);
         self.publish_filesystem_patches(
             &mut tree,
             patches,
@@ -372,17 +363,134 @@ impl JobThreadContext {
         )
     }
 
+    fn prepare_filesystem_patches(
+        &self,
+        tree: &mut RojoTree,
+        path: &Path,
+    ) -> (Vec<PreparedPatchSet>, usize) {
+        let mut patches = Vec::new();
+        let mut source_count = 0;
+        self.for_each_prepared_fs_change(tree, path, |_, patch| {
+            source_count += 1;
+            if !patch.is_empty() {
+                patches.push(patch);
+            }
+        });
+        (patches, source_count)
+    }
+
+    /// A held creation event can snapshot a moved source before its rename arrives.
+    /// Recover only still-served native owners, before ordinary patches consume IDs.
+    /// API write publication deliberately does not enter this watcher-only path.
+    fn try_apply_watcher_patches(&self, path: PathBuf) -> anyhow::Result<Vec<AppliedPatchSet>> {
+        let mut tree = self.tree.lock().unwrap();
+        let (patches, source_count) = self.prepare_filesystem_patches(&mut tree, &path);
+        if !self.vfs.is_watch_enabled() || tree.root().metadata().context.omit_import_witness {
+            return self.publish_filesystem_patches(
+                &mut tree,
+                patches,
+                source_count,
+                Some(&path),
+                |_, _| {},
+            );
+        }
+        let mut candidates: HashMap<memofs::FileIdentity, Option<(PathBuf, PathBuf)>> =
+            HashMap::new();
+        let mut pending = patches
+            .iter()
+            .flat_map(|patch| {
+                patch
+                    .patch
+                    .added_instances
+                    .iter()
+                    .map(|addition| &addition.instance)
+            })
+            .collect::<Vec<_>>();
+        while let Some(snapshot) = pending.pop() {
+            pending.extend(&snapshot.children);
+            let Some(identity) = snapshot.source_identity else {
+                continue;
+            };
+            let [id] = tree.source_identity_owners(&identity) else {
+                continue;
+            };
+            let Some(InstigatingSource::Path(from)) = tree
+                .get_metadata(*id)
+                .and_then(|metadata| metadata.instigating_source.as_ref())
+            else {
+                continue;
+            };
+            let Some(InstigatingSource::Path(to)) = &snapshot.metadata.instigating_source else {
+                continue;
+            };
+            if from != to && self.vfs.file_identity(to).ok().flatten() == Some(identity) {
+                candidates
+                    .entry(identity)
+                    .and_modify(|candidate| {
+                        if candidate
+                            .as_ref()
+                            .is_some_and(|(_, destination)| destination != to)
+                        {
+                            *candidate = None;
+                        }
+                    })
+                    .or_insert_with(|| Some((from.clone(), to.clone())));
+            }
+        }
+        let mut renames = candidates
+            .into_iter()
+            .filter_map(|(identity, candidate)| {
+                candidate.map(|(from, to)| (from, to, Some(identity)))
+            })
+            .collect::<Vec<_>>();
+        if renames.is_empty() {
+            return self.publish_filesystem_patches(
+                &mut tree,
+                patches,
+                source_count,
+                Some(&path),
+                |_, _| {},
+            );
+        }
+        drop(tree);
+        renames.sort_by(|(from_a, to_a, _), (from_b, to_b, _)| {
+            from_a
+                .components()
+                .count()
+                .cmp(&from_b.components().count())
+                .then_with(|| from_a.cmp(from_b))
+                .then_with(|| to_a.cmp(to_b))
+        });
+        let mut applied: HashMap<&Path, &Path> = HashMap::new();
+        let mut listings = RenameDirectoryListings::default();
+        for (from, to, identity) in &renames {
+            if from.ancestors().skip(1).any(|ancestor| {
+                applied
+                    .get(ancestor)
+                    .is_some_and(|destination| to.starts_with(destination))
+            }) {
+                continue;
+            }
+            if self.try_apply_observed_rename(from, to, *identity, &renames, &mut listings) {
+                applied.insert(from.as_path(), to.as_path());
+            }
+        }
+        // Even a refused rename may have prepared ancestry. Never publish stale diffs.
+        self.try_apply_patches_with_publication(path, |_, _| {})
+    }
+
     /// Applies patches computed from disk and publishes them, validating any import
     /// mapping change on a candidate first. With several overlapping sources, each
     /// diff is recomputed against the previous result, which needs `path`.
     fn publish_filesystem_patches(
         &self,
         tree: &mut RojoTree,
-        patches: Vec<PatchSet>,
+        patches: Vec<impl Into<PreparedPatchSet>>,
         source_count: usize,
         path: Option<&Path>,
         before_publication: impl FnOnce(&RojoTree, &[AppliedPatchSet]),
     ) -> anyhow::Result<Vec<AppliedPatchSet>> {
+        let patches: Vec<PreparedPatchSet> = patches.into_iter().map(Into::into).collect();
         let source_capture_cursor = self.message_queue.cursor();
         let require_context = tree
             .root()
@@ -390,7 +498,13 @@ impl JobThreadContext {
             .context
             .require_context
             .clone()
-            .filter(|_| requires_mapping_transaction(tree, &patches, source_count));
+            .filter(|_| {
+                requires_mapping_transaction(
+                    tree,
+                    patches.iter().map(|patch| &patch.patch),
+                    source_count,
+                )
+            });
         let apply = |tree: &mut RojoTree, capture_before: bool| {
             profiling::scope!("Rojo.ApplyFilesystemPatches");
             let overlapping = path.filter(|_| source_count > 1 && !patches.is_empty());
@@ -398,11 +512,11 @@ impl JobThreadContext {
                 // Overlapping mounts must compute each diff against the result of the
                 // previous one, not apply stale patches prepared against the old tree.
                 let mut applied = Vec::new();
-                self.for_each_fs_change(tree, path, |tree, patch| {
+                self.for_each_prepared_fs_change(tree, path, |tree, patch| {
                     if capture_before {
-                        self.capture_source_baselines_before_patch(tree, &patch);
+                        self.capture_source_baselines_before_patch(tree, &patch.patch);
                     }
-                    let patch = apply_patch_with_served_projects(tree, patch);
+                    let patch = patch.apply_with(tree, apply_patch_with_served_projects);
                     if !patch.is_empty() {
                         applied.push(patch);
                     }
@@ -413,9 +527,9 @@ impl JobThreadContext {
                     .into_iter()
                     .map(|patch| {
                         if capture_before {
-                            self.capture_source_baselines_before_patch(tree, &patch);
+                            self.capture_source_baselines_before_patch(tree, &patch.patch);
                         }
-                        apply_patch_with_served_projects(tree, patch)
+                        patch.apply_with(tree, apply_patch_with_served_projects)
                     })
                     .filter(|patch| !patch.is_empty())
                     .collect::<Vec<_>>()
@@ -635,12 +749,24 @@ impl JobThreadContext {
         applied
     }
 
-    #[profiling::function]
+    #[cfg(test)]
     fn for_each_fs_change(
         &self,
         tree: &mut RojoTree,
         path: &Path,
         mut process: impl FnMut(&mut RojoTree, PatchSet),
+    ) {
+        self.for_each_prepared_fs_change(tree, path, |tree, prepared| {
+            process(tree, prepared.patch);
+        });
+    }
+
+    #[profiling::function]
+    fn for_each_prepared_fs_change(
+        &self,
+        tree: &mut RojoTree,
+        path: &Path,
+        mut process: impl FnMut(&mut RojoTree, PreparedPatchSet),
     ) {
         if path.file_name().is_some_and(|name| name == ".luaurc") {
             // Import probes are dependencies, not ownership paths or DataModel
@@ -688,11 +814,13 @@ impl JobThreadContext {
                     if tree.get_metadata(id).is_none() {
                         continue;
                     }
-                    if let Some(patch) = compute_changes(tree, &self.vfs, id, false) {
+                    if let Some(patch) = prepare_changes(tree, &self.vfs, id, false, false) {
                         process(tree, patch);
                     }
                 }
-                self.reconcile_config_creation(tree, path, &sources, &mut process);
+                self.reconcile_config_creation(tree, path, &sources, &mut |tree, patch| {
+                    process(tree, patch.into());
+                });
                 return;
             }
         }
@@ -722,7 +850,7 @@ impl JobThreadContext {
         // read, instead of the folder's whole subtree.
         if let [id] = affected_ids[..] {
             if current_path != path {
-                if let Some(patch) = self.new_entry_patch(tree, id, current_path, path) {
+                if let Some(patch) = self.prepare_new_entry_patch(tree, id, current_path, path) {
                     process(tree, patch);
                     return;
                 }
@@ -779,9 +907,7 @@ impl JobThreadContext {
                     .get_metadata(id)
                     .and_then(|metadata| metadata.instigating_source.as_ref())
                     .is_some_and(|source| source.path() != current_path);
-            if let Some(patch) =
-                compute_changes_with_import_validation(tree, &self.vfs, refresh_id, own_file, true)
-            {
+            if let Some(patch) = prepare_changes(tree, &self.vfs, refresh_id, own_file, true) {
                 process(tree, patch);
             }
         }
@@ -1055,20 +1181,27 @@ impl JobThreadContext {
         let Ok(Some(mut snapshot)) = snapshot_from_vfs(&context, &self.vfs, &created) else {
             return false;
         };
+        // Keep the first hint for each destination, matching the ordered watcher input.
+        let hints_by_destination = descendant_renames
+            .iter()
+            .rev()
+            .map(|rename| (rename.1.as_path(), *rename))
+            .collect();
         let mut renamed_children = Vec::new();
         if !Self::prepare_rename_descendants(
             &tree,
             id,
             &mut snapshot,
-            &descendant_renames,
+            &hints_by_destination,
             &mut renamed_children,
         ) {
             return false;
         }
-        let mut patch = compute_patch_set(Some(snapshot), &tree, id);
+        let mut prepared = prepare_patch_set(Some(snapshot), &tree, id, false, false);
+        let patch = &mut prepared.patch;
         // Keep the strict content/class/structure proof unchanged. Only separately
         // witnessed descendant names may be appended after this check succeeds.
-        if !is_identity_preserving_rename(&tree, id, &patch) {
+        if !is_identity_preserving_rename(&tree, id, patch) {
             return false;
         }
         for (child, name, destination) in renamed_children {
@@ -1101,7 +1234,7 @@ impl JobThreadContext {
             return false;
         }
         let dependency_scope = self.new_entry_dependency_scope(&tree, parent, &created, false);
-        match self.publish_filesystem_patches(&mut tree, vec![patch], 1, None, |_, _| {}) {
+        match self.publish_filesystem_patches(&mut tree, vec![prepared], 1, None, |_, _| {}) {
             Ok(_) => {
                 for scope in retiring_scope
                     .into_iter()
@@ -1110,7 +1243,7 @@ impl JobThreadContext {
                     if tree.get_instance(scope).is_none() {
                         continue;
                     }
-                    if let Some(patch) = compute_changes(&tree, &self.vfs, scope, false) {
+                    if let Some(patch) = prepare_changes(&tree, &self.vfs, scope, false, false) {
                         if let Err(error) = self.publish_filesystem_patches(
                             &mut tree,
                             vec![patch],
@@ -1139,14 +1272,14 @@ impl JobThreadContext {
         tree: &RojoTree,
         root: Ref,
         snapshot: &mut InstanceSnapshot,
-        renames: &[&ObservedRename],
+        renames: &HashMap<&Path, &ObservedRename>,
         updates: &mut Vec<(Ref, String, PathBuf)>,
     ) -> bool {
         if renames.is_empty() {
             return true;
         }
         if let Some(InstigatingSource::Path(destination)) = &snapshot.metadata.instigating_source {
-            if let Some((from, _, Some(_))) = renames.iter().find(|(_, to, _)| to == destination) {
+            if let Some((from, _, Some(_))) = renames.get(destination.as_path()) {
                 let mut candidates = tree.get_ids_at_path(from).iter().filter_map(|id| {
                     let instance = tree.get_instance(*id)?;
                     if !matches!(&instance.metadata().instigating_source, Some(InstigatingSource::Path(path)) if path == from) {
@@ -1225,19 +1358,14 @@ impl JobThreadContext {
         // For a given VFS event, we might have many changes to different parts
         // of the tree. Calculate and apply all of these changes.
         let applied = match event {
-            VfsEvent::Create(path) | VfsEvent::Write(path) => self
-                .try_apply_patches_with_publication(
-                    canonicalize_or_original(&self.vfs, path),
-                    |_, _| {},
-                ),
+            VfsEvent::Create(path) | VfsEvent::Write(path) => {
+                self.try_apply_watcher_patches(canonicalize_or_original(&self.vfs, path))
+            }
             VfsEvent::Remove(path) => match (path.parent(), path.file_name()) {
                 (Some(parent), Some(file_name)) => {
                     let parent_normalized =
                         canonicalize_or_original(&self.vfs, parent.to_path_buf());
-                    self.try_apply_patches_with_publication(
-                        parent_normalized.join(file_name),
-                        |_, _| {},
-                    )
+                    self.try_apply_watcher_patches(parent_normalized.join(file_name))
                 }
                 _ => {
                     log::warn!("Cannot identify the removed path");
@@ -1264,7 +1392,7 @@ impl JobThreadContext {
     /// of `directory` that holds `path` and adding it. Returns `None` when the
     /// entry could change the folder itself, like an `init` file, which needs
     /// the folder read again.
-    #[profiling::function]
+    #[cfg(test)]
     fn new_entry_patch(
         &self,
         tree: &RojoTree,
@@ -1272,6 +1400,18 @@ impl JobThreadContext {
         directory: &Path,
         path: &Path,
     ) -> Option<PatchSet> {
+        self.prepare_new_entry_patch(tree, parent, directory, path)
+            .map(|prepared| prepared.patch)
+    }
+
+    #[profiling::function]
+    fn prepare_new_entry_patch(
+        &self,
+        tree: &RojoTree,
+        parent: Ref,
+        directory: &Path,
+        path: &Path,
+    ) -> Option<PreparedPatchSet> {
         let metadata = tree.get_metadata(parent)?;
         let project_mount = match &metadata.instigating_source {
             Some(InstigatingSource::Path(source)) if source == directory => None,
@@ -1303,15 +1443,12 @@ impl JobThreadContext {
             } else {
                 // A directory-only fallback would still omit the external alias. A
                 // failed broader snapshot must not publish a partial local addition.
-                Some(
-                    compute_changes_with_import_validation(tree, &self.vfs, scope, false, true)
-                        .unwrap_or_default(),
-                )
+                Some(prepare_changes(tree, &self.vfs, scope, false, true).unwrap_or_default())
             };
         }
         let mut context = metadata.context.clone();
         if crate::snapshot::is_path_ignored(&context.path_ignore_rules, &entry) {
-            return Some(PatchSet::new());
+            return Some(PreparedPatchSet::default());
         }
         // Children are read with their folder on the stack, like a full read
         // of the folder does, so a link back to it is still caught.
@@ -1327,10 +1464,10 @@ impl JobThreadContext {
         }) {
             Ok(Some(snapshot)) => snapshot,
             // Gone again, or not something Rojo reads.
-            Ok(None) => return Some(PatchSet::new()),
+            Ok(None) => return Some(PreparedPatchSet::default()),
             Err(error) => {
                 log::error!("Snapshot error: {error:?}");
-                return Some(PatchSet::new());
+                return Some(PreparedPatchSet::default());
             }
         };
         // Project children follow filesystem children. A duplicate name needs the full
@@ -1343,23 +1480,26 @@ impl JobThreadContext {
         {
             return None;
         }
-        Some(PatchSet {
-            added_instances: vec![PatchAdd {
-                parent_id: parent,
-                instance: snapshot,
-            }],
-            ..PatchSet::new()
-        })
+        Some(
+            PatchSet {
+                added_instances: vec![PatchAdd {
+                    parent_id: parent,
+                    instance: snapshot,
+                }],
+                ..PatchSet::new()
+            }
+            .into(),
+        )
     }
 
     /// Refresh a dependent script's own payload, not its directory or authored children.
     /// Project-node snapshots otherwise ignore the shallow flag in compute_changes.
-    fn config_dependency_patch(&self, tree: &RojoTree, id: Ref) -> Option<PatchSet> {
+    fn config_dependency_patch(&self, tree: &RojoTree, id: Ref) -> Option<PreparedPatchSet> {
         let instance = tree.get_instance(id)?;
         let metadata = instance.metadata();
         let mut declarations = config_project_declarations(tree, id);
         let Some((_, project_path, mut node)) = declarations.pop() else {
-            return compute_changes(tree, &self.vfs, id, true);
+            return prepare_changes(tree, &self.vfs, id, true, false);
         };
         // Replay every retained root override from deepest to outermost, just like
         // the original traversal, without loading unannounced project bytes.
@@ -1385,7 +1525,7 @@ impl JobThreadContext {
             }
         };
         let Some(mut snapshot) = snapshot else {
-            return Some(compute_shallow_patch_set(None, tree, id));
+            return Some(prepare_patch_set(None, tree, id, true, false));
         };
         // Project properties replace the file's Source after its middleware runs.
         // Resolve the effective override, not the otherwise discarded file payload.
@@ -1420,16 +1560,19 @@ impl JobThreadContext {
                     .insert(ustr("Source"), Some(source.clone()));
             }
         }
-        Some(PatchSet {
-            updated_instances: if update.changed_metadata.is_some()
-                || !update.changed_properties.is_empty()
-            {
-                vec![update]
-            } else {
-                Vec::new()
-            },
-            ..PatchSet::new()
-        })
+        Some(
+            PreparedPatchSet::from(PatchSet {
+                updated_instances: if update.changed_metadata.is_some()
+                    || !update.changed_properties.is_empty()
+                {
+                    vec![update]
+                } else {
+                    Vec::new()
+                },
+                ..PatchSet::new()
+            })
+            .with_native_observation(tree, id, snapshot.source_identity),
+        )
     }
 
     /// A config probe can introduce owners, but cannot publish unrelated disk bytes.
@@ -3866,8 +4009,8 @@ impl JobThreadContext {
                 &self.vfs,
             )?;
             let snapshot = self.snapshot_owner(tree, owner)?;
-            let disk_patch = compute_shallow_patch_set(snapshot.clone(), tree, owner);
-            if context.stale || disk_patch != PatchSet::new() {
+            let disk_patch = prepare_patch_set(snapshot.clone(), tree, owner, true, false);
+            if context.stale || disk_patch.patch != PatchSet::new() {
                 if authority == WriteAuthority::Filesystem {
                     return Ok(InlineRemoval::Restore(Box::new(snapshot)));
                 }
@@ -4047,9 +4190,9 @@ impl JobThreadContext {
         if snapshot.is_none() {
             return Ok(RelocationOutcome::Restore(Box::new(None)));
         }
-        let disk_changes = compute_patch_set(snapshot.clone(), tree, id);
+        let disk_changes = prepare_patch_set(snapshot.clone(), tree, id, false, false);
         ensure!(
-            capture_addition.is_none() || disk_changes == PatchSet::new(),
+            capture_addition.is_none() || disk_changes.patch == PatchSet::new(),
             "The newly installed instance changed before its parent could be promoted; both edits were preserved"
         );
         // Studio's view is only stale for this move if something it has not seen
@@ -4088,7 +4231,7 @@ impl JobThreadContext {
                         context.causal.predecessor,
                     )
             });
-        if (context.stale && !proven) || disk_changes != PatchSet::new() {
+        if (context.stale && !proven) || disk_changes.patch != PatchSet::new() {
             if context.authority == WriteAuthority::Filesystem {
                 return Ok(RelocationOutcome::Restore(Box::new(snapshot)));
             }
@@ -4768,18 +4911,18 @@ impl JobThreadContext {
                 crate::snapshot_middleware::prepare_requires(promoted, &self.vfs, require_context)?;
             }
         }
-        let applied = self.apply_patch_with_source_baselines(
-            tree,
-            compute_patch_set(Some(destination), tree, id),
-        );
+        let prepared = prepare_patch_set(Some(destination), tree, id, false, false);
+        let applied = prepared.apply_with(tree, |tree, patch| {
+            self.apply_patch_with_source_baselines(tree, patch)
+        });
         if !applied.is_empty() {
             messages.push_filesystem(applied);
         }
         if let Some(promoted) = promoted {
-            let applied = self.apply_patch_with_source_baselines(
-                tree,
-                compute_patch_set(Some(promoted), tree, parent),
-            );
+            let prepared = prepare_patch_set(Some(promoted), tree, parent, false, false);
+            let applied = prepared.apply_with(tree, |tree, patch| {
+                self.apply_patch_with_source_baselines(tree, patch)
+            });
             if !applied.is_empty() {
                 messages.push_filesystem(applied);
             }
@@ -5132,34 +5275,38 @@ impl JobThreadContext {
         let context_for_read = instance.metadata().context.clone();
         let source = source.clone();
         let disk_patch = match stored {
-            StoredIn::Inline(_) => compute_shallow_patch_set(
+            StoredIn::Inline(_) => prepare_patch_set(
                 snapshot_shallow_from_vfs(&context_for_read, &self.vfs, &source)?,
                 tree,
                 owner,
+                true,
+                false,
             ),
-            StoredIn::Model(_) => compute_patch_set(
+            StoredIn::Model(_) => prepare_patch_set(
                 snapshot_from_vfs(&context_for_read, &self.vfs, &source)?,
                 tree,
                 owner,
+                false,
+                false,
             ),
         };
         let authority = property_update.map_or(context.authority, |update| {
-            self.property_write_authority(tree, update, context, &disk_patch, messages)
+            self.property_write_authority(tree, update, context, &disk_patch.patch, messages)
         });
         let stale = (context.stale
             || property_update.is_some_and(|update| messages.invalidates(tree, update, false)))
             && !property_update.is_some_and(|update| {
-                self.payload_baseline_is_current(tree, update, context, &disk_patch, messages)
+                self.payload_baseline_is_current(tree, update, context, &disk_patch.patch, messages)
             });
-        if authority == WriteAuthority::Filesystem && (stale || disk_patch != PatchSet::new()) {
-            let applied = self.apply_patch_with_source_baselines(tree, disk_patch);
+        if authority == WriteAuthority::Filesystem && (stale || disk_patch.patch != PatchSet::new())
+        {
+            let applied = disk_patch.apply_with(tree, |tree, patch| {
+                self.apply_patch_with_source_baselines(tree, patch)
+            });
             if !applied.is_empty() {
                 messages.push_filesystem(applied);
             }
             return Ok(false);
-        }
-        if disk_patch == PatchSet::new() {
-            return Ok(true);
         }
         catch_up(
             &self.message_queue,
@@ -5648,14 +5795,20 @@ impl JobThreadContext {
             return;
         }
         let path = path.clone();
-        let disk_changes = compute_shallow_patch_set(snapshot.clone(), tree, owner_id);
+        let disk_changes = prepare_patch_set(snapshot.clone(), tree, owner_id, true, false);
         // A drag keeps its original cursor across several writes. Only unseen structural
         // changes invalidate that target; ordinary fields merge onto current disk values.
         let authority =
-            self.property_write_authority(tree, update, context, &disk_changes, messages);
+            self.property_write_authority(tree, update, context, &disk_changes.patch, messages);
         let stale = (context.stale || messages.invalidates(tree, update, false))
-            && !self.payload_baseline_is_current(tree, update, context, &disk_changes, messages);
-        if stale || disk_changes != PatchSet::new() {
+            && !self.payload_baseline_is_current(
+                tree,
+                update,
+                context,
+                &disk_changes.patch,
+                messages,
+            );
+        if stale || disk_changes.patch != PatchSet::new() {
             if authority == WriteAuthority::Filesystem {
                 let disk_patch = disk_restoration(tree, owner_id, update, snapshot);
                 conflicts
@@ -6258,8 +6411,10 @@ impl JobThreadContext {
                     });
                     return;
                 }
-                let saved_changes = compute_saved_patch_set(saved_snapshot, tree, owner_id);
-                let applied = self.apply_patch_with_source_baselines(tree, saved_changes);
+                let saved_changes = prepare_patch_set(saved_snapshot, tree, owner_id, true, true);
+                let applied = saved_changes.apply_with(tree, |tree, patch| {
+                    self.apply_patch_with_source_baselines(tree, patch)
+                });
                 if !applied.is_empty() {
                     messages.push_filesystem(applied);
                 }
@@ -7435,25 +7590,27 @@ fn split_studio_edits(mut disk_changes: PatchSet, batch: &[PatchUpdate]) -> (Pat
 fn catch_up(
     queue: &MessageQueue,
     tree: &mut RojoTree,
-    disk_changes: PatchSet,
+    disk_changes: impl Into<PreparedPatchSet>,
     batch: &[PatchUpdate],
     messages: &mut WriteMessages,
 ) {
-    capture_source_baselines_before_patch(queue, tree, &disk_changes);
-    let (to_studio, overwritten) = split_studio_edits(disk_changes, batch);
-    let applied = apply_patch_set(tree, to_studio);
-    if !applied.is_empty() {
-        messages.push_filesystem(applied);
-    }
-    let hidden = apply_patch_set(tree, overwritten);
-    messages.observe_filesystem(&hidden);
-    for update in hidden.updated {
-        for (property, value) in update.changed_properties {
-            messages
-                .hidden_properties
-                .insert((update.id, property), value);
+    disk_changes.into().apply_with(tree, |tree, disk_changes| {
+        capture_source_baselines_before_patch(queue, tree, &disk_changes);
+        let (to_studio, overwritten) = split_studio_edits(disk_changes, batch);
+        let applied = apply_patch_set(tree, to_studio);
+        if !applied.is_empty() {
+            messages.push_filesystem(applied);
         }
-    }
+        let hidden = apply_patch_set(tree, overwritten);
+        messages.observe_filesystem(&hidden);
+        for update in hidden.updated {
+            for (property, value) in update.changed_properties {
+                messages
+                    .hidden_properties
+                    .insert((update.id, property), value);
+            }
+        }
+    });
 }
 
 /// Invalid sidecars conservatively prevent preserving a physical payload that may
@@ -8204,18 +8361,16 @@ fn canonicalize_or_original(vfs: &Vfs, path: PathBuf) -> PathBuf {
     }
 }
 
-fn requires_mapping_transaction(
+fn requires_mapping_transaction<'a>(
     tree: &RojoTree,
-    patches: &[PatchSet],
+    patches: impl IntoIterator<Item = &'a PatchSet>,
     source_count: usize,
 ) -> bool {
     // Multi-mount diffs are recomputed sequentially. A file can change again during
     // those reads, so preflight property-only diffs cannot waive mapping validation.
-    !patches.is_empty()
-        && (source_count > 1
-            || patches
-                .iter()
-                .any(|patch| changes_require_context(tree, patch)))
+    patches.into_iter().any(|patch| {
+        patch != &PatchSet::new() && (source_count > 1 || changes_require_context(tree, patch))
+    })
 }
 
 fn changes_require_context(tree: &RojoTree, patch: &PatchSet) -> bool {
@@ -8266,9 +8421,9 @@ fn compute_and_apply_changes(
     id: Ref,
     shallow: bool,
 ) -> Option<AppliedPatchSet> {
-    compute_changes(tree, vfs, id, shallow).map(|patch| {
-        capture_source_baselines_before_patch(queue, tree, &patch);
-        apply_patch_with_served_projects(tree, patch)
+    prepare_changes(tree, vfs, id, shallow, false).map(|prepared| {
+        capture_source_baselines_before_patch(queue, tree, &prepared.patch);
+        prepared.apply_with(tree, apply_patch_with_served_projects)
     })
 }
 
@@ -8292,21 +8447,22 @@ fn snapshot_for_mapping_update(
     }
 }
 
+#[cfg(test)]
+fn compute_changes(tree: &RojoTree, vfs: &Vfs, id: Ref, shallow: bool) -> Option<PatchSet> {
+    prepare_changes(tree, vfs, id, shallow, false).map(|prepared| prepared.patch)
+}
+
 /// Re-reads only the affected source. A shallow refresh leaves independently
 /// stored children to their own events. Preparing a diff must not mutate the tree,
 /// so mapping validation can still fail without exposing a partial revision.
 #[profiling::function]
-fn compute_changes(tree: &RojoTree, vfs: &Vfs, id: Ref, shallow: bool) -> Option<PatchSet> {
-    compute_changes_with_import_validation(tree, vfs, id, shallow, false)
-}
-
-fn compute_changes_with_import_validation(
+fn prepare_changes(
     tree: &RojoTree,
     vfs: &Vfs,
     id: Ref,
     shallow: bool,
     defer_import_validation: bool,
-) -> Option<PatchSet> {
+) -> Option<PreparedPatchSet> {
     let metadata = tree
         .get_metadata(id)
         .expect("metadata missing for instance present in tree");
@@ -8351,11 +8507,7 @@ fn compute_changes_with_import_validation(
                     }
                 };
 
-                if shallow {
-                    compute_shallow_patch_set(snapshot, tree, id)
-                } else {
-                    compute_patch_set(snapshot, tree, id)
-                }
+                prepare_patch_set(snapshot, tree, id, shallow, false)
             }
             Ok(None) => {
                 // Our instance was previously created from a path, but that
@@ -8366,7 +8518,7 @@ fn compute_changes_with_import_validation(
 
                 let mut patch_set = PatchSet::new();
                 patch_set.removed_instances.push(id);
-                patch_set
+                patch_set.into()
             }
             Err(err) => {
                 log::error!("Error processing filesystem change: {:?}", err);
@@ -8407,11 +8559,15 @@ fn compute_changes_with_import_validation(
                 }
             };
 
-            compute_patch_set(snapshot, tree, id)
+            prepare_patch_set(snapshot, tree, id, false, false)
         }
     };
 
-    if patch_set.removed_instances.contains(&tree.get_root_id()) {
+    if patch_set
+        .patch
+        .removed_instances
+        .contains(&tree.get_root_id())
+    {
         log::warn!(
             "The served root source is unavailable. Keeping its last tree until the source returns."
         );
@@ -9377,6 +9533,269 @@ mod tests {
     }
 
     #[test]
+    fn same_byte_atomic_replacement_refreshes_native_ownership_without_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/Module.luau"), "return 1\n").unwrap();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#,
+        )
+        .unwrap();
+        let job = disk_job_with_watch(root, true);
+        let id = find(&job, &["Module"]);
+        let root = job.vfs.canonicalize(root).unwrap();
+        let path = root.join("src/Module.luau");
+        let before = job.vfs.file_identity(&path).unwrap().unwrap();
+        let replacement = root.join("replacement.luau");
+        std::fs::write(&replacement, "return 1\n").unwrap();
+        let after = job.vfs.file_identity(&replacement).unwrap().unwrap();
+        assert_ne!(before, after);
+        std::fs::rename(&replacement, &path).unwrap();
+        job.vfs
+            .commit_event(&VfsEvent::Write(path.clone()))
+            .unwrap();
+        let cursor = job.message_queue.cursor();
+        {
+            let mut tree = job.tree.lock().unwrap();
+            let (prepared, count) = job.prepare_filesystem_patches(&mut tree, &path);
+            assert_eq!(prepared.len(), 1);
+            assert_eq!(prepared[0].patch, PatchSet::new());
+            assert_eq!(tree.source_identity(id), Some(before));
+            assert!(tree.source_identity_owners(&after).is_empty());
+            let applied = job
+                .publish_filesystem_patches(
+                    &mut tree,
+                    prepared,
+                    count,
+                    Some(&path),
+                    |tree, patches| {
+                        assert!(patches.is_empty());
+                        assert_eq!(tree.source_identity(id), Some(after));
+                    },
+                )
+                .unwrap();
+            assert!(applied.is_empty());
+            assert!(tree.source_identity_owners(&before).is_empty());
+            assert_eq!(tree.source_identity_owners(&after), &[id]);
+        }
+        assert_eq!(job.message_queue.cursor(), cursor);
+        assert_eq!(find(&job, &["Module"]), id);
+
+        // A second unannounced native-only edit cannot make a real Source write conflict.
+        std::fs::write(&replacement, "return 1\n").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        job.vfs
+            .commit_event(&VfsEvent::Write(path.clone()))
+            .unwrap();
+        let (accepted, conflicts, errors) = job.handle_tree_event(PatchSet {
+            updated_instances: vec![PatchUpdate {
+                changed_properties: UstrMap::from_iter([(
+                    ustr("Source"),
+                    Some(Variant::String("return 2\n".into())),
+                )]),
+                id,
+                changed_name: None,
+                changed_class_name: None,
+                changed_parent: None,
+                changed_metadata: None,
+            }],
+            ..PatchSet::new()
+        });
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(conflicts, PatchSet::new());
+        assert_eq!(accepted.updated_instances.len(), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "return 2\n");
+        let live_identity = job.vfs.file_identity(&path).unwrap().unwrap();
+        let tree = job.tree.lock().unwrap();
+        assert_eq!(tree.source_identity(id), Some(live_identity));
+        assert_eq!(tree.source_identity_owners(&live_identity), &[id]);
+        if live_identity != after {
+            assert!(tree.source_identity_owners(&after).is_empty());
+        }
+    }
+
+    #[test]
+    fn directory_rename_refreshes_replaced_child_native_ownership() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src/Original")).unwrap();
+        std::fs::write(root.join("src/Original/Module.luau"), "return 1\n").unwrap();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#,
+        )
+        .unwrap();
+        let job = disk_job_with_watch(root, true);
+        let directory = find(&job, &["Original"]);
+        let child = find(&job, &["Original", "Module"]);
+        let root = job.vfs.canonicalize(root).unwrap();
+        let from = root.join("src/Original");
+        let to = root.join("src/Renamed");
+        let old_identity = job.tree.lock().unwrap().source_identity(child).unwrap();
+        let replacement = root.join("replacement.luau");
+        std::fs::write(&replacement, "return 1\n").unwrap();
+        let new_identity = job.vfs.file_identity(&replacement).unwrap().unwrap();
+        assert_ne!(old_identity, new_identity);
+        std::fs::rename(&replacement, from.join("Module.luau")).unwrap();
+        let identity = job.vfs.file_identity(&from).unwrap();
+        assert!(identity.is_some());
+        std::fs::rename(&from, &to).unwrap();
+        assert!(job.try_apply_observed_rename(
+            &from,
+            &to,
+            identity,
+            &[],
+            &mut RenameDirectoryListings::default(),
+        ));
+        assert_eq!(find(&job, &["Renamed"]), directory);
+        assert_eq!(find(&job, &["Renamed", "Module"]), child);
+        let tree = job.tree.lock().unwrap();
+        assert_eq!(tree.source_identity(child), Some(new_identity));
+        assert_eq!(tree.source_identity_owners(&new_identity), &[child]);
+        assert!(tree.source_identity_owners(&old_identity).is_empty());
+    }
+
+    #[test]
+    fn creation_snapshot_preserves_move_before_late_rename() {
+        for same_batch in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            std::fs::create_dir(root.join("src")).unwrap();
+            std::fs::write(root.join("src/Module.luau"), "return 1\n").unwrap();
+            std::fs::write(
+                root.join("default.project.json"),
+                r#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#,
+            )
+            .unwrap();
+            let job = disk_job_with_watch(root, true);
+            let original = find(&job, &["Module"]);
+            let root = job.vfs.canonicalize(root).unwrap();
+            let from = root.join("src/Module.luau");
+            let parent = root.join("src/NewParent");
+            let sibling = parent.join("Sibling.luau");
+            let to = parent.join("Nested/Module.luau");
+            let identity = job.vfs.file_identity(&from).unwrap();
+            assert!(identity.is_some());
+            let receiver = job.vfs.event_receiver();
+            std::fs::create_dir_all(parent.join("Nested")).unwrap();
+            std::fs::write(&sibling, "return 0\n").unwrap();
+            // Hold settled creation events while the served source still exists.
+            let mut creation = Vec::new();
+            while !creation
+                .iter()
+                .any(|event| matches!(event, VfsEvent::Create(path) if path == &parent))
+            {
+                match receiver
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap()
+                {
+                    VfsEvent::Batch(events) => creation.extend(events),
+                    event => creation.push(event),
+                }
+            }
+            assert!(from.exists());
+            assert!(creation
+                .iter()
+                .all(|event| !matches!(event, VfsEvent::Rename { .. } | VfsEvent::Remove(_))));
+            std::fs::rename(&from, &to).unwrap();
+            let rename = VfsEvent::Rename {
+                from,
+                to: to.clone(),
+                identity,
+            };
+            if same_batch {
+                creation.push(rename);
+                job.handle_vfs_events(creation);
+            } else {
+                job.handle_vfs_events(creation);
+                assert_eq!(
+                    find(&job, &["NewParent", "Nested", "Module"]),
+                    original,
+                    "The creation snapshot must not consume the served owner before the rename arrives."
+                );
+                job.handle_vfs_events(vec![rename]);
+            }
+            assert_eq!(find(&job, &["NewParent", "Nested", "Module"]), original);
+            let sibling = find(&job, &["NewParent", "Sibling"]);
+            assert_eq!(
+                job.tree
+                    .lock()
+                    .unwrap()
+                    .get_instance(sibling)
+                    .unwrap()
+                    .properties()[&ustr("Source")],
+                Variant::String("return 0\n".into())
+            );
+            let (_, messages) = job.message_queue.subscribe(0).try_recv().unwrap().unwrap();
+            assert!(messages
+                .iter()
+                .all(|message| !message.removed.contains(&original)
+                    && !message.added.contains(&original)));
+            std::fs::write(&to, "return 2\n").unwrap();
+            job.handle_vfs_events(vec![VfsEvent::Write(to)]);
+            assert_eq!(
+                job.tree
+                    .lock()
+                    .unwrap()
+                    .get_instance(original)
+                    .unwrap()
+                    .properties()[&ustr("Source")],
+                Variant::String("return 2\n".into())
+            );
+        }
+    }
+
+    #[test]
+    fn creation_snapshot_refuses_equal_bytes_and_ambiguous_native_owners() {
+        for ambiguous in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            std::fs::create_dir(root.join("src")).unwrap();
+            std::fs::write(root.join("src/Module.luau"), "return 1\n").unwrap();
+            let mut project =
+                serde_json::json!({"name":"Test","tree":{"$className":"Folder","$path":"src"}});
+            if ambiguous {
+                project["tree"]["Alias"] =
+                    serde_json::json!({"$path":{"optional":"src/Module.luau"}});
+            }
+            std::fs::write(root.join("default.project.json"), project.to_string()).unwrap();
+            let job = disk_job_with_watch(root, true);
+            let original = find(&job, &["Module"]);
+            let root = job.vfs.canonicalize(root).unwrap();
+            let from = root.join("src/Module.luau");
+            let parent = root.join("src/NewParent");
+            let to = parent.join("Nested/Module.luau");
+            let identity = job.vfs.file_identity(&from).unwrap().unwrap();
+            assert_eq!(
+                job.tree
+                    .lock()
+                    .unwrap()
+                    .source_identity_owners(&identity)
+                    .len(),
+                if ambiguous { 2 } else { 1 }
+            );
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            if ambiguous {
+                std::fs::rename(&from, &to).unwrap();
+            } else {
+                // Keep the original allocation alive outside the served directory.
+                std::fs::rename(&from, root.join("retired.luau")).unwrap();
+                std::fs::write(&to, "return 1\n").unwrap();
+                assert_ne!(job.vfs.file_identity(&to).unwrap(), Some(identity));
+            }
+            job.handle_vfs_events(vec![VfsEvent::Create(parent)]);
+            assert_ne!(find(&job, &["NewParent", "Nested", "Module"]), original);
+            let (_, messages) = job.message_queue.subscribe(0).try_recv().unwrap().unwrap();
+            assert!(messages.iter().all(|message| message
+                .updated
+                .iter()
+                .all(|update| update.id != original || update.changed_parent.is_none())));
+        }
+    }
+
+    #[test]
     fn unresolved_queued_rename_falls_back_on_the_next_batch() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -10220,8 +10639,12 @@ mod tests {
     /// system, for tests that need its locks. Like a server, it serves from the
     /// path the VFS canonicalizes `root` to.
     fn disk_job(root: &Path) -> JobThreadContext {
+        disk_job_with_watch(root, false)
+    }
+
+    fn disk_job_with_watch(root: &Path, watched: bool) -> JobThreadContext {
         let vfs = Arc::new(Vfs::new(memofs::StdBackend::new().unwrap()));
-        vfs.set_watch_enabled(false);
+        vfs.set_watch_enabled(watched);
         let path = vfs.canonicalize(root).unwrap().join("default.project.json");
         let project = Project::load_exact(&vfs, &path, Some("Fallback")).unwrap();
         let snapshot = snapshot_from_vfs(&Default::default(), &vfs, &path)
@@ -11645,6 +12068,11 @@ mod tests {
         let id = tree.get_root_id();
         for source_count in [1, 2, 3] {
             assert!(!requires_mapping_transaction(&tree, &[], source_count));
+            assert!(!requires_mapping_transaction(
+                &tree,
+                &[PatchSet::new()],
+                source_count
+            ));
             let patches = [property_update(
                 id,
                 "Source",

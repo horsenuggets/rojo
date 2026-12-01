@@ -31,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Preserved moved instance identities when a held directory creation event snapshots the
+  destination before its rename arrives, using unique native ownership in the served tree.
 * Added repeatable `rojo syncback --from-studio --exclude-studio-child SERVICE/CHILD`
   capture exclusions. Names match case-sensitively at exactly one mapped service's direct
   child boundary, including every same-named sibling. The plugin checks only the child's

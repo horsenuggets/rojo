@@ -17,6 +17,7 @@ fn set_name_and_class_name() {
     let snapshot = InstanceSnapshot {
         snapshot_id: Ref::none(),
         metadata: Default::default(),
+        source_identity: None,
         name: Cow::Borrowed("Some Folder"),
         class_name: ustr("Folder"),
         properties: Default::default(),
@@ -39,6 +40,7 @@ fn set_property() {
     let snapshot = InstanceSnapshot {
         snapshot_id: Ref::none(),
         metadata: Default::default(),
+        source_identity: None,
         name: Cow::Borrowed("ROOT"),
         class_name: ustr("ROOT"),
         properties: UstrMap::from_iter([(ustr("PropertyName"), "Hello, world!".into())]),
@@ -69,6 +71,7 @@ fn remove_property() {
     let snapshot = InstanceSnapshot {
         snapshot_id: Ref::none(),
         metadata: Default::default(),
+        source_identity: None,
         name: Cow::Borrowed("ROOT"),
         class_name: ustr("ROOT"),
         properties: Default::default(),
@@ -91,12 +94,14 @@ fn add_child() {
     let snapshot = InstanceSnapshot {
         snapshot_id: Ref::none(),
         metadata: Default::default(),
+        source_identity: None,
         name: Cow::Borrowed("ROOT"),
         class_name: ustr("ROOT"),
         properties: Default::default(),
         children: vec![InstanceSnapshot {
             snapshot_id: Ref::none(),
             metadata: Default::default(),
+            source_identity: None,
             name: Cow::Borrowed("New"),
             class_name: ustr("Folder"),
             properties: Default::default(),
@@ -130,6 +135,7 @@ fn remove_child() {
     let snapshot = InstanceSnapshot {
         snapshot_id: Ref::none(),
         metadata: Default::default(),
+        source_identity: None,
         name: Cow::Borrowed("ROOT"),
         class_name: ustr("ROOT"),
         properties: Default::default(),
