@@ -9932,7 +9932,6 @@ mod tests {
         let root = job.vfs.canonicalize(root).unwrap();
         let from = root.join("src/Module.luau");
         let parent = root.join("src/NewParent");
-        std::fs::remove_file(&from).unwrap();
         std::fs::create_dir(&parent).unwrap();
         let mut events = Vec::new();
         for index in 0..32 {
@@ -9940,6 +9939,9 @@ mod tests {
             std::fs::write(&path, "return 0\n").unwrap();
             events.push(VfsEvent::Create(path));
         }
+        // Allocate destinations before deletion so native identity reuse cannot
+        // introduce a rename-validation read into this scope-discovery measurement.
+        std::fs::remove_file(&from).unwrap();
         // Even a child event selects the entire still-unserved NewParent scope.
         events.push(VfsEvent::Create(parent.clone()));
         recording.start();
