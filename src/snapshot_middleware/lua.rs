@@ -59,12 +59,10 @@ fn script_class(
     }
 }
 
-/// The `RunContext` a script middleware's file name already implies. A sidecar
-/// repeating it would be redundant, such as `RunContext: Server` beside `.server.luau`.
-fn implied_run_context(middleware: super::Middleware, emit_legacy_scripts: bool) -> Option<u32> {
+fn script_type(middleware: super::Middleware) -> Option<ScriptType> {
     use super::Middleware;
     // Mirrors the script types each middleware snapshots with.
-    let script_type = match middleware {
+    Some(match middleware {
         Middleware::ServerScript => ScriptType::Server,
         Middleware::ClientScript => ScriptType::Client,
         Middleware::PluginScript | Middleware::PluginScriptDir => ScriptType::Plugin,
@@ -77,9 +75,18 @@ fn implied_run_context(middleware: super::Middleware, emit_legacy_scripts: bool)
         Middleware::RunContextClientScript | Middleware::ClientScriptDir => {
             ScriptType::RunContextClient
         }
+        Middleware::LegacyClientScript | Middleware::LegacyClientScriptDir => {
+            ScriptType::LegacyClient
+        }
+        Middleware::ModuleScript | Middleware::ModuleScriptDir => ScriptType::Module,
         _ => return None,
-    };
-    script_class(&script_type, emit_legacy_scripts).1
+    })
+}
+
+/// The `RunContext` a script middleware's file name already implies. A sidecar
+/// repeating it would be redundant, such as `RunContext: Server` beside `.server.luau`.
+fn implied_run_context(middleware: super::Middleware, emit_legacy_scripts: bool) -> Option<u32> {
+    script_class(&script_type(middleware)?, emit_legacy_scripts).1
 }
 
 /// Whether the destination file name already declares the instance's `RunContext`,
@@ -363,40 +370,56 @@ fn write_script_metadata<T: serde::Serialize>(
     }
 }
 
-/// Metadata may supply Source independently of the file's import provenance. An
-/// unchanged override stays in metadata; cleanup must not invert it as a file edit.
+/// Metadata-only cleanup keeps unchanged files byte-for-byte, even when Source
+/// is ignored or supplied by metadata whose imports have been lowered.
 fn script_source(
     snapshot: &SyncbackSnapshot,
     destination: &Path,
     metadata_path: &Path,
 ) -> anyhow::Result<(Option<Vec<u8>>, Option<UnresolvedValue>)> {
     let new_inst = snapshot.new_inst();
-    let Some(Variant::String(source)) = new_inst.properties.get(&ustr("Source")) else {
-        anyhow::bail!("Scripts must have a `Source` property that is a String")
-    };
-    let source_override = (!snapshot.is_scoped()
-        && snapshot.old_inst().is_some_and(|old| {
-            old.properties().get(&ustr("Source")) == new_inst.properties.get(&ustr("Source"))
-        }))
-    .then(|| super::meta_file::existing_source_override(snapshot.vfs(), metadata_path))
-    .flatten();
-    if let (Some(source_override), Some(old_source)) = (
-        source_override,
-        snapshot
-            .old_inst()
-            .as_ref()
-            .and_then(crate::syncback::source_file),
-    ) {
-        let effective = source_override.clone().resolve(&new_inst.class, "Source")?;
-        if new_inst.properties.get(&ustr("Source")) == Some(&effective) {
-            let contents = if old_source.as_path() == destination {
-                None
-            } else {
-                Some(snapshot.vfs().read(&old_source)?.to_vec())
-            };
-            return Ok((contents, Some(source_override)));
+    let source_value = new_inst.properties.get(&ustr("Source"));
+    let unchanged = snapshot.old_inst().filter(|old| {
+        !snapshot.is_scoped()
+            && matches!(
+                old.metadata().instigating_source,
+                Some(crate::snapshot::InstigatingSource::Path(_))
+            )
+            && old.metadata().middleware.and_then(script_type).is_some()
+            && old.properties().get(&ustr("Source")) == source_value
+    });
+    if let Some(old) = unchanged {
+        if let Some(old_source) = crate::syncback::source_file(&old) {
+            let source_override =
+                super::meta_file::existing_source_override(snapshot.vfs(), metadata_path);
+            if let (Some(value), Some(source_override)) = (source_value, source_override.as_ref()) {
+                let authored = source_override.clone().resolve(&new_inst.class, "Source")?;
+                let matches_transform =
+                    match (&authored, value, old.metadata().source_transform.as_ref()) {
+                        (Variant::String(authored), Variant::String(emitted), Some(transform)) => {
+                            authored == &transform.original && emitted == &transform.emitted
+                        }
+                        _ => false,
+                    };
+                anyhow::ensure!(
+                    authored == *value || matches_transform,
+                    "Metadata Source override does not match its captured source"
+                );
+            }
+            if old_source.as_path() == destination {
+                return Ok((None, source_override));
+            }
+            if source_override.is_some() || source_value.is_none() {
+                return Ok((
+                    Some(snapshot.vfs().read(&old_source)?.to_vec()),
+                    source_override,
+                ));
+            }
         }
     }
+    let Some(Variant::String(source)) = source_value else {
+        anyhow::bail!("Scripts must have a `Source` property that is a String")
+    };
     let contents = match snapshot
         .old_inst()
         .and_then(|old| old.metadata().source_transform.as_ref())
