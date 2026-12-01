@@ -1,5 +1,6 @@
 return function()
 	local InstanceMap = require(script.Parent.Parent.InstanceMap)
+	local Log = require(script.Parent.Parent.Parent.Packages.Log)
 	local createAdditions = require(script.Parent.createAdditions)
 
 	-- Records each copy that would be serialized, by describing its tree.
@@ -33,7 +34,7 @@ return function()
 			end
 			return createAdditions(instanceMap, set, serialize, makeId)
 		end
-		return root, instanceMap, serialized, run
+		return root, instanceMap, serialized, run, serialize, makeId
 	end
 
 	local function folder(name, parent)
@@ -133,6 +134,111 @@ return function()
 		expect(serialized[1]).to.equal("(Created (Saved))")
 		instanceMap:stop()
 		root:Destroy()
+	end)
+
+	-- PluginConnectionService can't be constructed in ordinary test contexts. Mock only
+	-- the candidate's cloning boundary; its parent, sibling, copy, and map are real.
+	local function checkSkippedClone(failure, withSibling)
+		local root, instanceMap, serialized, _, serialize, makeId = harness()
+		local child = folder("Child", nil)
+		local copy
+		local copiedChild
+		local candidate = {
+			Archivable = true,
+			ClassName = "PluginConnectionService",
+			Name = "Uncloneable",
+			Parent = root,
+			Clone = function()
+				if failure == "clone" then
+					error("cannot clone")
+				elseif failure == "prune" then
+					copy = folder("Copy", nil)
+					copiedChild = folder("Unexpected", copy)
+					return copy
+				end
+				return nil
+			end,
+			GetChildren = function()
+				assert(failure == "prune", "A nil clone must not be pruned")
+				return { child }
+			end,
+			GetFullName = function()
+				return "Root.Uncloneable"
+			end,
+		}
+		local candidates = { [candidate] = true }
+		local sibling
+		if withSibling then
+			sibling = folder("Sibling", root)
+			candidates[sibling] = true
+		end
+		local warnings = {}
+		local originalWarn = Log.warn
+		local success, err = pcall(function()
+			Log.warn = function(...)
+				table.insert(warnings, { ... })
+			end
+			local additions, references = createAdditions(instanceMap, candidates, serialize, makeId)
+			expect(next(candidates)).to.equal(nil)
+			expect(#references).to.equal(0)
+			expect(instanceMap.fromInstances[candidate]).to.equal(nil)
+			expect(instanceMap.fromInstances[child]).to.equal(nil)
+			expect(instanceMap:size()).to.equal(if withSibling then 2 else 1)
+			expect(#serialized).to.equal(if withSibling then 1 else 0)
+			if withSibling then
+				expect(additions.ID1.ids.name).to.equal("Sibling")
+				expect(additions.ID1.model).to.equal("MODEL1")
+				expect(additions.ID1.parent).to.equal("ROOT")
+				expect(instanceMap.fromIds.ID1).to.equal(sibling)
+				expect(serialized[1]).to.equal("(Sibling)")
+				additions.ID1 = nil
+			end
+			expect(next(additions)).to.equal(nil)
+			expect(instanceMap.fromIds.ID2).to.equal(nil)
+			-- No ids are even allocated for the skipped candidate or its descendants.
+			expect(makeId()).to.equal(if withSibling then "ID2" else "ID1")
+			expect(#warnings).to.equal(if failure == "nil" then 0 else 1)
+			if failure ~= "nil" then
+				expect(warnings[1][1]).to.equal("Could not send {} to the file system. {}")
+				expect(warnings[1][2]).to.equal("Root.Uncloneable")
+				local message = if failure == "clone" then "cannot clone" else "The copy's children don't match"
+				expect(string.find(tostring(warnings[1][3]), message, 1, true) ~= nil).to.equal(true)
+			end
+			if copy ~= nil then
+				expect(#copy:GetChildren()).to.equal(0)
+				expect(copiedChild.Parent).to.equal(nil)
+				local canReparent = pcall(function()
+					copy.Parent = root
+				end)
+				expect(canReparent).to.equal(false)
+			end
+		end)
+		Log.warn = originalWarn
+		instanceMap:stop()
+		root:Destroy()
+		child:Destroy()
+		if copy ~= nil then
+			copy:Destroy()
+		end
+		assert(success, err)
+	end
+
+	it("should silently skip nil clones without allocating ids or blocking siblings", function()
+		for _, withSibling in { false, true } do
+			checkSkippedClone("nil", withSibling)
+		end
+	end)
+
+	it("should warn about clone exceptions without allocating ids or blocking siblings", function()
+		for _, withSibling in { false, true } do
+			checkSkippedClone("clone", withSibling)
+		end
+	end)
+
+	it("should destroy failed copies and warn about prune exceptions without tracking them", function()
+		for _, withSibling in { false, true } do
+			checkSkippedClone("prune", withSibling)
+		end
 	end)
 
 	it("should not track or send anything that fails to serialize", function()
