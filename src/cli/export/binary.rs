@@ -1642,6 +1642,7 @@ mod tests {
             &[StudioService {
                 name: "Workspace".into(),
                 class_name: "Workspace".into(),
+                excluded_children: Vec::new(),
             }],
             &[ManifestEntry {
                 service: "Workspace".into(),

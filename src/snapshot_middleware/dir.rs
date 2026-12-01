@@ -748,6 +748,10 @@ impl<'sync> DirectoryChildOrder<'sync> {
 /// Returns whether a directory should store its whole subtree in its
 /// `init.meta.json` instead of writing a file for each descendant.
 fn should_inline(snapshot: &SyncbackSnapshot) -> bool {
+    // A partial Studio capture cannot grant authority to absorb omitted children.
+    if snapshot.is_partial_studio_parent() {
+        return false;
+    }
     // Two-way sync rewrites one file at a time, so it keeps whichever layout
     // the directory already has on disk.
     if snapshot.is_scoped() {
@@ -860,8 +864,39 @@ fn inline_blocked_by_ignore_paths(snapshot: &SyncbackSnapshot) -> anyhow::Result
     Ok(false)
 }
 
+/// Refuses to discard ordering outside the known, nonexcluded direct file sources.
+/// Resolve selectors from tracked metadata, never by reading omitted child contents.
+pub(crate) fn validate_partial_studio_child_order(
+    snapshot: &SyncbackSnapshot,
+) -> anyhow::Result<()> {
+    let included_sources: HashSet<_> = snapshot
+        .old_inst()
+        .into_iter()
+        .flat_map(|old| old.children())
+        .filter(|child| !snapshot.studio_excludes_old(**child))
+        .filter_map(|child| snapshot.get_old_instance(*child))
+        .filter_map(|child| child_file_source(child.metadata(), &snapshot.path))
+        .collect();
+    for name in ["init.meta.json", "init.meta.jsonc"] {
+        let path = snapshot.path.join(name);
+        if let Some(contents) = snapshot.vfs().read(&path).with_not_found()? {
+            let metadata = DirectoryMetadata::from_slice(&contents, path.clone())?;
+            anyhow::ensure!(
+                metadata
+                    .child_order
+                    .iter()
+                    .all(|source| included_sources.contains(source)),
+                "Cannot partially capture a parent whose childOrder references an excluded \
+                 or unresolved source in {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Returns whether the existing directory stores any of its children inline.
-fn has_inline_children(snapshot: &SyncbackSnapshot) -> bool {
+pub(crate) fn has_inline_children(snapshot: &SyncbackSnapshot) -> bool {
     snapshot.old_inst().is_some_and(|old_inst| {
         old_inst.children().iter().any(|child| {
             snapshot

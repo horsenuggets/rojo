@@ -541,6 +541,11 @@ pub fn syncback_project<'sync>(
             }
         }
         for child_ref in old_inst.children() {
+            // Capture omissions are not deletions and need no name-based pairing,
+            // including duplicate excluded siblings. Their files stay independent.
+            if snapshot.studio_excludes_old(*child_ref) {
+                continue;
+            }
             let child = snapshot
                 .get_old_instance(*child_ref)
                 .expect("all children of Instances should be in old DOM");

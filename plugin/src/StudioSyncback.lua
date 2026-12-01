@@ -41,11 +41,16 @@ function StudioSyncback.collect(services, findService)
 		end
 
 		for _, child in instance:GetChildren() do
+			-- Name is the only excluded-child member capture may ever read.
+			const name = child.Name
+			if table.find(service.excludedChildren or {}, name) then
+				continue
+			end
 			if child.Archivable then
 				table.insert(instances, child)
 				table.insert(manifest, {
 					service = service.name,
-					name = child.Name,
+					name = name,
 					className = child.ClassName,
 				})
 			end
@@ -63,37 +68,38 @@ end
 	the only ones Studio serializes. Returns nil when the camera isn't uploaded.
 ]]
 function StudioSyncback.cameraPath(instances, camera)
-	const uploadIndex = {}
-	for index, instance in instances do
-		uploadIndex[instance] = index - 1
-	end
-
-	const path = {}
-	local node = camera
-	while node ~= nil and uploadIndex[node] == nil do
-		const parent = node.Parent
-		if parent == nil or not node.Archivable then
-			return nil
-		end
-
-		local childIndex = 0
-		for _, sibling in parent:GetChildren() do
-			if sibling == node then
-				break
-			end
-			if sibling.Archivable then
-				childIndex += 1
-			end
-		end
-		table.insert(path, 1, childIndex)
-		node = parent
-	end
-
-	if node == nil or not node.Archivable then
+	if camera == nil then
 		return nil
 	end
-	table.insert(path, 1, uploadIndex[node])
-	return path
+	-- Query ancestry from admitted roots without reading the camera's members. It
+	-- may be excluded. Only descend along its included path, not unrelated subtrees.
+	for index, root in instances do
+		if not root.Archivable or (root ~= camera and not root:IsAncestorOf(camera)) then
+			continue
+		end
+		const path = { index - 1 }
+		local instance = root
+		while instance ~= camera do
+			local nextInstance
+			local childIndex = 0
+			for _, child in instance:GetChildren() do
+				if child.Archivable then
+					if child == camera or child:IsAncestorOf(camera) then
+						table.insert(path, childIndex)
+						nextInstance = child
+						break
+					end
+					childIndex += 1
+				end
+			end
+			if nextInstance == nil then
+				return nil
+			end
+			instance = nextInstance
+		end
+		return path
+	end
+	return nil
 end
 
 --[[
@@ -189,10 +195,10 @@ function StudioSyncback.run(baseUrl)
 	return Http.get(baseUrl .. "/api/syncback")
 		:andThen(function(response)
 			const info = response:msgpack()
-			if info.protocolVersion ~= Config.protocolVersion then
+			if info.protocolVersion ~= Config.syncbackProtocolVersion then
 				return Promise.reject(
 					`The Rojo+ server uses protocol version {info.protocolVersion}, but this plugin `
-						.. `uses {Config.protocolVersion}. Make sure the plugin and server versions match.`
+						.. `uses {Config.syncbackProtocolVersion}. Make sure the plugin and server versions match.`
 				)
 			end
 

@@ -100,6 +100,7 @@ pub fn syncback_new_subtree(
             new_tree: &new_tree,
             project,
             scoped: false,
+            studio_exclusions: &[],
             context: Some(&parent_instance.metadata().context),
             script_containers: Some(&script_containers),
             model_trees: Some(&model_trees),

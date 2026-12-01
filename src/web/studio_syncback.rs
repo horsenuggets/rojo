@@ -28,7 +28,7 @@ use crate::{
     web::{
         interface::{
             ErrorResponse, SyncbackFinishRequest, SyncbackFinishResponse, SyncbackInfoResponse,
-            SyncbackStartRequest, SyncbackStartResponse, PROTOCOL_VERSION, SERVER_VERSION,
+            SyncbackStartRequest, SyncbackStartResponse, SERVER_VERSION, SYNCBACK_PROTOCOL_VERSION,
         },
         origin,
         util::{deserialize_msgpack, msgpack, msgpack_ok},
@@ -176,7 +176,7 @@ async fn route(shared: Arc<Shared>, request: Request<Body>) -> Response<Body> {
     match (request.method(), path.as_str()) {
         (&Method::GET, "/api/syncback") => msgpack_ok(SyncbackInfoResponse {
             server_version: SERVER_VERSION.to_owned(),
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: SYNCBACK_PROTOCOL_VERSION,
             syncback_id: shared.syncback_id,
             project_name: shared.project_name.clone(),
             services: shared.services.clone(),
