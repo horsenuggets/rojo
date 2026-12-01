@@ -5,7 +5,8 @@ return function()
 		const previous = { projectName = "Fixture", sessionId = "old" }
 		const counts = { reads = 0, waits = 0, connects = 0 }
 		const actions = {
-			connect = function()
+			connect = function(info)
+				counts.identity = info
 				counts.connects += 1
 			end,
 			isCurrent = function()
@@ -76,6 +77,8 @@ return function()
 		expect(reconnect(previous, actions)).to.equal("Reconnected")
 		expect(counts.waits).to.equal(3)
 		expect(counts.connects).to.equal(1)
+		expect(counts.identity.projectName).to.equal("Fixture")
+		expect(counts.identity.sessionId).to.equal("new")
 	end)
 
 	it("should cancel before waiting, during the delay, or during a probe", function()

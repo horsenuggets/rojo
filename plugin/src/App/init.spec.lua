@@ -119,6 +119,8 @@ return function()
 					task.wait()
 				end
 				expect(#sessions).to.equal(2)
+				expect(sessions[2].config.expectedServerIdentity.projectName).to.equal("Fixture")
+				expect(sessions[2].config.expectedServerIdentity.sessionId).to.equal("new")
 				expect(confirmDraft(sessions[2])).to.equal("Abort")
 				expect(sessions[2].confirm({}, PatchSet.newEmpty(), {})).to.equal("Accept")
 			end)
@@ -145,6 +147,47 @@ return function()
 			end
 		end)
 	end
+
+	it("should retain the original endpoint's recovery after connecting elsewhere", function()
+		withSessions(function(app, sessions)
+			local port = "34901"
+			app.getHostAndPort = function()
+				return "localhost", port
+			end
+			app:startSession()
+			sessions[1].status(ServeSession.Status.Connected, "Fixture")
+			sessions[1].status(ServeSession.Status.Disconnected, "Server changed ID")
+			local recovery = app.liveEditRecovery
+			app:endSession()
+			port = "34902"
+			app:startSession()
+			sessions[2].status(ServeSession.Status.Connected, "Other")
+			expect(app.liveEditRecovery).to.equal(recovery)
+			app:endSession()
+			port = "34901"
+			app:startSession()
+			expect(sessions[3].config.expectedServerIdentity.projectName).to.equal("Fixture")
+			expect(sessions[3].config.expectedServerIdentity.sessionId).to.equal(nil)
+			expect(confirmDraft(sessions[3])).to.equal("Abort")
+		end)
+	end)
+
+	it("should stop automatic retries after abort while retaining later recovery review", function()
+		withSessions(function(app, sessions)
+			app:startSession()
+			sessions[1].status(ServeSession.Status.Connected, "Fixture")
+			sessions[1].status(ServeSession.Status.Disconnected, "Server changed ID")
+			app:startSession()
+			local recovery = app.liveEditRecovery
+			expect(confirmDraft(sessions[2])).to.equal("Abort")
+			sessions[2].status(ServeSession.Status.Disconnected, "Sync aborted")
+			task.wait(1.1)
+			expect(#sessions).to.equal(2)
+			expect(app.liveEditRecovery).to.equal(recovery)
+			app:startSession()
+			expect(confirmDraft(sessions[3])).to.equal("Abort")
+		end)
+	end)
 
 	it("should retain recovery identity and budget after a failed replacement handshake", function()
 		withSessions(function(app, sessions)

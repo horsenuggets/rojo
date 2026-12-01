@@ -763,7 +763,7 @@ local function finishSession(self, lifetime, details, stop)
 	})
 end
 
-function App:startSession()
+function App:startSession(reconnectInfo)
 	if self.serveSession ~= nil or (self.sessionLifetime and self.sessionLifetime.active) then
 		return
 	end
@@ -845,6 +845,12 @@ function App:startSession()
 			twoWaySync = twoWaySync,
 			twoWaySyncAuthority = if liveEdit then "Filesystem" else nil,
 			liveEditMarker = marker,
+			expectedServerIdentity = if recovering
+				then {
+					projectName = recovery.projectName,
+					sessionId = reconnectInfo and reconnectInfo.sessionId,
+				}
+				else nil,
 		})
 	end
 	if not isCurrent() then
@@ -960,7 +966,7 @@ function App:startSession()
 			})
 		elseif status == ServeSession.Status.Connected then
 			connectedProject = details
-			if self.liveEditRecovery == recovery then
+			if recovering and self.liveEditRecovery == recovery then
 				self.liveEditRecovery = nil
 			end
 			self.knownProjects[details] = true
@@ -1022,8 +1028,8 @@ function App:startSession()
 				if canReconnect() then
 					task.spawn(function()
 						LiveEditReconnect(previous, {
-							connect = function()
-								self:startSession()
+							connect = function(info)
+								self:startSession(info)
 							end,
 							isCurrent = canReconnect,
 							read = function()
@@ -1152,7 +1158,13 @@ function App:startSession()
 			return "Abort"
 		end
 		local response = self.confirmationEvent:Wait()
-		return if isConfirmationCurrent() then response else "Abort"
+		if not isConfirmationCurrent() then
+			return "Abort"
+		end
+		if response == "Abort" then
+			self.sessionGeneration += 1
+		end
+		return response
 	end)
 
 	if isCurrent() then

@@ -35,7 +35,7 @@ return function(previous, actions)
 				return "ChangedProject"
 			end
 			if info.sessionId ~= previous.sessionId then
-				actions.connect()
+				actions.connect(info)
 				return "Reconnected"
 			end
 		end
