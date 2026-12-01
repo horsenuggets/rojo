@@ -790,6 +790,7 @@ fn syncback_scoped(
             new_tree: &new_tree,
             project,
             scoped: true,
+            studio_exclusions: &[],
             context: None,
             script_containers: None,
             model_trees: None,
@@ -1092,9 +1093,67 @@ pub fn syncback_document(
     project: &Project,
     baseline: &memofs::VfsObservation,
 ) -> anyhow::Result<FsSnapshot> {
+    syncback_studio_document(vfs, old_tree, new_tree, project, baseline, &[])
+}
+
+/// Capture omissions grant no authority over the excluded filesystem subtrees.
+/// Keep scope separate from stored project rules and retain the document guards.
+pub fn syncback_studio_document(
+    vfs: &Vfs,
+    old_tree: &mut RojoTree,
+    new_tree: WeakDom,
+    project: &Project,
+    baseline: &memofs::VfsObservation,
+    exclusions: &[from_studio::ExcludedStudioChild],
+) -> anyhow::Result<FsSnapshot> {
     baseline.validate(vfs)?;
-    let mut snapshot = syncback_loop(vfs, old_tree, new_tree, project)?;
+    let mut protected = Vec::new();
+    if !exclusions.is_empty() {
+        let mut services = from_studio::studio_services(old_tree.inner())?;
+        for exclusion in exclusions {
+            exclusion.apply(&mut services)?;
+        }
+        for service in old_tree.root().children() {
+            let service = old_tree.get_instance(*service).unwrap();
+            for child in service.children() {
+                if !exclusions
+                    .iter()
+                    .any(|scope| scope.excludes(old_tree.inner(), *child))
+                {
+                    continue;
+                }
+                let child = old_tree.get_instance(*child).unwrap();
+                let Some(crate::snapshot::InstigatingSource::Path(source)) =
+                    &child.metadata().instigating_source
+                else {
+                    anyhow::bail!("Cannot preserve an excluded Studio child stored in shared parent metadata or a project declaration");
+                };
+                protected.push(source.clone());
+                // Referenced projects may back descendants with disjoint paths. Use
+                // existing ownership metadata only, never their contents as a baseline.
+                for owner in old_tree.descendants(child.id()) {
+                    if let Some(crate::snapshot::InstigatingSource::Path(path)) =
+                        &owner.metadata().instigating_source
+                    {
+                        protected.push(path.clone());
+                    }
+                    protected.extend(owner.metadata().relevant_paths.iter().cloned());
+                }
+            }
+        }
+        for instance in new_tree.descendants() {
+            anyhow::ensure!(
+                !exclusions
+                    .iter()
+                    .any(|scope| scope.excludes(&new_tree, instance.referent())),
+                "The captured tree includes an excluded Studio child"
+            );
+        }
+    }
+    let mut snapshot =
+        syncback_loop_with_studio_scope(vfs, old_tree, new_tree, project, exclusions)?;
     validate_write_targets(project, &snapshot)?;
+    snapshot.validate_studio_excluded_paths(vfs, baseline, &protected)?;
     baseline.validate(vfs)?;
     snapshot.guard_document(project, baseline)?;
     Ok(snapshot)
@@ -1103,8 +1162,18 @@ pub fn syncback_document(
 pub fn syncback_loop(
     vfs: &Vfs,
     old_tree: &mut RojoTree,
+    new_tree: WeakDom,
+    project: &Project,
+) -> anyhow::Result<FsSnapshot> {
+    syncback_loop_with_studio_scope(vfs, old_tree, new_tree, project, &[])
+}
+
+fn syncback_loop_with_studio_scope(
+    vfs: &Vfs,
+    old_tree: &mut RojoTree,
     mut new_tree: WeakDom,
     project: &Project,
+    exclusions: &[from_studio::ExcludedStudioChild],
 ) -> anyhow::Result<FsSnapshot> {
     let package_paths: Vec<_> = old_tree
         .inner()
@@ -1294,6 +1363,7 @@ pub fn syncback_loop(
         new_tree: &new_tree,
         project,
         scoped: false,
+        studio_exclusions: exclusions,
         context: None,
         script_containers: Some(&script_containers),
         model_trees: Some(&model_trees),
@@ -1420,6 +1490,21 @@ fn syncback_snapshot_with_order<'sync>(
     file_owners: &mut HashMap<PathBuf, Ref>,
     directory_orders: Option<&mut Vec<DirectoryChildOrder<'sync>>>,
 ) -> anyhow::Result<Option<(Vec<SyncbackSnapshot<'sync>>, PathBuf)>> {
+    let partial_parent = snapshot.is_partial_studio_parent();
+    if partial_parent {
+        let middleware = get_best_middleware(&snapshot);
+        // A model or inline owner would rewrite uncaptured contents. Refuse instead
+        // of inventing a baseline or teaching ignoreTrees new semantics.
+        anyhow::ensure!(
+            middleware == Middleware::Project
+                || (middleware == Middleware::Dir
+                    && !crate::snapshot_middleware::has_inline_children(&snapshot)),
+            "Cannot partially capture a parent stored as a model or inline metadata"
+        );
+        if middleware == Middleware::Dir {
+            crate::snapshot_middleware::validate_partial_studio_child_order(&snapshot)?;
+        }
+    }
     if let Some(old) = snapshot
         .old_inst()
         .filter(|old| old.metadata().context.package_mount.is_some())
@@ -1582,6 +1667,7 @@ fn syncback_snapshot_with_order<'sync>(
             // very paths an ignore conflict is reported to protect.
             Err(err)
                 if middleware == Middleware::Dir
+                    && !partial_parent
                     && err.downcast_ref::<IgnoreConflict>().is_none()
                     && err.downcast_ref::<OwnershipConflict>().is_none() =>
             {
@@ -1628,6 +1714,9 @@ fn syncback_snapshot_with_order<'sync>(
                 syncback.removed_children.len()
             );
             'remove: for inst in &syncback.removed_children {
+                if snapshot.studio_excludes_old(inst.id()) {
+                    continue;
+                }
                 if inst.metadata().is_package_mount_root() {
                     log::warn!("Skipping removed local package mount {}. Its ownership is declared by wally.toml and no source files were removed", inst.name());
                     continue;
@@ -2047,6 +2136,72 @@ mod test {
     use super::*;
     use crate::snapshot::{InstanceMetadata, InstanceSnapshot};
     use rbx_dom_weak::{types::Attributes, UstrMap};
+
+    #[test]
+    fn studio_scope_protects_disjoint_sources_owned_by_an_excluded_project() {
+        use rbx_dom_weak::InstanceBuilder;
+        let vfs = Vfs::new(memofs::InMemoryFs::new());
+        vfs.set_watch_enabled(false);
+        vfs.create_dir_all("/project/storage/LocalConfig").unwrap();
+        vfs.write("/project/shared.luau", "return 'excluded fixture'")
+            .unwrap();
+        vfs.write(
+            "/project/storage/LocalConfig/default.project.json",
+            br#"{
+            "name":"LocalConfig", "tree":{"$className":"Folder",
+                "Shared":{"$path":"../../shared.luau"}}
+        }"#,
+        )
+        .unwrap();
+        vfs.write(
+            "/project/default.project.json",
+            br#"{
+            "name":"Scoped", "tree":{"$className":"DataModel",
+                "ServerStorage":{"$path":"storage"},
+                "ReplicatedStorage":{"Shared":{"$path":"shared.luau"}}}
+        }"#,
+        )
+        .unwrap();
+        let session = crate::serve_session::ServeSession::new_for_document(
+            vfs,
+            PathBuf::from("/project/default.project.json"),
+        )
+        .unwrap();
+        let incoming = WeakDom::new(
+            InstanceBuilder::new("DataModel")
+                .with_child(InstanceBuilder::new("ServerStorage").with_name("ServerStorage"))
+                .with_child(
+                    InstanceBuilder::new("ReplicatedStorage")
+                        .with_name("ReplicatedStorage")
+                        .with_child(
+                            InstanceBuilder::new("ModuleScript")
+                                .with_name("Shared")
+                                .with_property("Source", "return 'incoming fixture'"),
+                        ),
+                ),
+        );
+        let result = syncback_studio_document(
+            session.vfs(),
+            &mut session.tree(),
+            incoming,
+            session.root_project(),
+            session.document_baseline(),
+            &["ServerStorage/LocalConfig".parse().unwrap()],
+        );
+        let error = result
+            .err()
+            .expect("A disjoint excluded source must stay protected");
+        assert!(
+            error
+                .to_string()
+                .contains("intersecting an excluded Studio child"),
+            "{error:#}"
+        );
+        assert_eq!(
+            &**session.vfs().read("/project/shared.luau").unwrap(),
+            b"return 'excluded fixture'"
+        );
+    }
 
     #[test]
     fn write_scope_validation_output_captures_lexical_write_parent_evidence() {
@@ -2823,6 +2978,7 @@ mod test {
                             new_tree: &input,
                             project: &project,
                             scoped: false,
+                            studio_exclusions: &[],
                             context: None,
                             script_containers: None,
                             model_trees: None,

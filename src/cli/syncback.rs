@@ -17,9 +17,9 @@ use crate::{
     path_serializer::display_absolute,
     serve_session::ServeSession,
     syncback::{
-        from_studio::{inherit_service_properties, studio_services},
+        from_studio::{inherit_service_properties, studio_services, ExcludedStudioChild},
         plan::SyncbackPlan,
-        syncback_document, FsSnapshot,
+        syncback_document, syncback_studio_document, FsSnapshot,
     },
     web::studio_syncback,
 };
@@ -54,6 +54,16 @@ pub struct SyncbackCommand {
     /// of a file. Rojo+ waits for the Studio plugin to upload the place.
     #[clap(long, conflicts_with = "input")]
     pub from_studio: bool,
+
+    /// Exclude every exact matching direct child before Studio capture. Repeat for
+    /// multiple SERVICE/CHILD pairs. Shared parent representations may be refused.
+    #[clap(
+        long,
+        value_name = "SERVICE/CHILD",
+        requires = "from-studio",
+        conflicts_with = "input"
+    )]
+    pub exclude_studio_child: Vec<ExcludedStudioChild>,
 
     /// The IP address to wait for Studio on, with `--from-studio`. Defaults to
     /// `127.0.0.1`.
@@ -91,6 +101,10 @@ pub struct SyncbackCommand {
 
 impl SyncbackCommand {
     pub fn run(&self, global: GlobalOptions) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.exclude_studio_child.is_empty() || (self.from_studio && self.input.is_none()),
+            "Studio child exclusions require --from-studio"
+        );
         let path_old = resolve_path(&self.project)?;
 
         let vfs = Vfs::new_default()?;
@@ -163,13 +177,24 @@ impl SyncbackCommand {
 
         let syncback_timer = Instant::now();
         eprintln!("Beginning syncback...");
-        let snapshot = syncback_document(
-            session_old.vfs(),
-            &mut dom_old,
-            dom_new,
-            session_old.root_project(),
-            session_old.document_baseline(),
-        )?;
+        let snapshot = if self.exclude_studio_child.is_empty() {
+            syncback_document(
+                session_old.vfs(),
+                &mut dom_old,
+                dom_new,
+                session_old.root_project(),
+                session_old.document_baseline(),
+            )
+        } else {
+            syncback_studio_document(
+                session_old.vfs(),
+                &mut dom_old,
+                dom_new,
+                session_old.root_project(),
+                session_old.document_baseline(),
+                &self.exclude_studio_child,
+            )
+        }?;
         log::debug!(
             "Syncback finished in {:.02}s!",
             syncback_timer.elapsed().as_secs_f32()
@@ -236,7 +261,10 @@ impl SyncbackCommand {
         session: &ServeSession,
         color: ColorChoice,
     ) -> anyhow::Result<WeakDom> {
-        let services = studio_services(session.tree().inner())?;
+        let mut services = studio_services(session.tree().inner())?;
+        for exclusion in &self.exclude_studio_child {
+            exclusion.apply(&mut services)?;
+        }
         let (ip, port) = resolve_bind_address(session, self.address, self.port)?;
 
         let place = studio_syncback::receive_place(
@@ -371,6 +399,35 @@ fn process_model_dom(mut dom: WeakDom) -> anyhow::Result<WeakDom> {
         than one Instance at the Root!"
         );
     }
+}
+
+#[test]
+fn studio_child_exclusion_requires_capture_and_accepts_repetition() {
+    assert!(SyncbackCommand::try_parse_from([
+        "syncback",
+        "--input",
+        "place.rbxl",
+        "--exclude-studio-child",
+        "ServerStorage/LocalConfig"
+    ])
+    .is_err());
+    assert!(SyncbackCommand::try_parse_from([
+        "syncback",
+        "--from-studio",
+        "--exclude-studio-child",
+        "ServerStorage/LocalConfig/Child"
+    ])
+    .is_err());
+    let command = SyncbackCommand::try_parse_from([
+        "syncback",
+        "--from-studio",
+        "--exclude-studio-child",
+        "ServerStorage/LocalConfig",
+        "--exclude-studio-child",
+        "Workspace/Private",
+    ])
+    .unwrap();
+    assert_eq!(command.exclude_studio_child.len(), 2);
 }
 
 #[test]

@@ -53,6 +53,41 @@ return function()
 			workspace:Destroy()
 		end)
 
+		it("should exclude exact siblings before reading anything except their names", function()
+			local function poisoned()
+				return setmetatable({ Name = "LocalConfig" }, {
+					__index = function(_, key)
+						error(`Excluded child member read {key}`)
+					end,
+					__newindex = function(_, key)
+						error(`Excluded child member changed {key}`)
+					end,
+				})
+			end
+			local first, second = poisoned(), poisoned()
+			local backup = named("ModuleScript", "LocalConfigBackup")
+			local twinA, twinB = named("Folder", "Twin"), named("Folder", "Twin")
+			local other = named("Folder", "LocalConfig")
+			local instances, manifest = StudioSyncback.collect({
+				{ name = "ServerStorage", className = "ServerStorage", excludedChildren = { "LocalConfig" } },
+				{ name = "ReplicatedStorage", className = "ReplicatedStorage" },
+			}, function(name)
+				return {
+					GetChildren = function()
+						return if name == "ServerStorage" then { first, twinA, backup, second, twinB } else { other }
+					end,
+				}
+			end)
+			expect(#instances).to.equal(4)
+			for index, expected in { twinA, backup, twinB, other } do
+				expect(instances[index]).to.equal(expected)
+				expect(manifest[index].name).to.equal(expected.Name)
+			end
+			for _, instance in instances do
+				instance:Destroy()
+			end
+		end)
+
 		it("should keep the manifest and instances the same length", function()
 			local service = makeService("Workspace", {
 				named("Part", "A"),
@@ -74,6 +109,31 @@ return function()
 		end)
 	end)
 
+	it("should refuse incompatible capture protocols before collection", function()
+		local Http = require(script.Parent.Parent.Packages.Http)
+		local Promise = require(script.Parent.Parent.Packages.Promise)
+		local originalGet, originalCollect = Http.get, StudioSyncback.collect
+		local collected = false
+		Http.get = function()
+			return Promise.resolve({
+				msgpack = function()
+					-- This is the released plugin/server capture protocol.
+					return { protocolVersion = 12 }
+				end,
+			})
+		end
+		StudioSyncback.collect = function()
+			collected = true
+			error("Collection must not start")
+		end
+		local ok, result = StudioSyncback.run("http://unused"):await()
+		Http.get, StudioSyncback.collect = originalGet, originalCollect
+		expect(ok).to.equal(true)
+		expect(result.success).to.equal(false)
+		expect(string.find(result.error, "protocol version", 1, true) ~= nil).to.equal(true)
+		expect(collected).to.equal(false)
+	end)
+
 	describe("cameraPath", function()
 		local function expectPath(path, expected)
 			expect(path).to.be.ok()
@@ -86,6 +146,37 @@ return function()
 		it("should point at an uploaded camera by its upload index", function()
 			local part, camera = named("Part", "A"), named("Camera", "Camera")
 			expectPath(StudioSyncback.cameraPath({ part, camera }, camera), { 1 })
+		end)
+
+		it("should not inspect an excluded camera or traverse unrelated roots", function()
+			local camera = setmetatable({}, {
+				__index = function(_, key)
+					error(`Excluded camera member read {key}`)
+				end,
+			})
+			local unrelated = {
+				Archivable = true,
+				IsAncestorOf = function(_, target)
+					expect(target).to.equal(camera)
+					return false
+				end,
+				GetChildren = function()
+					error("Unrelated descendants must not be visited")
+				end,
+			}
+			expect(StudioSyncback.cameraPath({ unrelated }, camera)).to.equal(nil)
+		end)
+
+		it("should return an uploaded root without traversing other roots", function()
+			local camera = named("Camera", "Camera")
+			local unrelated = {
+				Archivable = true,
+				GetChildren = function()
+					error("Unrelated descendants must not be visited")
+				end,
+			}
+			expectPath(StudioSyncback.cameraPath({ camera, unrelated }, camera), { 0 })
+			camera:Destroy()
 		end)
 
 		it("should find a nested camera, counting only archivable siblings", function()

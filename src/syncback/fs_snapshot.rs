@@ -77,6 +77,56 @@ pub(crate) struct DocumentPreview {
 }
 
 impl FsSnapshot {
+    /// Refuse overlapping replacements before document guards request preimage bytes.
+    /// Scope never supplies an excluded subtree's contents to the transaction.
+    pub(super) fn validate_studio_excluded_paths(
+        &self,
+        vfs: &Vfs,
+        baseline: &memofs::VfsObservation,
+        protected: &[PathBuf],
+    ) -> anyhow::Result<()> {
+        if protected.is_empty() {
+            return Ok(());
+        }
+        let protected = protected
+            .iter()
+            .map(|path| {
+                Ok(vfs
+                    .canonicalize(path)
+                    .with_not_found()?
+                    .unwrap_or_else(|| path.clone()))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        for path in self
+            .added_paths()
+            .into_iter()
+            .chain(self.removed_paths())
+            .chain(self.shared_edits.keys().map(PathBuf::as_path))
+        {
+            if self.added_dirs.contains(path)
+                && !self.removed_dirs.contains(path)
+                && !self.removed_files.contains(path)
+                && baseline
+                    .metadata(path)?
+                    .is_some_and(|metadata| metadata.is_dir())
+            {
+                continue;
+            }
+            let physical = vfs
+                .canonicalize(path)
+                .with_not_found()?
+                .unwrap_or_else(|| path.to_owned());
+            anyhow::ensure!(
+                !protected
+                    .iter()
+                    .any(|excluded| physical.starts_with(excluded)
+                        || excluded.starts_with(&physical)),
+                "Cannot rewrite a filesystem representation intersecting an excluded Studio child"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn guard_document(
         &mut self,
         project: &crate::Project,
@@ -1096,6 +1146,47 @@ mod tests {
             .load_snapshot("/project/Terrain.rbxm", VfsSnapshot::file("old"))
             .unwrap();
         Vfs::new(backend)
+    }
+
+    #[test]
+    fn studio_scope_refuses_overlapping_replacements_without_reading_excluded_bytes() {
+        let vfs = Vfs::new(InMemoryFs::new());
+        vfs.set_watch_enabled(false);
+        vfs.create_dir_all("/project/storage/LocalConfig").unwrap();
+        vfs.write(
+            "/project/storage/LocalConfig/config.luau",
+            b"excluded fixture",
+        )
+        .unwrap();
+        vfs.begin_observation().unwrap();
+        vfs.metadata("/project/storage").unwrap();
+        let baseline = vfs.finish_observation().unwrap();
+        let protected = [PathBuf::from("/project/storage/LocalConfig")];
+        let mut replacement = FsSnapshot::new();
+        replacement.remove_dir("/project/storage");
+        assert!(replacement
+            .validate_studio_excluded_paths(&vfs, &baseline, &protected)
+            .is_err());
+        let collision = FsSnapshot::new().with_added_file(
+            "/project/storage/LocalConfig/config.luau",
+            b"incoming".to_vec(),
+        );
+        assert!(collision
+            .validate_studio_excluded_paths(&vfs, &baseline, &protected)
+            .is_err());
+        let ordinary = FsSnapshot::new()
+            .with_added_dir("/project/storage")
+            .with_added_file(
+                "/project/storage/LocalConfigBackup.luau",
+                b"incoming".to_vec(),
+            );
+        ordinary
+            .validate_studio_excluded_paths(&vfs, &baseline, &protected)
+            .unwrap();
+        // Preservation does not require a captured or reread config preimage.
+        assert!(baseline
+            .file_bytes(Path::new("/project/storage/LocalConfig/config.luau"))
+            .is_err());
     }
 
     #[test]

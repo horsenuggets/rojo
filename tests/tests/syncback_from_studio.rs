@@ -371,6 +371,288 @@ fn check_studio_upload(generated_metadata: bool) {
     );
 }
 
+#[test]
+fn scoped_studio_capture_preserves_excluded_files_and_writes_ordinary_storage() {
+    check_excluded_capture(false, false);
+}
+
+#[test]
+fn scoped_studio_capture_refuses_partial_model_rewrites_without_writes() {
+    check_excluded_capture(true, false);
+}
+
+#[test]
+fn scoped_studio_capture_refuses_parent_order_of_excluded_files_without_writes() {
+    check_excluded_capture(false, true);
+}
+
+fn check_excluded_capture(model: bool, ordered_exclusions: bool) {
+    let dir = tempdir().unwrap();
+    let project = dir.path().canonicalize().unwrap().join("project");
+    fs_err::create_dir_all(project.join("storage")).unwrap();
+    fs_err::create_dir_all(project.join("workspace")).unwrap();
+    for (name, contents) in [
+        ("LocalConfig.luau", "return 'excluded fixture one'"),
+        ("LocalConfig.__2.luau", "return 'excluded fixture two'"),
+        ("Removed.luau", "return 'old fixture'"),
+    ] {
+        fs_err::write(project.join("storage").join(name), contents).unwrap();
+    }
+    fs_err::write(
+        project.join("storage/LocalConfig.__2.meta.json"),
+        br#"{"name":"LocalConfig"}"#,
+    )
+    .unwrap();
+    if ordered_exclusions {
+        fs_err::write(
+            project.join("storage/init.meta.jsonc"),
+            br#"{
+                // The second duplicate must remain first on the next build.
+                "childOrder": [
+                    {"file":"LocalConfig.__2.luau"},
+                    {"file":"LocalConfig.luau"}
+                ]
+            }"#,
+        )
+        .unwrap();
+    }
+    let storage_path = if model {
+        let dom = WeakDom::new(
+            InstanceBuilder::new("Folder").with_child(
+                InstanceBuilder::new("ModuleScript")
+                    .with_name("LocalConfig")
+                    .with_property("Source", "return 'excluded model fixture'"),
+            ),
+        );
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, &[dom.root_ref()]).unwrap();
+        fs_err::write(project.join("storage.rbxm"), bytes).unwrap();
+        "storage.rbxm"
+    } else {
+        "storage"
+    };
+    let project_json = serde_json::json!({
+        "name": "ScopedCapture", "tree": {
+            "$className": "DataModel",
+            "ServerStorage": { "$path": storage_path },
+            "Workspace": { "$path": "workspace" }
+        }
+    });
+    fs_err::write(
+        project.join("default.project.json"),
+        serde_json::to_vec(&project_json).unwrap(),
+    )
+    .unwrap();
+    let before = fixture_tree(&project);
+    let capture = || {
+        let before = fixture_tree(&project);
+        let mut process = KillOnDrop(
+            Command::new(ROJO_PATH)
+                .args(["--color", "never", "syncback"])
+                .arg(&project)
+                .args([
+                    "--from-studio",
+                    "--non-interactive",
+                    "--port",
+                    "0",
+                    "--exclude-studio-child",
+                    "ServerStorage/LocalConfig",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let port = read_server_port(
+            process.0.stderr.take().unwrap(),
+            "Waiting for Studio on localhost:",
+        );
+        let client = Client::new();
+        let base = format!("http://localhost:{port}");
+        let info = wait_for_info(&client, &base, &mut process);
+        // The old plugin compares its ordinary revision before collecting anything.
+        assert_eq!(info.protocol_version, 14);
+        assert_ne!(info.protocol_version, 12);
+        let storage = info
+            .services
+            .iter()
+            .find(|service| service.name == "ServerStorage")
+            .unwrap();
+        assert_eq!(storage.excluded_children, ["LocalConfig"]);
+        assert!(info
+            .services
+            .iter()
+            .find(|service| service.name == "Workspace")
+            .unwrap()
+            .excluded_children
+            .is_empty());
+        let response = client
+            .post(format!("{base}/api/syncback/start"))
+            .body(
+                serialize_msgpack(SyncbackStartRequest {
+                    syncback_id: info.syncback_id,
+                })
+                .unwrap(),
+            )
+            .send()
+            .unwrap();
+        let upload_id = deserialize_msgpack::<SyncbackStartResponse>(&response.bytes().unwrap())
+            .unwrap()
+            .upload_id;
+        // An excluded manifest entry is invalid even if native serialization dropped it.
+        let rejected = client
+            .post(format!("{base}/api/syncback/finish"))
+            .body(
+                serialize_msgpack(SyncbackFinishRequest {
+                    syncback_id: info.syncback_id,
+                    upload_id,
+                    part_count: 0,
+                    manifest: vec![entry("ServerStorage", "LocalConfig", "ModuleScript")],
+                    current_camera: None,
+                })
+                .unwrap(),
+            )
+            .send()
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(fixture_tree(&project), before);
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let kept = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Kept")
+                .with_property("Source", "return 'ordinary storage fixture'"),
+        );
+        let backup = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("ModuleScript")
+                .with_name("LocalConfigBackup")
+                .with_property("Source", "return 'backup fixture'"),
+        );
+        let pointer = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("ObjectValue")
+                .with_name("LocalConfig")
+                .with_property("Value", Variant::Ref(kept)),
+        );
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, &[backup, kept, pointer]).unwrap();
+        assert_eq!(
+            client
+                .post(format!(
+                    "{base}/api/syncback/part/{}/{upload_id}/0",
+                    info.syncback_id
+                ))
+                .body(bytes)
+                .send()
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/syncback/finish"))
+                .body(
+                    serialize_msgpack(SyncbackFinishRequest {
+                        syncback_id: info.syncback_id,
+                        upload_id,
+                        part_count: 1,
+                        manifest: vec![
+                            entry("ServerStorage", "LocalConfigBackup", "ModuleScript"),
+                            entry("ServerStorage", "Kept", "ModuleScript"),
+                            entry("Workspace", "LocalConfig", "ObjectValue")
+                        ],
+                        current_camera: None,
+                    })
+                    .unwrap()
+                )
+                .send()
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "scoped syncback did not exit");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let status = capture();
+    assert_eq!(status.success(), !(model || ordered_exclusions));
+    if model || ordered_exclusions {
+        assert_eq!(fixture_tree(&project), before);
+        return;
+    }
+    let after = fixture_tree(&project);
+    for path in [
+        "storage/LocalConfig.luau",
+        "storage/LocalConfig.__2.luau",
+        "storage/LocalConfig.__2.meta.json",
+        "default.project.json",
+    ] {
+        assert_eq!(
+            after.get(std::path::Path::new(path)),
+            before.get(std::path::Path::new(path)),
+            "{path}"
+        );
+    }
+    assert!(!project.join("storage/Removed.luau").exists());
+    assert_eq!(
+        fs_err::read_to_string(project.join("storage/Kept.luau")).unwrap(),
+        "return 'ordinary storage fixture'"
+    );
+    assert!(project.join("storage/LocalConfigBackup.luau").exists());
+    let built = dir.path().join("scoped.rbxl");
+    let output = Command::new(ROJO_PATH)
+        .arg("build")
+        .arg(&project)
+        .arg("--output")
+        .arg(&built)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let built = rbx_binary::from_reader(fs_err::read(built).unwrap().as_slice()).unwrap();
+    assert_eq!(
+        built
+            .descendants()
+            .filter(|instance| instance.name == "LocalConfig"
+                && built
+                    .get_by_ref(instance.parent())
+                    .is_some_and(|parent| parent.name == "ServerStorage"))
+            .count(),
+        2
+    );
+    let pointer = built
+        .descendants()
+        .find(|instance| instance.class == "ObjectValue")
+        .unwrap();
+    let Some(Variant::Ref(target)) = pointer.properties.get(&ustr("Value")) else {
+        panic!("Missing cross-service reference");
+    };
+    assert_eq!(built.full_path_of(*target, "."), "ServerStorage.Kept");
+
+    // A successful capture records only included sources. That order must not
+    // prevent an identical partial capture from succeeding without changes.
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&fs_err::read(project.join("storage/init.meta.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        metadata["childOrder"],
+        serde_json::json!([{"file":"LocalConfigBackup.luau"}, {"file":"Kept.luau"}])
+    );
+    let before_repeat = fixture_tree(&project);
+    assert!(capture().success());
+    assert_eq!(fixture_tree(&project), before_repeat);
+}
+
 /// Plans the uploaded place after receiving it, writing only the plan file.
 #[test]
 fn syncback_from_studio_plans_the_uploaded_place_without_writing() {

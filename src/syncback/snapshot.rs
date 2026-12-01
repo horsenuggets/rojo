@@ -31,6 +31,8 @@ pub struct SyncbackData<'sync> {
     /// Whether this rewrites one instance's files for two-way sync, where the
     /// new tree only holds what that instance's own files store.
     pub(super) scoped: bool,
+    /// Exact omissions in a Studio capture, independent of persistent project rules.
+    pub(super) studio_exclusions: &'sync [super::from_studio::ExcludedStudioChild],
     /// Effective destination context inherited by instances without tracked sources.
     pub(super) context: Option<&'sync InstanceContext>,
     /// Instances in the new tree that are scripts or have script descendants,
@@ -59,6 +61,20 @@ pub struct SyncbackSnapshot<'sync> {
 }
 
 impl<'sync> SyncbackSnapshot<'sync> {
+    pub(crate) fn studio_excludes_old(&self, id: Ref) -> bool {
+        self.data
+            .studio_exclusions
+            .iter()
+            .any(|scope| scope.excludes(self.old_tree(), id))
+    }
+
+    pub(crate) fn is_partial_studio_parent(&self) -> bool {
+        self.data
+            .studio_exclusions
+            .iter()
+            .any(|scope| scope.intersects_parent(self.new_tree(), self.new))
+    }
+
     fn context(&self) -> Option<&'sync InstanceContext> {
         self.old_inst()
             .map(|old| &old.metadata().context)
@@ -667,6 +683,7 @@ mod test {
                     new_tree: &incoming,
                     project: &project,
                     scoped: false,
+                    studio_exclusions: &[],
                     context: None,
                     script_containers: None,
                     model_trees: None,
@@ -781,6 +798,7 @@ mod test {
                     new_tree: &incoming,
                     project: &project,
                     scoped: false,
+                    studio_exclusions: &[],
                     context: None,
                     script_containers: None,
                     model_trees: None,
@@ -865,6 +883,7 @@ mod test {
                             new_tree: &incoming,
                             project: &project,
                             scoped: false,
+                            studio_exclusions: &[],
                             context: None,
                             script_containers: None,
                             model_trees: None,
@@ -960,6 +979,7 @@ mod test {
                 new_tree: &new_tree,
                 project: &project,
                 scoped: false,
+                studio_exclusions: &[],
                 context: None,
                 script_containers: None,
                 model_trees: None,
