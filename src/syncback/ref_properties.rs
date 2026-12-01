@@ -47,6 +47,15 @@ pub fn collect_referents(dom: &WeakDom) -> RefLinks {
             let Variant::Ref(prop_value) = prop_value else {
                 continue;
             };
+            // Null and dangling captured refs still own their target marker,
+            // which must be removed rather than allowed to restore a stale link.
+            links.insert(
+                inst_ref,
+                RefLink {
+                    name: *prop_name,
+                    value: *prop_value,
+                },
+            );
             if prop_value.is_none() {
                 continue;
             }
@@ -66,14 +75,6 @@ pub fn collect_referents(dom: &WeakDom) -> RefLinks {
                     continue;
                 }
             };
-
-            links.insert(
-                inst_ref,
-                RefLink {
-                    name: *prop_name,
-                    value: *prop_value,
-                },
-            );
 
             // 1. Check if target has an ID
             if let Some(id) = get_existing_id(target) {
@@ -120,21 +121,27 @@ pub fn link_referents(
 
     for (inst_id, properties) in links.prop_links {
         for ref_link in properties {
-            let prop_inst = match dom.get_by_ref(ref_link.value) {
-                Some(inst) => inst,
-                None => continue,
-            };
-            let id = get_existing_id(prop_inst)
-                .expect("all Instances that are pointed to should have an ID");
-            prop_list.push((ref_link.name, Variant::String(id.to_owned())));
+            let id = dom.get_by_ref(ref_link.value).map(|inst| {
+                get_existing_id(inst)
+                    .expect("all Instances that are pointed to should have an ID")
+                    .to_owned()
+            });
+            prop_list.push((ref_link.name, id));
         }
         let inst = match dom.get_by_ref_mut(inst_id) {
             Some(inst) => inst,
-            None => continue,
+            None => {
+                prop_list.clear();
+                continue;
+            }
         };
 
         let mut attributes: Attributes = match inst.properties.remove(&ustr("Attributes")) {
             Some(Variant::Attributes(attrs)) => attrs,
+            None if prop_list.iter().all(|(_, id)| id.is_none()) => {
+                prop_list.clear();
+                continue;
+            }
             None => Attributes::new(),
             Some(value) => {
                 anyhow::bail!(
@@ -142,16 +149,14 @@ pub fn link_referents(
                     value.ty()
                 );
             }
-        }
-        .into_iter()
-        .filter(|(name, _)| !name.starts_with(REF_POINTER_ATTRIBUTE_PREFIX))
-        .collect();
+        };
 
-        for (prop_name, prop_value) in prop_list.drain(..) {
-            attributes.insert(
-                format!("{REF_POINTER_ATTRIBUTE_PREFIX}{prop_name}"),
-                prop_value,
-            );
+        for (prop_name, id) in prop_list.drain(..) {
+            let marker = format!("{REF_POINTER_ATTRIBUTE_PREFIX}{prop_name}");
+            attributes.remove(marker.as_str());
+            if let Some(id) = id {
+                attributes.insert(marker, Variant::String(id));
+            }
         }
 
         inst.properties
@@ -313,7 +318,7 @@ pub fn attribute_ids(dom: &WeakDom) -> HashSet<String> {
     ids
 }
 
-fn get_existing_id(inst: &Instance) -> Option<&str> {
+pub(crate) fn get_existing_id(inst: &Instance) -> Option<&str> {
     if let Variant::Attributes(attrs) = inst.properties.get(&ustr("Attributes"))? {
         let id = attrs.get(REF_ID_ATTRIBUTE_NAME)?;
         match id {
@@ -417,6 +422,78 @@ mod test {
 
     fn id_for<'a>(ids: &'a HashMap<Ref, String>, referent: &Ref) -> Option<&'a str> {
         ids.get(referent).map(String::as_str)
+    }
+
+    #[test]
+    fn cleared_refs_remove_only_their_own_target_markers() {
+        for dangling in [false, true] {
+            let mut dom = WeakDom::new(InstanceBuilder::new("Folder"));
+            let target = dom.insert(
+                dom.root_ref(),
+                with_id(InstanceBuilder::new("Part"), "target"),
+            );
+            let mut attributes = Attributes::new();
+            for (name, value) in [
+                ("Rojo_Id", "owner"),
+                ("Rojo_Target_Part0", "stale"),
+                ("Rojo_Target_Part1", "target"),
+                ("Rojo_Target_Uncaptured", "keep"),
+                ("User", "untouched"),
+            ] {
+                attributes.insert(name.into(), Variant::String(value.into()));
+            }
+            let weld = dom.insert(
+                dom.root_ref(),
+                InstanceBuilder::new("Weld")
+                    .with_property(
+                        "Part0",
+                        Variant::Ref(if dangling { Ref::new() } else { Ref::none() }),
+                    )
+                    .with_property("Part1", Variant::Ref(target))
+                    .with_property("Attributes", attributes),
+            );
+            let links = collect_referents(&dom);
+            assert!(links.need_rewrite.is_empty());
+            link_referents(links, &mut dom, &HashMap::new()).unwrap();
+            let Some(Variant::Attributes(attributes)) = dom
+                .get_by_ref(weld)
+                .unwrap()
+                .properties
+                .get(&ustr("Attributes"))
+            else {
+                panic!("The weld must retain its attributes.");
+            };
+            assert_eq!(attributes.get("Rojo_Target_Part0"), None);
+            for (name, value) in [
+                ("Rojo_Id", "owner"),
+                ("Rojo_Target_Part1", "target"),
+                ("Rojo_Target_Uncaptured", "keep"),
+                ("User", "untouched"),
+            ] {
+                assert_eq!(attributes.get(name), Some(&Variant::String(value.into())));
+            }
+            // A dangling non-null referent is not a preserved link, nor a new target ID.
+            if dangling {
+                assert!(
+                    matches!(dom.get_by_ref(weld).unwrap().properties.get(&ustr("Part0")), Some(Variant::Ref(value)) if value.is_some())
+                );
+            }
+            let first = dom.get_by_ref(weld).unwrap().properties.clone();
+            let links = collect_referents(&dom);
+            link_referents(links, &mut dom, &HashMap::new()).unwrap();
+            assert_eq!(dom.get_by_ref(weld).unwrap().properties, first);
+        }
+    }
+
+    #[test]
+    fn null_refs_do_not_materialize_absent_attributes_or_ids() {
+        let mut dom = WeakDom::new(
+            InstanceBuilder::new("ObjectValue").with_property("Value", Variant::Ref(Ref::none())),
+        );
+        let original = dom.root().properties.clone();
+        let links = collect_referents(&dom);
+        link_referents(links, &mut dom, &HashMap::new()).unwrap();
+        assert_eq!(dom.root().properties, original);
     }
 
     #[test]

@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::REF_POINTER_ATTRIBUTE_PREFIX;
 
+// Beyond this contiguous integer range an untagged JSON number may already have
+// rounded before resolution. Use the existing Int64 tag, never a float-to-i64
+// roundtrip test, whose saturating cast would falsely certify i64::MAX.
+const MAX_SAFE_INTEGER: i64 = (1_i64 << 53) - 1;
+
 /// A user-friendly version of `Variant` that supports specifying ambiguous
 /// values. Ambiguous values need a reflection database to be resolved to a
 /// usable value.
@@ -372,13 +377,17 @@ impl UnresolvedValue {
                 Variant::Float32(n) => AmbiguousValue::Number(widen(n)),
                 Variant::Float64(n) => AmbiguousValue::Number(n),
                 Variant::Int32(n) => AmbiguousValue::Number(n as f64),
-                Variant::Int64(n) => AmbiguousValue::Number(n as f64),
+                Variant::Int64(n) if (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&n) => {
+                    AmbiguousValue::Number(n as f64)
+                }
+                Variant::Int64(_) => return Self::FullyQualified(variant),
                 Variant::String(str) => AmbiguousValue::String(str),
                 Variant::Tags(tags) => {
                     AmbiguousValue::StringArray(tags.iter().map(|s| s.to_string()).collect())
                 }
                 Variant::Content(ref content) => match content.value() {
-                    ContentType::None => AmbiguousValue::String(String::new()),
+                    // An empty string resolves to Uri(""), not None.
+                    ContentType::None => return Self::FullyQualified(variant),
                     ContentType::Uri(uri) => AmbiguousValue::String(uri.clone()),
                     _ => return Self::FullyQualified(variant),
                 },
@@ -440,12 +449,12 @@ impl UnresolvedValue {
     }
 }
 
-/// Uses the same numeric representation as JSON files before acknowledging a
-/// Studio write, so the server does not retain values the file rounded away.
+/// Matches JSON's signed-zero representation for write acknowledgements and hashes,
+/// without changing any nonzero finite component. Tagged NaNs do not retain payloads.
 pub(crate) fn normalize_json_variant(value: Variant) -> Variant {
     match value {
         Variant::Float32(value) => normalize_float32(value).into(),
-        Variant::Float64(value) => crate::json::rounded_integer(value).unwrap_or(value).into(),
+        Variant::Float64(value) => (if value == 0.0 { 0.0 } else { value }).into(),
         Variant::Attributes(attributes) => {
             let mut normalized = Attributes::new();
             for (name, value) in attributes.iter() {
@@ -474,7 +483,11 @@ pub(crate) fn normalize_json_variant(value: Variant) -> Variant {
 }
 
 fn normalize_float32(value: f32) -> f32 {
-    crate::json::rounded_integer(f64::from(value)).map_or(value, |integer| integer as f32)
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
 }
 
 /// Widens an `f32` through its shortest decimal form, so `0.6` is written as
@@ -552,7 +565,14 @@ impl AmbiguousValue {
                 (VariantType::Float32, AmbiguousValue::Number(value)) => Ok((value as f32).into()),
                 (VariantType::Float64, AmbiguousValue::Number(value)) => Ok(value.into()),
                 (VariantType::Int32, AmbiguousValue::Number(value)) => Ok((value as i32).into()),
-                (VariantType::Int64, AmbiguousValue::Number(value)) => Ok((value as i64).into()),
+                (VariantType::Int64, AmbiguousValue::Number(value)) => {
+                    anyhow::ensure!(
+                        (-(MAX_SAFE_INTEGER as f64)..=MAX_SAFE_INTEGER as f64).contains(&value),
+                        "Cannot resolve an ambiguous number outside the safe integer range for \
+                         {class_name}.{prop_name}. Use a tagged Int64 value instead"
+                    );
+                    Ok((value as i64).into())
+                }
 
                 (VariantType::String, AmbiguousValue::String(value)) => Ok(value.into()),
                 (VariantType::Tags, AmbiguousValue::StringArray(value)) => {
@@ -746,6 +766,195 @@ mod test {
     }
 
     #[test]
+    fn asset_content_map_tagged_json_and_jsonc_keep_exact_bundle_ids() {
+        use rbx_dom_weak::types::AssetContentMap;
+
+        for id in [
+            None,
+            Some(9_007_199_254_740_993),
+            Some(-9_007_199_254_740_993),
+            Some(i64::MIN),
+            Some(i64::MAX),
+        ] {
+            for entries in [false, true] {
+                let mut map = AssetContentMap::new();
+                map.set_bundle_asset_id(id);
+                if entries {
+                    map.insert("L3;0,0,0;N4".into(), b"VXFG\0\xff".to_vec().into());
+                    map.insert("\0\r\n雪".into(), Vec::new().into());
+                }
+                let expected = Variant::AssetContentMap(map);
+                for (class, property) in [
+                    ("Terrain", "VoxelGridAssetContentMap"),
+                    ("Folder", "UnknownMap"),
+                ] {
+                    let unresolved =
+                        UnresolvedValue::from_variant(expected.clone(), class, property);
+                    let text = json::to_string_pretty(&unresolved).unwrap();
+                    if let Some(id) = id {
+                        assert!(text.contains(&id.to_string()));
+                    }
+                    let plain: UnresolvedValue = serde_json::from_str(&text).unwrap();
+                    let commented: UnresolvedValue =
+                        json::from_str(&format!("// Exact bundle.\n{text}")).unwrap();
+                    for restored in [plain, commented] {
+                        assert_eq!(restored.resolve(class, property).unwrap(), expected);
+                    }
+                    let direct: Variant = json::from_str(&text).unwrap();
+                    assert_eq!(direct, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn int64_serialization_preserves_extrema_and_safe_integer_neighbors() {
+        for number in [
+            0,
+            42,
+            MAX_SAFE_INTEGER - 1,
+            MAX_SAFE_INTEGER,
+            MAX_SAFE_INTEGER + 1,
+            MAX_SAFE_INTEGER + 2,
+            MAX_SAFE_INTEGER + 3,
+            -MAX_SAFE_INTEGER + 1,
+            -MAX_SAFE_INTEGER,
+            -MAX_SAFE_INTEGER - 1,
+            -MAX_SAFE_INTEGER - 2,
+            -MAX_SAFE_INTEGER - 3,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            let expected = Variant::Int64(number);
+            for (class, property) in [
+                ("IntValue", "Value"),
+                ("Folder", "UnknownInt64"),
+                ("UnknownClass", "Value"),
+            ] {
+                let value = UnresolvedValue::from_variant(expected.clone(), class, property);
+                let ordinary =
+                    class == "IntValue" && (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&number);
+                assert_eq!(
+                    matches!(value, UnresolvedValue::Ambiguous(AmbiguousValue::Number(_))),
+                    ordinary
+                );
+                let text = json::to_string_pretty(&value).unwrap();
+                assert_eq!(
+                    text.trim(),
+                    if ordinary {
+                        number.to_string()
+                    } else {
+                        format!("{{\n    \"Int64\": {number}\n}}")
+                    }
+                );
+                // Exercise both serde's untagged buffering and the JSONC parser.
+                let plain: UnresolvedValue = serde_json::from_str(&text).unwrap();
+                let commented: UnresolvedValue =
+                    json::from_str(&format!("// Exact integer.\n{text}")).unwrap();
+                for restored in [plain, commented] {
+                    assert_eq!(
+                        restored.resolve(class, property).unwrap(),
+                        expected,
+                        "{text}"
+                    );
+                }
+            }
+            let tagged = UnresolvedValue::from_variant_unambiguous(expected.clone());
+            assert!(matches!(
+                tagged,
+                UnresolvedValue::FullyQualified(Variant::Int64(_))
+            ));
+            let text = json::to_string_pretty(&tagged).unwrap();
+            let restored: UnresolvedValue = json::from_str(&text).unwrap();
+            assert_eq!(restored.resolve_unambiguous().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn int64_ambiguous_numbers_outside_safe_range_refuse_instead_of_saturating() {
+        for text in [
+            "9007199254740992",
+            "9007199254740993",
+            "-9007199254740992",
+            "-9007199254740993",
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "1e30",
+            "-1e30",
+        ] {
+            let value: UnresolvedValue = json::from_str(text).unwrap();
+            let error = value.resolve("IntValue", "Value").unwrap_err();
+            assert!(
+                error.to_string().contains("Use a tagged Int64"),
+                "{text} {error}"
+            );
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(AmbiguousValue::Number(value)
+                .resolve("IntValue", "Value")
+                .is_err());
+        }
+        for number in [-MAX_SAFE_INTEGER, -42, 0, 42, MAX_SAFE_INTEGER] {
+            assert_eq!(
+                resolve("IntValue", "Value", &number.to_string()),
+                Variant::Int64(number)
+            );
+        }
+        // Float properties and explicitly tagged types retain their existing contract.
+        assert_eq!(
+            resolve("NumberValue", "Value", "1e30"),
+            Variant::Float64(1e30)
+        );
+    }
+
+    #[test]
+    fn native_content_none_and_empty_uri_remain_distinct() {
+        use crate::variant_eq::variant_eq_exact;
+
+        let database = rbx_reflection_database::get().unwrap();
+        let (class, property) = database
+            .classes
+            .iter()
+            .find_map(|(class_name, class)| {
+                class
+                    .properties
+                    .iter()
+                    .find_map(|(property_name, property)| {
+                        matches!(property.data_type, DataType::Value(VariantType::Content))
+                            .then_some((*class_name, *property_name))
+                    })
+            })
+            .expect("The pinned database must contain a Content property.");
+        for (class, property) in [(class, property), ("NotARealClass", "UnknownContent")] {
+            for content in [
+                Content::none(),
+                Content::from_uri(""),
+                Content::from_uri("rbxassetid://1"),
+            ] {
+                let original = Variant::Content(content);
+                let unresolved = UnresolvedValue::from_variant(original.clone(), class, property);
+                if matches!(&original, Variant::Content(value) if matches!(value.value(), ContentType::None))
+                {
+                    assert!(matches!(unresolved, UnresolvedValue::FullyQualified(_)));
+                }
+                let bytes = json::to_vec_pretty(&unresolved).unwrap();
+                let restored: UnresolvedValue = json::from_slice(&bytes).unwrap();
+                let restored = restored.resolve(class, property).unwrap();
+                assert!(
+                    variant_eq_exact(&original, &restored),
+                    "{original:?} became {restored:?}"
+                );
+                assert_eq!(
+                    json::to_vec_pretty(&UnresolvedValue::from_variant(restored, class, property))
+                        .unwrap(),
+                    bytes
+                );
+            }
+        }
+    }
+
+    #[test]
     fn property_alias_names_preserve_unknowns_serialization_and_migrations() {
         use rbx_reflection::PropertySerialization;
         assert_eq!(
@@ -847,50 +1056,56 @@ mod test {
     }
 
     #[test]
-    fn json_normalization_preserves_variant_types_and_is_idempotent() {
-        let cases = [
-            (Variant::Float32(1.0000005), Variant::Float32(1.0)),
-            (Variant::Float64(-5.0000005), Variant::Float64(-5.0)),
-            (Variant::Float64(0.0000005), Variant::Float64(0.0)),
-            (Variant::Float64(1.000002), Variant::Float64(1.000002)),
-            (Variant::Int64(i64::MAX), Variant::Int64(i64::MAX)),
-            (Variant::String("2.0".into()), Variant::String("2.0".into())),
-            (
-                Variant::Vector3(Vector3::new(1.0000005, -0.0000005, 0.6)),
-                Variant::Vector3(Vector3::new(1.0, 0.0, 0.6)),
-            ),
-            (
-                Variant::NumberRange(NumberRange::new(0.0000005, f32::INFINITY)),
-                Variant::NumberRange(NumberRange::new(0.0, f32::INFINITY)),
-            ),
-            (Variant::Float64(f64::NAN), Variant::Float64(f64::NAN)),
-        ];
-        for (input, expected) in cases {
-            let actual = normalize_json_variant(input);
-            assert!(variant_eq(&actual, &expected), "{actual:?} != {expected:?}");
-            assert!(variant_eq(&normalize_json_variant(actual.clone()), &actual,));
-        }
+    fn json_normalization_preserves_native_values_and_is_idempotent() {
         let mut attributes = Attributes::new();
-        attributes.insert("Integer".into(), Variant::Float64(2.0000005));
+        attributes.insert("NearInteger".into(), Variant::Float64(2.0000005));
         attributes.insert("Infinity".into(), Variant::Float64(f64::INFINITY));
-        attributes.insert("Fraction".into(), Variant::Float32(0.6));
-        let Variant::Attributes(normalized) = normalize_json_variant(attributes.into()) else {
-            panic!("Attributes must keep their variant type.");
-        };
-        assert_eq!(normalized.get("Integer"), Some(&Variant::Float64(2.0)));
-        assert_eq!(
-            normalized.get("Infinity"),
-            Some(&Variant::Float64(f64::INFINITY))
-        );
-        assert_eq!(normalized.get("Fraction"), Some(&Variant::Float32(0.6)));
+        attributes.insert("Tiny".into(), Variant::Float32(-0.0000005));
+        let mut cases = vec![
+            Variant::Float32(1.0000005),
+            Variant::Float64(-5.0000005),
+            Variant::Float64(0.0000005),
+            Variant::Float64(1.000002),
+            Variant::Int64(i64::MAX),
+            Variant::String("2.0".into()),
+            Variant::NumberRange(NumberRange::new(0.0000005, f32::INFINITY)),
+            Variant::PhysicalProperties(PhysicalProperties::Custom(CustomPhysicalProperties::new(
+                1.0000005, 0.0000005, 0.0000005, 1.0000005, 1.0000005, 0.0000005,
+            ))),
+            attributes.into(),
+        ];
+        cases.extend(composites(-0.0000005));
+        for expected in cases {
+            let actual = normalize_json_variant(expected.clone());
+            assert_eq!(actual, expected);
+            assert_eq!(normalize_json_variant(actual.clone()), actual);
+        }
     }
 
     #[test]
-    fn float32_integer_tolerance_is_independent_of_json_shape() {
-        let vector = Variant::Vector3(Vector3::new(2.000001, -2.000001, 0.6));
-        let reflected = UnresolvedValue::from_variant(vector.clone(), "Part", "Size");
-        let tagged = UnresolvedValue::from_variant_unambiguous(vector);
-        let expected = Variant::Vector3(Vector3::new(2.0, -2.0, 0.6));
+    fn json_signed_zero_is_canonical_but_nonzero_neighbors_are_not() {
+        for value in [-0.0, 0.0, f32::from_bits(1), -f32::from_bits(1)] {
+            let expected = if value == 0.0 { 0.0_f32 } else { value };
+            assert_eq!(normalize_float32(value).to_bits(), expected.to_bits());
+            let Variant::Vector3(vector) =
+                normalize_json_variant(Vector3::new(value, value, value).into())
+            else {
+                panic!("Vector3 must keep its variant type.");
+            };
+            assert_eq!(vector.x.to_bits(), expected.to_bits());
+            let Variant::Float64(number) = normalize_json_variant(Variant::Float64(value as f64))
+            else {
+                panic!("Float64 must keep its variant type.");
+            };
+            assert_eq!(number.to_bits(), (expected as f64).to_bits());
+        }
+    }
+
+    #[test]
+    fn float32_native_values_are_independent_of_json_shape() {
+        let expected = Variant::Vector3(Vector3::new(2.000001, -2.000001, 0.6));
+        let reflected = UnresolvedValue::from_variant(expected.clone(), "Part", "Size");
+        let tagged = UnresolvedValue::from_variant_unambiguous(expected.clone());
         assert_eq!(
             resolve("Part", "Size", &json::to_string_pretty(&reflected).unwrap()),
             expected
@@ -921,10 +1136,9 @@ mod test {
         );
     }
 
-    /// Fractions outside the integer tolerance must still round-trip exactly,
-    /// across the entire `f32` range and both signs.
+    /// Finite values must round-trip exactly across the entire `f32` range and both signs.
     #[test]
-    fn float32_values_round_trip_except_near_integers() {
+    fn float32_values_round_trip_exactly() {
         let mut bits: u32 = 1;
         for _ in 0..200_000 {
             bits = bits.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -938,16 +1152,13 @@ mod test {
                 "Transparency",
             ))
             .unwrap();
-            let decimal = f64::from(value);
-            let integer = decimal.round();
-            let expected = if (decimal - integer).abs() <= 0.000001 {
-                integer as f32
-            } else {
-                value
+            let Variant::Float32(actual) = resolve("Part", "Transparency", &text) else {
+                panic!("Float32 must keep its variant type.");
             };
+            let expected = if value == 0.0 { 0.0_f32 } else { value };
             assert_eq!(
-                resolve("Part", "Transparency", &text),
-                Variant::Float32(expected),
+                actual.to_bits(),
+                expected.to_bits(),
                 "{value:e} was written as {text}"
             );
         }
@@ -1067,6 +1278,64 @@ mod test {
             }),
         ]
         .concat()
+    }
+
+    #[test]
+    fn tiny_components_and_attributes_round_trip_without_numeric_loss() {
+        for value in [
+            0.0000005_f32,
+            -0.0000005,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::from_bits(1.0_f32.to_bits() - 1),
+            f32::from_bits(1.0_f32.to_bits() + 1),
+            f32::from_bits(0.000001_f32.to_bits() - 1),
+            f32::from_bits(0.000001_f32.to_bits() + 1),
+        ] {
+            for expected in composites(value) {
+                let mut attributes = Attributes::new();
+                attributes.insert("Component".into(), expected.clone());
+                for variant in [expected.clone(), Variant::Attributes(attributes)] {
+                    let (class, prop) = match &variant {
+                        Variant::Attributes(_) => ("Folder", "Attributes"),
+                        Variant::CFrame(_) => ("Part", "CFrame"),
+                        Variant::Vector3(_) => ("Part", "Size"),
+                        _ => ("Folder", "NotAProperty"),
+                    };
+                    for reflected in [false, true] {
+                        let encode = |value| {
+                            if reflected {
+                                UnresolvedValue::from_variant(value, class, prop)
+                            } else {
+                                UnresolvedValue::from_variant_unambiguous(value)
+                            }
+                        };
+                        let text = json::to_string_pretty(&encode(variant.clone())).unwrap();
+                        let actual = resolve(class, prop, &text);
+                        assert_eq!(actual, variant, "{text}");
+                        assert_eq!(json::to_string_pretty(&encode(actual)).unwrap(), text);
+                    }
+                }
+                // Exercise the component encoder even for wholly finite values.
+                let tagged = Encoder::default().encode(&expected).unwrap();
+                let text = json::to_string_pretty(&tagged).unwrap();
+                assert_eq!(resolve_unambiguous(&text), expected, "{text}");
+            }
+            let expected = Vector3::new(value, f32::INFINITY, -f32::NAN);
+            let unresolved = UnresolvedValue::from_variant_unambiguous(expected.into());
+            let text = json::to_string_pretty(&unresolved).unwrap();
+            let Variant::Vector3(actual) = resolve_unambiguous(&text) else {
+                panic!("Vector3 must keep its variant type.");
+            };
+            assert_eq!(actual.x.to_bits(), value.to_bits(), "{text}");
+            assert_eq!(actual.y, f32::INFINITY);
+            assert!(actual.z.is_nan());
+            assert_eq!(
+                json::to_string_pretty(&UnresolvedValue::from_variant_unambiguous(actual.into()))
+                    .unwrap(),
+                text
+            );
+        }
     }
 
     /// Every non-finite value in every float slot of every composite type is

@@ -4,10 +4,15 @@ expression: "String::from_utf8_lossy(&output.stdout)"
 ---
 Writing src/Plain/Odd_Name.meta.json
 Writing src/Plain/Odd_Name.rbxm
+Writing src/Plain/init.meta.json
 Writing src/Revert/init.meta.json
 Writing src/Scenes/Intro/FX.rbxm
+Writing src/Scenes/Intro/init.meta.json
 Writing src/Scenes/Outro/FX.rbxm
+Writing src/Scenes/Outro/init.meta.json
+Writing src/Scenes/init.meta.json
 Writing src/Text/Legible.rbxmx
+Writing src/Text/init.meta.json
 Writing src/Plain
 Writing src/Revert
 Writing src/Scenes/Outro

@@ -69,5 +69,31 @@ expression: src/Props/init.meta.json
                 "Rojo_Target_Value": "target-id"
             }
         }
+    ],
+    "childOrder": [
+        {
+            "inline": 0
+        },
+        {
+            "inline": 1
+        },
+        {
+            "inline": 2
+        },
+        {
+            "inline": 3
+        },
+        {
+            "inline": 4
+        },
+        {
+            "inline": 5
+        },
+        {
+            "inline": 6
+        },
+        {
+            "inline": 7
+        }
     ]
 }

@@ -98,7 +98,10 @@ fn drop_unchanged_refs(tree: &RojoTree, updates: &mut Vec<PatchUpdate>) {
         if let Some(instance) = tree.get_instance(update.id) {
             update.changed_properties.retain(|name, value| match value {
                 Some(Variant::Ref(referent)) => {
-                    instance.properties().get(name) != Some(&Variant::Ref(*referent))
+                    // Null can carry intent against a target marker during another
+                    // update, even when the stored value is already null.
+                    referent.is_none()
+                        || instance.properties().get(name) != Some(&Variant::Ref(*referent))
                 }
                 _ => true,
             });
@@ -169,6 +172,19 @@ fn compute_property_patches(
     let mut changed_properties = UstrMap::new();
 
     let attribute_ref_properties = compute_ref_properties(snapshot, tree);
+    let explicit_null_refs: Vec<_> = match snapshot.properties.get(&ustr("Attributes")) {
+        Some(Variant::Attributes(attributes)) => attributes
+            .iter()
+            .filter_map(|(name, _)| name.strip_prefix(REF_POINTER_ATTRIBUTE_PREFIX))
+            .map(ustr)
+            .filter(|name| {
+                matches!(snapshot.properties.get(name), Some(Variant::Ref(target)) if target.is_none())
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    // Match insertion and explicit patch clears without retaining resurrection markers.
+    super::tree::clear_null_ref_markers(&mut snapshot.properties);
 
     let changed_name = if snapshot.name == instance.name() {
         None
@@ -187,7 +203,7 @@ fn compute_property_patches(
     if let Some(specified_id) = attribute_specified_id(snapshot) {
         snapshot.metadata.specified_id = Some(specified_id);
     }
-    let changed_metadata = if &snapshot.metadata == instance.metadata() {
+    let changed_metadata = if snapshot.metadata.eq_snapshot(instance.metadata()) {
         None
     } else {
         Some(take(&mut snapshot.metadata))
@@ -278,6 +294,12 @@ fn compute_property_patches(
         && changed_metadata.is_none()
     {
         return;
+    }
+
+    // An otherwise necessary update will reprocess target attributes. Carry explicit
+    // null intent even when its value is unchanged, without creating an update by itself.
+    for name in explicit_null_refs {
+        changed_properties.insert(name, Some(Variant::Ref(Ref::none())));
     }
 
     patch_set.updated_instances.push(PatchUpdate {
@@ -403,6 +425,10 @@ fn compute_ref_properties(
             Some(str) => str,
             None => continue,
         };
+        if matches!(snapshot.properties.get(&ustr(prop_name)), Some(Variant::Ref(target)) if target.is_none())
+        {
+            continue;
+        }
         let rojo_ref = match attr_value {
             Variant::String(str) => RojoRef::new(str.clone()),
             Variant::BinaryString(bytes) => {
@@ -444,6 +470,62 @@ mod test {
 
     use crate::snapshot::apply_patch_set;
 
+    #[cfg(windows)]
+    #[test]
+    fn namespace_only_metadata_changes_do_not_publish_filesystem_edits() {
+        use crate::snapshot::InstanceMetadata;
+        use std::path::PathBuf;
+        for (plain, extended) in [
+            (r"C:\project\Module.luau", r"\\?\C:\project\Module.luau"),
+            (
+                r"\\server\share\Module.luau",
+                r"\\?\UNC\server\share\Module.luau",
+            ),
+        ] {
+            for reverse in [false, true] {
+                let (old, new) = if reverse {
+                    (extended, plain)
+                } else {
+                    (plain, extended)
+                };
+                let snapshot = |path: &str| {
+                    InstanceSnapshot::new().name("Module").metadata(
+                        InstanceMetadata::new()
+                            .instigating_source(PathBuf::from(path))
+                            .relevant_paths(vec![
+                                PathBuf::from(path),
+                                PathBuf::from(path).with_extension("meta.json"),
+                            ]),
+                    )
+                };
+                let tree = RojoTree::new(snapshot(old));
+                let id = tree.get_root_id();
+                assert_eq!(
+                    compute_patch_set(Some(snapshot(new)), &tree, id),
+                    PatchSet::new()
+                );
+                let mut changed = snapshot(new);
+                changed.metadata.ignore_unknown_instances = true;
+                assert!(!compute_patch_set(Some(changed), &tree, id)
+                    .updated_instances
+                    .is_empty());
+                let mut changed = snapshot(new);
+                changed
+                    .metadata
+                    .relevant_paths
+                    .push(PathBuf::from(r"C:\project\Other.luau"));
+                assert!(!compute_patch_set(Some(changed), &tree, id)
+                    .updated_instances
+                    .is_empty());
+                assert!(
+                    !compute_patch_set(Some(snapshot(r"C:\different\Module.luau")), &tree, id)
+                        .updated_instances
+                        .is_empty()
+                );
+            }
+        }
+    }
+
     /// An unchanged instance whose ID comes from its `Rojo_Id` attribute must not
     /// look changed, or two-way sync would treat every write to it as a conflict.
     #[test]
@@ -475,6 +557,147 @@ mod test {
                 compute_patch_set(Some(root), &tree, root_id),
                 PatchSet::new()
             );
+        }
+    }
+
+    #[test]
+    fn explicit_null_ref_overrides_stale_target_marker_in_updates() {
+        for root_owner in [false, true] {
+            for target_exists in [false, true] {
+                for binary_marker in [false, true] {
+                    let mut attributes = Attributes::new();
+                    attributes.insert(
+                        format!("{REF_POINTER_ATTRIBUTE_PREFIX}Value"),
+                        if binary_marker {
+                            Variant::BinaryString(b"target".to_vec().into())
+                        } else {
+                            Variant::String("target".into())
+                        },
+                    );
+                    let owner = |referent| {
+                        InstanceSnapshot::new()
+                            .name("Owner")
+                            .class_name("ObjectValue")
+                            .properties(UstrMap::from_iter([
+                                (ustr("Attributes"), Variant::Attributes(attributes.clone())),
+                                (ustr("Value"), Variant::Ref(referent)),
+                            ]))
+                    };
+                    let initial = if root_owner {
+                        owner(Ref::new())
+                    } else {
+                        InstanceSnapshot::new()
+                            .name("Root")
+                            .children(vec![owner(Ref::new())])
+                    };
+                    let mut tree = RojoTree::new(initial);
+                    let root = tree.get_root_id();
+                    if target_exists {
+                        let target =
+                            tree.insert_instance(root, InstanceSnapshot::new().name("Target"));
+                        tree.set_specified_id(target, RojoRef::new("target".into()));
+                    }
+                    let owner_id = if root_owner {
+                        root
+                    } else {
+                        tree.root().children()[0]
+                    };
+                    let snapshot = owner(Ref::none());
+                    let patch = compute_patch_set(Some(snapshot.clone()), &tree, owner_id);
+                    assert_eq!(patch.updated_instances.len(), 1);
+                    assert_eq!(
+                        patch.updated_instances[0]
+                            .changed_properties
+                            .get(&ustr("Value")),
+                        Some(&Some(Variant::Ref(Ref::none())))
+                    );
+                    apply_patch_set(&mut tree, patch);
+                    assert_eq!(
+                        tree.get_instance(owner_id)
+                            .unwrap()
+                            .properties()
+                            .get(&ustr("Value")),
+                        Some(&Variant::Ref(Ref::none()))
+                    );
+                    assert_eq!(
+                        compute_patch_set(Some(snapshot), &tree, owner_id),
+                        PatchSet::new()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_explicit_null_survives_other_snapshot_updates() {
+        for root_owner in [false, true] {
+            for changed_marker in [false, true] {
+                for binary_marker in [false, true] {
+                    let mut attributes = Attributes::new();
+                    attributes.insert(
+                        format!("{REF_POINTER_ATTRIBUTE_PREFIX}Value"),
+                        if binary_marker {
+                            Variant::BinaryString(b"target".to_vec().into())
+                        } else {
+                            Variant::String("target".into())
+                        },
+                    );
+                    let owner = |name: &str, attributes: Attributes| {
+                        InstanceSnapshot::new()
+                            .name(name.to_owned())
+                            .class_name("ObjectValue")
+                            .properties(UstrMap::from_iter([
+                                (ustr("Attributes"), Variant::Attributes(attributes)),
+                                (ustr("Value"), Variant::Ref(Ref::none())),
+                            ]))
+                    };
+                    let initial_attributes = if changed_marker {
+                        Attributes::new()
+                    } else {
+                        attributes.clone()
+                    };
+                    let initial = owner("Owner", initial_attributes);
+                    let mut tree = RojoTree::new(if root_owner {
+                        initial
+                    } else {
+                        InstanceSnapshot::new().name("Root").children(vec![initial])
+                    });
+                    let root = tree.get_root_id();
+                    let owner_id = if root_owner {
+                        root
+                    } else {
+                        tree.root().children()[0]
+                    };
+                    let mut target_snapshot = InstanceSnapshot::new().name("Target");
+                    target_snapshot.metadata.specified_id = Some(RojoRef::new("target".into()));
+                    let target = tree.insert_instance(root, target_snapshot.clone());
+                    tree.set_specified_id(target, RojoRef::new("target".into()));
+                    let mut snapshot = owner("Renamed", attributes);
+                    if root_owner {
+                        snapshot.children.push(target_snapshot);
+                    }
+                    let patch = compute_patch_set(Some(snapshot.clone()), &tree, owner_id);
+                    assert_eq!(patch.updated_instances.len(), 1);
+                    assert_eq!(
+                        patch.updated_instances[0]
+                            .changed_properties
+                            .get(&ustr("Value")),
+                        Some(&Some(Variant::Ref(Ref::none())))
+                    );
+                    apply_patch_set(&mut tree, patch);
+                    assert_eq!(
+                        tree.get_instance(owner_id)
+                            .unwrap()
+                            .properties()
+                            .get(&ustr("Value")),
+                        Some(&Variant::Ref(Ref::none()))
+                    );
+                    assert_eq!(
+                        compute_patch_set(Some(snapshot), &tree, owner_id),
+                        PatchSet::new()
+                    );
+                }
+            }
         }
     }
 

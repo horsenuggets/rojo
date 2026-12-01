@@ -31,11 +31,158 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
-* Silently skipped Studio additions whose clones are nil, without tracking or serializing
-  them. Clone and pruning failures still warn, and failed copies are destroyed.
-* Reconnected marked live-edit places when the same project returns with a new server
-  session, cancelling retries on disconnect and requiring confirmation for divergent
-  recovery drafts instead of silently overwriting them.
+* Destroyed allocated Studio addition clones when pruning fails, retaining warnings and
+  leaving their originals untracked.
+* Reconnected legacy marked live-edit places when the same project returns with a new
+  server session. Recovery retries are bounded and cancellable, and divergent drafts
+  require confirmation. Session-bound directional places retain their recovery safeguards.
+* Added repeatable `rojo syncback --from-studio --exclude-studio-child SERVICE/CHILD`
+  capture exclusions. Names match case-sensitively at exactly one mapped service's direct
+  child boundary, including every same-named sibling. The plugin checks only the child's
+  name before excluding its entire subtree from inspection and the single native capture.
+  Capture requires a matching updated plugin; ordinary serve protocols are unchanged.
+  Excluded independently stored filesystem children are preserved, not deleted. Partial
+  model files, inline metadata, project-declared excluded children, colliding outputs, and
+  unsafe parent layout changes refuse before writes instead of reconstructing uncaptured
+  contents. Existing `ignoreTrees` rules remain post-upload filters, not capture privacy
+  controls. File-input syncback is unchanged.
+
+## `7.7.1-horse.2.17`
+
+* Skipped the generated `ExplicitAutoJoints` document metadata that Studio adds to nearly
+  every upload, instead of refusing the upload. It is never stored in project or meta
+  files. Any other document metadata in an upload still refuses.
+* Bound syncback writes to the initial managed filesystem observations, refusing
+  concurrent edits. Removing or replacing a folder that holds files Rojo never reads, such
+  as `.DS_Store`, now refuses and names those files instead of deleting them. Write paths
+  that leave the project folder, contain `.` or `..` components, or pass through a linked
+  folder refuse while planning, before the confirmation prompt.
+* Identified refused Studio-upload chunks by escaped tag, exact tag bytes, chunk index,
+  and decoded length without disclosing payloads or weakening preservation checks.
+* Added `rojo syncback --plan <FILE>`, which runs the same planning and refusal checks as
+  a real syncback and writes a deterministic JSON plan of added, removed and replaced
+  paths and byte lengths to a file outside the project without writing anything else. It
+  refuses pending `.rojo` recovery state instead of recovering.
+* Prevented plan output from replacing the local input or initially read external project
+  files, including path aliases, while allowing distinct hard-link output entries. Restored
+  plan-versus-write coverage for the successful old-middleware fixture.
+* Made relocation, filesystem observation and persistence refusals name the check that
+  failed, such as changed bytes, added or missing children, wrong kinds, leftover journal
+  entries, contradicting markers or missing evidence. Reasons summarize only entry kinds,
+  byte lengths, counts and child names, never contents or hashes, and refusals still occur
+  in exactly the same cases.
+
+## `7.7.1-horse.2.16`
+
+* Refused inline-child materialization into ignored paths or trees before rewriting its
+  only persisted metadata owner, including ordinary directory layout transitions.
+* Preserved Terrain `AssetContentMap` entries and signed bundle IDs through native and
+  tagged JSON exports, equality checks, and persistence hashes. XML exports reject bundle
+  references that XML cannot represent. Studio upload decoding rejects unsupported or
+  noncanonical map data instead of silently omitting serialized values. Direct dependency
+  pins retain the coherent DOM revision when another workspace consumes `librojo`.
+* Kept large `Int64` values in explicit tagged form and rejected ambiguous numbers outside
+  the exact integer range instead of accepting an already rounded value.
+* Preserved native finite numeric values in JSON exports, including tiny offsets and
+  near-integer components, and omitted defaults only when they are exactly equal.
+  Persistence hashes and write acknowledgements retain those values across repeated writes,
+  including updates to existing binary and XML model files.
+* Preserved captured script GUIDs, unknown-default empty values, typed unset Content,
+  and explicit null references without letting stale target attributes restore them.
+  Script Sources remain editable files, and marker-only reference updates still resolve.
+  Explicit clears also cancel earlier target rewrites queued in the same patch batch
+  without reordering unrelated reference updates. Repeated markers retain only the latest
+  target for each property, including targets that return to an earlier value.
+  Reference exclusions also protect captured nulls and existing project overrides.
+* Added directory `childOrder` metadata using physical filenames and inline child indexes,
+  preserving captured sibling order through export and rebuild, including mounted roots.
+  Missing sources stay removed and newly added files append without taking another child's
+  ordering slot. Materialized inline children keep their authored IDs; model conversions
+  that cannot represent nested inline identity refuse instead of silently dropping it.
+  Directory-to-model fallbacks retain that provenance and validate the actual carrier.
+  Newly added subtrees finalize sibling ordering from actual fallback filenames too.
+  Required staged ordering metadata is checked before ignore filtering, including unchanged
+  filenames and script/localization initializers, without reading metadata on unchanged paths.
+* Preserved graph references when promoting native model roots, and rejected XML model
+  UniqueId collisions or invalid types without regenerating captured identities.
+
+## `7.7.1-horse.2.15`
+
+* Fixed newly allocated syncback paths colliding with NTFS short-name aliases by
+  sanitizing literal tildes and numbering duplicates with `.__2`, `.__3`, and so on,
+  keeping the first unsuffixed.
+  Metadata preserves Instance names, and legacy `~N` exports still load in numeric order.
+  Full and incremental additions append after existing same-named siblings, including
+  sparse legacy ordinals, without treating mixed-case natural numbered names as duplicates.
+* Preserved duplicate sibling order and filesystem metadata across legacy exports and
+  same-parent layout replacements, including sparse ordinals and metadata-only IDs/schemas
+  across directory, binary, XML, and JSON model formats.
+* Fixed class and layout replacements deleting their newly written subtree or retaining
+  stale script/localization initializers, while retaining ignored-file and conflicting-source
+  ownership checks.
+* Rewrote existing JSONC script, text, and localization metadata in place so stale name
+  and property overrides cannot survive syncback. Ambiguous dual JSON/JSONC sidecars
+  are rejected before persistence rather than overwriting either owner.
+* Cleaned up tracked model sidecars on removal and preserved reused metadata through
+  format conversion. Exact physical ownership protects unrelated case variants, and
+  required ignored-sidecar rewrites fail without persisting duplicate identity.
+
+## `7.7.1-horse.2.14`
+
+* Fixed filesystem Source writes being echoed back as Studio edits when several writes
+  to one script returned before their change notifications arrived.
+* Released the import cache lock before rewriting script Source, so sibling scripts are
+  transformed in parallel again.
+* The startup refusal for an unfinished rename journal that would write outside its
+  project now lists those files and says to keep the journal until they are restored.
+
+## `7.7.1-horse.2.13`
+
+* Added `rojo serve --sync-direction` with `fs-to-studio`, `studio-to-fs`, and
+  `bidirectional` modes. Filesystem-only sessions refuse Studio writes. Studio-only
+  sessions save Studio edits with Studio authority, keep editor state across reconnects,
+  and report when a save replaced a filesystem change. Explicit-direction sessions use a
+  new protocol version, so older plugins refuse them instead of syncing incorrectly.
+* Studio `RunContext` changes now rename managed script files automatically, keeping the
+  instance identity, Source, metadata, children, and `.lua` or `.luau` extension. The
+  rename refuses to take over other project mappings and recovers cleanly if a write fails.
+* Fixed filesystem Source changes being sent back to the server as Studio edits when
+  Studio delivered the change notification after the edit call returned.
+* Fixed duplicate-named siblings with equal properties being replaced or duplicated during
+  initial sync.
+* Fixed unmanaged attribute changes, such as connection markers, triggering filesystem
+  writes.
+* Fixed accepted default values, such as `Enum.RunContext.Legacy`, being lost in write
+  acknowledgements.
+* Fixed held Studio deletions consuming newer filesystem changes during their grace period.
+* Kept live-edit output locks separate from Studio's place-file locks, so generated places
+  can be saved normally.
+* Disabled notification sounds by default. The Play Sounds setting and saved preferences
+  are unchanged.
+
+## `7.7.1-horse.2.12`
+
+* Fixed runtime alias imports for projects with filesystem mounts outside their project
+  directory, including relocated private build projects. Build and live-update resolution
+  now retain external mounts and reject unmapped DataModel alias targets instead of
+  emitting filesystem paths as runtime imports. Symlinked package mounts preserve
+  extensionless module imports through canonical filesystem targets.
+
+## `7.7.1-horse.2.11`
+
+* Shortened the `rojo serve` start message to two sentences, `Rojo+ server listening on
+  localhost:PORT.` and the browser link, with the address and URL muted. The network
+  exposure warning is now plain yellow sentences.
+* Reworded `rojo build` output as `Building project NAME...` and
+  `Built project NAME as FILE.`, with the project name muted and the place or model file in
+  bright cyan bold.
+* Added `rojo serve --live-edit-place <TEMPLATE>`, which writes the served project to a
+  `.rbxl` or `.rbxlx` place once the server is listening, replacing `{port}` in the path
+  with the bound port. The place's Workspace carries the `__RojoPlus_LiveEditUrl` marker,
+  so the plugin connects as soon as Studio opens it, while the served tree never gets the
+  attribute. Old files at the path are removed before the start message, the new file
+  appears atomically, and a failed write stops the server with an error. Live edits no
+  longer need a separate `rojo build` and marking pass.
 
 ## `7.7.1-horse.2.10`
 

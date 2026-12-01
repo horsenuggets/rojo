@@ -138,6 +138,7 @@ return function(instanceMap, candidates, serialize, makeId)
 			Log.warn("Could not send {} to the file system. {}", instance:GetFullName(), err)
 			continue
 		end
+		-- Studio-created services can return nil from Clone and are skipped.
 		if copy == nil then
 			continue
 		end

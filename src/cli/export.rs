@@ -12,13 +12,15 @@ use reqwest::blocking::{Client, Response};
 
 use crate::web::{
     export::{CaptureResult, ExportRequest, Scope, CAPTURE_TIMEOUT},
-    interface::{ServerInfoResponse, PROTOCOL_VERSION},
+    interface::{ServerInfoResponse, DIRECTIONAL_PROTOCOL_VERSION, PROTOCOL_VERSION},
     util::{deserialize_msgpack, serialize_msgpack},
 };
 
 use super::build::{xml_encode_config, OutputKind};
 
 mod binary;
+
+pub(crate) use binary::ensure_upload_safe;
 
 const MAX_RESPONSE_SIZE: u64 = 272 * 1024 * 1024;
 
@@ -81,8 +83,8 @@ impl ExportCommand {
             1024 * 1024,
         )?)
         .context("Could not read Rojo+ server information")?;
-        if info.protocol_version != PROTOCOL_VERSION {
-            bail!("Live export needs matching plugin and server protocol versions. Expected {PROTOCOL_VERSION}, received {}.", info.protocol_version);
+        if !supports_export_protocol(info.protocol_version) {
+            bail!("Live export needs a server speaking protocol {PROTOCOL_VERSION} or {DIRECTIONAL_PROTOCOL_VERSION}. Received {}.", info.protocol_version);
         }
         let request = ExportRequest {
             session_id: info.session_id,
@@ -121,7 +123,14 @@ impl ExportCommand {
     }
 }
 
-fn write_output(output: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+/// Direction sessions only change live-sync traffic, so export works with both protocols.
+fn supports_export_protocol(version: u64) -> bool {
+    version == PROTOCOL_VERSION || version == DIRECTIONAL_PROTOCOL_VERSION
+}
+
+/// Replaces `output` atomically with `bytes`, so readers see either the old file
+/// or the complete new one, and no staging file is left behind.
+pub(super) fn write_output(output: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let directory = output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
@@ -580,54 +589,59 @@ mod tests {
     }
 
     #[test]
-    fn reflection_missing_workspace_content_and_enums_survive_binary_and_xml_place_output() {
+    fn workspace_content_and_enums_survive_with_and_without_reflection() {
         use rbx_dom_weak::types::{Content, Enum};
         let database = rbx_reflection_database::get().unwrap();
         let workspace = &database.classes["Workspace"];
-        for name in [
-            "ExplorerIconContent",
-            "ReplicationFrequency",
-            "ReplicationThroughput",
+        for (names, missing) in [
+            (
+                [
+                    "ExplorerIconContent",
+                    "ReplicationFrequency",
+                    "ReplicationThroughput",
+                ],
+                false,
+            ),
+            (
+                ["FutureContent", "FutureFrequency", "FutureThroughput"],
+                true,
+            ),
         ] {
-            assert!(!workspace.properties.contains_key(name));
-        }
-        for content in [Content::none(), Content::from_uri("rbxassetid://123")] {
-            for (frequency, throughput) in [(0, 0), (1, 2), (2, 1)] {
-                let expected = HashMap::from([
-                    (
-                        "ExplorerIconContent".into(),
-                        Variant::Content(content.clone()),
-                    ),
-                    (
-                        "ReplicationFrequency".into(),
-                        Variant::Enum(Enum::from_u32(frequency)),
-                    ),
-                    (
-                        "ReplicationThroughput".into(),
-                        Variant::Enum(Enum::from_u32(throughput)),
-                    ),
-                ]);
-                for kind in [OutputKind::Rbxl, OutputKind::Rbxlx] {
-                    let mut upload = capture(Scope::Place);
-                    upload.manifest.services[0].properties = expected.clone();
-                    let (bytes, warnings) = capture_bytes(upload, Scope::Place, kind).unwrap();
-                    assert!(warnings.is_empty(), "{warnings:?}");
-                    let reopened = if matches!(kind, OutputKind::Rbxl) {
-                        rbx_binary::from_reader(bytes.as_slice()).unwrap()
-                    } else {
-                        rbx_xml::from_reader(
-                            bytes.as_slice(),
-                            rbx_xml::DecodeOptions::new()
-                                .property_behavior(rbx_xml::DecodePropertyBehavior::ReadUnknown),
-                        )
-                        .unwrap()
-                    };
-                    let workspace = reopened
-                        .descendants()
-                        .find(|instance| instance.class == "Workspace")
-                        .unwrap();
-                    for (name, value) in &expected {
-                        assert_eq!(workspace.properties.get(&ustr(name)), Some(value));
+            if missing {
+                for name in names {
+                    assert!(!workspace.properties.contains_key(name));
+                }
+            }
+            for content in [Content::none(), Content::from_uri("rbxassetid://123")] {
+                for (frequency, throughput) in [(0, 0), (1, 2), (2, 1)] {
+                    let expected = HashMap::from([
+                        (names[0].into(), Variant::Content(content.clone())),
+                        (names[1].into(), Variant::Enum(Enum::from_u32(frequency))),
+                        (names[2].into(), Variant::Enum(Enum::from_u32(throughput))),
+                    ]);
+                    for kind in [OutputKind::Rbxl, OutputKind::Rbxlx] {
+                        let mut upload = capture(Scope::Place);
+                        upload.manifest.services[0].properties = expected.clone();
+                        let (bytes, warnings) = capture_bytes(upload, Scope::Place, kind).unwrap();
+                        assert!(warnings.is_empty(), "{warnings:?}");
+                        let reopened = if matches!(kind, OutputKind::Rbxl) {
+                            rbx_binary::from_reader(bytes.as_slice()).unwrap()
+                        } else {
+                            rbx_xml::from_reader(
+                                bytes.as_slice(),
+                                rbx_xml::DecodeOptions::new().property_behavior(
+                                    rbx_xml::DecodePropertyBehavior::ReadUnknown,
+                                ),
+                            )
+                            .unwrap()
+                        };
+                        let workspace = reopened
+                            .descendants()
+                            .find(|instance| instance.class == "Workspace")
+                            .unwrap();
+                        for (name, value) in &expected {
+                            assert_eq!(workspace.properties.get(&ustr(name)), Some(value));
+                        }
                     }
                 }
             }
@@ -733,6 +747,35 @@ mod tests {
         assert!(blocked.is_dir());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
         assert_eq!(std::fs::read(&output).unwrap(), b"new export");
+    }
+
+    #[test]
+    fn export_accepts_ordinary_and_directional_protocols_only() {
+        for version in 0..=20 {
+            assert_eq!(
+                supports_export_protocol(version),
+                version == PROTOCOL_VERSION || version == DIRECTIONAL_PROTOCOL_VERSION
+            );
+        }
+        assert!(supports_export_protocol(12) && supports_export_protocol(13));
+    }
+
+    #[test]
+    fn server_info_without_direction_fields_still_parses() {
+        let info: ServerInfoResponse = serde_json::from_value(serde_json::json!({
+            "sessionId": crate::session_id::SessionId::new(),
+            "serverVersion": "7.7.1",
+            "protocolVersion": 12,
+            "projectName": "Older",
+            "expectedPlaceIds": null,
+            "unexpectedPlaceIds": null,
+            "gameId": null,
+            "placeId": null,
+            "rootInstanceId": rbx_dom_weak::types::Ref::new(),
+        }))
+        .unwrap();
+        assert!(info.sync_direction.is_none());
+        assert!(info.supported_sync_directions.is_empty());
     }
 
     #[test]

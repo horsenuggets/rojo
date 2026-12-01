@@ -4,10 +4,10 @@ use rbx_dom_weak::{
 };
 use rbx_reflection::{PropertyKind, PropertySerialization, Scriptability};
 
-use crate::{resolution::normalize_json_variant, variant_eq::variant_eq, Project};
+use crate::{variant_eq::variant_eq_exact, Project};
 
-/// Returns a map of properties from `inst` that are both allowed under the
-/// user-provided settings, are not their default value, and serialize.
+/// Returns serializable properties allowed by the user-provided settings,
+/// omitting concrete defaults except explicit null refs, which clear old links.
 pub fn filter_properties<'inst>(
     project: &Project,
     inst: &'inst Instance,
@@ -18,61 +18,42 @@ pub fn filter_properties<'inst>(
     map.into_iter().collect()
 }
 
-/// Fills `allocation` with a list of properties from `inst` that are
-/// user-provided settings, are not their default value, and serialize.
-pub fn filter_properties_preallocated<'inst>(
-    project: &Project,
-    inst: &'inst Instance,
-    allocation: &mut Vec<(Ustr, &'inst Variant)>,
-) {
-    filter_properties_impl(project, inst, allocation, false);
-}
-
-/// Filters JSON properties after numeric normalization, so rounded defaults are
-/// omitted on the first export rather than disappearing on the next export.
+/// Filters JSON properties, retaining explicit null refs and unknown defaults.
 pub fn filter_json_properties_preallocated<'inst>(
     project: &Project,
     inst: &'inst Instance,
     allocation: &mut Vec<(Ustr, &'inst Variant)>,
 ) {
-    filter_properties_impl(project, inst, allocation, true);
+    filter_properties_preallocated(project, inst, allocation);
 }
 
-fn filter_properties_impl<'inst>(
+/// Fills `allocation` with allowed serializable properties. Only exact concrete
+/// defaults are elided, and explicit null refs remain authoritative clears.
+pub fn filter_properties_preallocated<'inst>(
     project: &Project,
     inst: &'inst Instance,
     allocation: &mut Vec<(Ustr, &'inst Variant)>,
-    normalize_defaults: bool,
 ) {
-    let sync_unscriptable = project
-        .syncback_rules
-        .as_ref()
-        .and_then(|s| s.sync_unscriptable)
-        .unwrap_or(true);
-
     let class_data = rbx_reflection_database::get()
         .unwrap()
         .classes
         .get(inst.class.as_str());
 
+    let ignore_referents = project
+        .syncback_rules
+        .as_ref()
+        .and_then(|rules| rules.ignore_referents)
+        == Some(true);
     let predicate = |prop_name: &Ustr, prop_value: &Variant| {
-        // We don't want to serialize Ref or UniqueId properties in JSON files
-        if matches!(prop_value, Variant::Ref(_) | Variant::UniqueId(_)) {
+        // Non-null refs use portable target attributes; explicit nulls need a
+        // typed value so an old target cannot be restored on the next build.
+        // Neither is authoritative when the user opted out of reference sync.
+        if matches!(prop_value, Variant::Ref(target) if ignore_referents || target.is_some())
+            || matches!(prop_value, Variant::UniqueId(_))
+        {
             return true;
         }
-        if !should_property_serialize(&inst.class, prop_name) {
-            return true;
-        }
-        if !sync_unscriptable {
-            if let Some(data) = class_data {
-                if let Some(prop_data) = data.properties.get(prop_name.as_str()) {
-                    if matches!(prop_data.scriptability, Scriptability::None) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        !can_write_property(project, &inst.class, prop_name)
     };
 
     if let Some(class_data) = class_data {
@@ -81,24 +62,18 @@ fn filter_properties_impl<'inst>(
             if predicate(name, value) {
                 continue;
             }
-            if let Some(default) = defaults.get(name.as_str()) {
-                let normalized;
-                let comparable = if normalize_defaults {
-                    normalized = normalize_json_variant(value.clone());
-                    &normalized
-                } else {
-                    value
-                };
-                if !variant_eq(comparable, default) {
-                    allocation.push((*name, value));
-                }
-            } else if !is_unset_value(value) {
+            let is_explicit_null = matches!(value, Variant::Ref(target) if target.is_none());
+            if is_explicit_null
+                || !defaults
+                    .get(name.as_str())
+                    .is_some_and(|default| variant_eq_exact(value, default))
+            {
                 allocation.push((*name, value));
             }
         }
     } else {
         for (name, value) in &inst.properties {
-            if predicate(name, value) || is_unset_value(value) {
+            if predicate(name, value) {
                 continue;
             }
             allocation.push((*name, value));
@@ -106,12 +81,8 @@ fn filter_properties_impl<'inst>(
     }
 }
 
-/// Returns whether `value` holds nothing: an empty `BinaryString` or an unset
-/// `Content`. Newer Studio versions serialize such properties (like
-/// `Instance.SerializedOverrides` and `Folder.ExplorerIconContent`) on every
-/// instance before the reflection database records a default for them, so
-/// without this check syncback would write an empty value into the metadata
-/// of every instance.
+/// Classifies captured empty binary/content values for diagnostics only. Their
+/// emptiness is not evidence of a default and must never justify omitting them.
 pub(crate) fn is_unset_value(value: &Variant) -> bool {
     match value {
         Variant::BinaryString(bytes) => AsRef::<[u8]>::as_ref(bytes).is_empty(),
@@ -200,39 +171,116 @@ mod test {
     }
 
     #[test]
-    fn json_filter_omits_rounded_defaults_without_changing_binary_hash_filtering() {
-        let (_temp, project) = load_project();
-        let name = ustr("Transparency");
-        for (value, kept) in [(0.0000005, false), (0.000002, true)] {
-            let dom = WeakDom::new(
-                InstanceBuilder::new("Part").with_property(name, Variant::Float32(value)),
-            );
-            assert_eq!(
-                filter_properties(&project, dom.root()).contains_key(&name),
-                kept
-            );
-            let mut raw = Vec::new();
-            filter_properties_preallocated(&project, dom.root(), &mut raw);
-            assert_eq!(raw, vec![(name, &Variant::Float32(value))]);
+    fn persistence_ref_filters_respect_every_ignore_referents_policy() {
+        use rbx_dom_weak::types::Ref;
+
+        let (_temp, mut project) = load_project();
+        for ignored in [None, Some(false), Some(true)] {
+            let mut rules = serde_json::json!({});
+            if let Some(ignored) = ignored {
+                rules["ignoreReferents"] = ignored.into();
+            }
+            project.syncback_rules = Some(serde_json::from_value(rules).unwrap());
+            for class in ["ObjectValue", "NotARealClass"] {
+                for target in [Ref::none(), Ref::new()] {
+                    let dom = WeakDom::new(
+                        InstanceBuilder::new(class).with_property("Value", Variant::Ref(target)),
+                    );
+                    let expected = target.is_none() && ignored != Some(true);
+                    assert_eq!(
+                        filter_properties(&project, dom.root()).contains_key(&ustr("Value")),
+                        expected
+                    );
+                    let mut values = Vec::new();
+                    filter_properties_preallocated(&project, dom.root(), &mut values);
+                    assert_eq!(!values.is_empty(), expected);
+                    values.clear();
+                    filter_json_properties_preallocated(&project, dom.root(), &mut values);
+                    assert_eq!(!values.is_empty(), expected);
+                }
+            }
         }
     }
 
-    /// Walks every combination of a class with and without reflection data and
-    /// a binary property with and without content.
     #[test]
-    fn binary_strings_without_defaults_are_kept_only_when_non_empty() {
+    fn all_persistence_filters_keep_near_defaults_and_omit_native_defaults() {
         let (_temp, project) = load_project();
-        let name = ustr("SerializedOverrides");
-        for class in ["Folder", "NotARealClass"] {
+        for value in [
+            0.0_f32,
+            -0.0,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            0.0000005,
+            -0.0000005,
+            0.000002,
+        ] {
+            let name = ustr("Transparency");
+            let value = Variant::Float32(value);
+            let dom = WeakDom::new(InstanceBuilder::new("Part").with_property(name, value.clone()));
+            let expected = if value == Variant::Float32(0.0) {
+                vec![]
+            } else {
+                vec![(name, &value)]
+            };
+            let mut raw = Vec::new();
+            filter_properties_preallocated(&project, dom.root(), &mut raw);
+            assert_eq!(raw, expected);
+            let mut json = Vec::new();
+            filter_json_properties_preallocated(&project, dom.root(), &mut json);
+            assert_eq!(json, expected);
+            assert_eq!(
+                filter_properties(&project, dom.root()).contains_key(&name),
+                !expected.is_empty()
+            );
+        }
+        let database = rbx_reflection_database::get().unwrap();
+        for (class, prop) in [
+            ("NumberValue", "Value"),
+            ("Part", "CFrame"),
+            ("Part", "Size"),
+        ] {
+            let default = &database.classes[class].default_properties[prop];
+            let mut changed = default.clone();
+            match &mut changed {
+                Variant::Float64(value) => *value += 0.0000005,
+                Variant::CFrame(value) => value.position.x += 0.0000005,
+                Variant::Vector3(value) => value.x = f32::from_bits(value.x.to_bits() + 1),
+                _ => panic!("Expected a numeric default for {class}.{prop}."),
+            }
+            assert_ne!(&changed, default);
+            let name = ustr(prop);
+            for (value, kept) in [(default, false), (&changed, true)] {
+                let dom =
+                    WeakDom::new(InstanceBuilder::new(class).with_property(name, value.clone()));
+                assert_eq!(
+                    filter_properties(&project, dom.root()).contains_key(&name),
+                    kept,
+                    "{class}.{prop} = {value:?}"
+                );
+                let mut raw = Vec::new();
+                filter_properties_preallocated(&project, dom.root(), &mut raw);
+                assert_eq!(!raw.is_empty(), kept);
+            }
+        }
+    }
+
+    /// Unknown defaults are not evidence that captured empty values may be omitted.
+    #[test]
+    fn binary_strings_without_defaults_are_always_kept() {
+        let (_temp, project) = load_project();
+        for (class, property) in [
+            ("Folder", "FutureBinary"),
+            ("NotARealClass", "SerializedOverrides"),
+        ] {
+            let name = ustr(property);
             for bytes in [Vec::new(), vec![1, 2, 3]] {
                 let dom = WeakDom::new(
                     InstanceBuilder::new(class)
                         .with_property(name, BinaryString::from(bytes.clone())),
                 );
                 let filtered = filter_properties(&project, dom.root());
-                assert_eq!(
+                assert!(
                     filtered.contains_key(&name),
-                    !bytes.is_empty(),
                     "{class} with {} bytes",
                     bytes.len()
                 );
@@ -240,15 +288,35 @@ mod test {
         }
     }
 
-    /// Walks every combination of a class with and without reflection data and
-    /// a content property with and without a value.
     #[test]
-    fn content_without_defaults_is_kept_only_when_set() {
+    fn binary_strings_with_concrete_defaults_keep_only_non_defaults() {
+        let (_temp, project) = load_project();
+        let name = ustr("SerializedOverrides");
+        let default = Variant::BinaryString(Vec::new().into());
+        assert_eq!(
+            rbx_reflection_database::get().unwrap().classes["Folder"].default_properties
+                ["SerializedOverrides"],
+            default
+        );
+        for (bytes, kept) in [(Vec::new(), false), (vec![1, 2, 3], true)] {
+            let dom = WeakDom::new(
+                InstanceBuilder::new("Folder").with_property(name, BinaryString::from(bytes)),
+            );
+            assert_eq!(
+                filter_properties(&project, dom.root()).contains_key(&name),
+                kept
+            );
+        }
+    }
+
+    #[test]
+    fn content_without_defaults_is_always_kept() {
         let (_temp, project) = load_project();
         let name = ustr("ExplorerIconContent");
         for class in ["Folder", "NotARealClass"] {
             for (content, kept) in [
-                (Content::none(), false),
+                (Content::none(), true),
+                (Content::from_uri(""), true),
                 (Content::from_uri("rbxassetid://1"), true),
             ] {
                 let dom = WeakDom::new(InstanceBuilder::new(class).with_property(name, content));
@@ -304,6 +372,59 @@ mod test {
                 kept,
                 "{class}.{prop} = {value:?}"
             );
+        }
+    }
+
+    #[test]
+    fn explicit_null_refs_are_kept_but_non_null_refs_use_links() {
+        let (_temp, project) = load_project();
+        let name = ustr("Value");
+        for (value, kept) in [
+            (rbx_dom_weak::types::Ref::none(), true),
+            (rbx_dom_weak::types::Ref::new(), false),
+        ] {
+            let dom = WeakDom::new(
+                InstanceBuilder::new("ObjectValue").with_property(name, Variant::Ref(value)),
+            );
+            assert_eq!(
+                filter_properties(&project, dom.root()).contains_key(&name),
+                kept
+            );
+        }
+    }
+
+    #[test]
+    fn captured_script_guids_survive_without_synthesizing_absent_guids() {
+        let (_temp, project) = load_project();
+        let name = ustr("ScriptGuid");
+        for class in ["Script", "LocalScript", "ModuleScript"] {
+            let dom = WeakDom::new(InstanceBuilder::new(class));
+            assert!(!filter_properties(&project, dom.root()).contains_key(&name));
+            let dom = WeakDom::new(InstanceBuilder::new(class).with_property(name, ""));
+            assert!(!filter_properties(&project, dom.root()).contains_key(&name));
+            let guid = Variant::String("{12345678-1234-1234-1234-123456789abc}".into());
+            let dom = WeakDom::new(InstanceBuilder::new(class).with_property(name, guid.clone()));
+            assert_eq!(
+                filter_properties(&project, dom.root()).get(&name),
+                Some(&&guid)
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_unscriptable_exclusion_still_omits_script_guid() {
+        let mut project: Project = crate::json::from_str(
+            r#"{
+            "name":"Test", "tree":{"$className":"Folder"},
+            "syncbackRules":{"syncUnscriptable":false}
+        }"#,
+        )
+        .unwrap();
+        project.file_location = "default.project.json".into();
+        for class in ["Script", "LocalScript", "ModuleScript"] {
+            let dom =
+                WeakDom::new(InstanceBuilder::new(class).with_property("ScriptGuid", "captured"));
+            assert!(!filter_properties(&project, dom.root()).contains_key(&ustr("ScriptGuid")));
         }
     }
 

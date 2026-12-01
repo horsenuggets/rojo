@@ -387,6 +387,28 @@ pub(crate) fn staging_directory(project: &crate::Project) -> PathBuf {
     project.folder_location().join(".rojo").join("staging")
 }
 
+/// Returns each recovery directory holding entries that startup recovery would act
+/// on. This only reads, so a caller that must not write can refuse instead.
+pub(crate) fn pending_recovery(
+    vfs: &memofs::Vfs,
+    project: &crate::Project,
+) -> std::io::Result<Vec<PathBuf>> {
+    use memofs::IoResultExt;
+    let mut pending = Vec::new();
+    for directory in [
+        cache_directory(project),
+        relayout_directory(project),
+        staging_directory(project),
+    ] {
+        if let Some(mut entries) = vfs.read_dir(&directory).with_not_found()? {
+            if entries.next().transpose()?.is_some() {
+                pending.push(directory);
+            }
+        }
+    }
+    Ok(pending)
+}
+
 /// Like [`execute_relocation`], with the moves made by `stage` while the
 /// relocation lock is held, so recovery never sees a staging directory that's
 /// still being written.
@@ -435,6 +457,39 @@ pub(crate) fn execute_replacements(
     })
 }
 
+pub(crate) fn execute_document_replacements(
+    vfs: &memofs::Vfs,
+    journal: &Path,
+    project: &Path,
+    entries: Vec<super::relocation_transaction::Replacement>,
+    baseline: &memofs::VfsObservation,
+) -> std::io::Result<()> {
+    execute_transaction(vfs, journal, || {
+        baseline.validate(vfs)?;
+        super::relocation_transaction::execute_document_replacements(vfs, journal, project, entries)
+    })
+}
+
+pub(crate) fn execute_script_replacements(
+    vfs: &memofs::Vfs,
+    journal: &Path,
+    project: &crate::Project,
+    entries: Vec<super::relocation_transaction::Replacement>,
+    expected: &HashMap<PathBuf, Option<Vec<u8>>>,
+    ownership: &super::ScriptMigrationOwnership,
+) -> std::io::Result<()> {
+    execute_transaction(vfs, journal, || {
+        super::relocation_transaction::execute_script_replacements_guarded(
+            vfs,
+            journal,
+            project,
+            entries,
+            expected,
+            Some(ownership),
+        )
+    })
+}
+
 fn execute_transaction(
     vfs: &memofs::Vfs,
     journal: &Path,
@@ -452,7 +507,11 @@ fn execute_transaction(
     vfs.sync_path(cache.parent().unwrap())?;
     vfs.sync_path(cache)?;
     let result = execute();
-    if super::relocation_transaction::recover(vfs, journal).is_ok() {
+    // A successful execute has already flushed its commit marker. Recovery reparses
+    // the whole journal, which holds every moved file's bytes, so only failures and
+    // journals without a visible commit need it.
+    let committed = result.is_ok() && vfs.metadata(journal.join("commit")).is_ok();
+    if committed || super::relocation_transaction::recover(vfs, journal).is_ok() {
         if let Err(error) = retire_journal(vfs, journal) {
             log::warn!(
                 "Could not retire relocation journal \"{}\" ({error}).",
@@ -553,6 +612,20 @@ fn recover_journals(vfs: &memofs::Vfs, cache: &Path) -> std::io::Result<()> {
             vfs.remove_dir_all(entry.path())?;
             vfs.sync_path(&cache)?;
         } else {
+            let outside = super::relocation_transaction::outside_project_writes(vfs, entry.path())?;
+            if !outside.is_empty() {
+                let files: Vec<_> = outside
+                    .iter()
+                    .map(|path| format!("\"{}\"", path.display()))
+                    .collect();
+                // The journal's stage files may hold the only copy of the originals, so it
+                // must survive until someone has restored these files by hand.
+                return Err(std::io::Error::other(format!(
+                    "Refused to recover the script rename journal at \"{}\" because it would write outside its project folder, to {}. Keep the journal and its stage files, which may hold the only copy of the originals. Restore those files by hand, then delete the journal folder to continue.",
+                    entry.path().display(),
+                    files.join(", ")
+                )));
+            }
             super::relocation_transaction::recover(vfs, entry.path())?;
             retire_journal(vfs, entry.path())?;
         }
@@ -668,6 +741,44 @@ fn script_suffix(filename: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Walks every combination of absent, empty and occupied recovery directories.
+    /// Only occupied ones are pending, and checking never changes the filesystem.
+    #[test]
+    fn pending_recovery_reports_only_occupied_directories_without_writing() {
+        let names = ["relocations", "relayout", "staging"];
+        for case in 0..3_usize.pow(3) {
+            let vfs = memofs::Vfs::new(memofs::InMemoryFs::new());
+            vfs.set_watch_enabled(false);
+            vfs.create_dir_all("/project").unwrap();
+            vfs.write(
+                "/project/default.project.json",
+                r#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+            )
+            .unwrap();
+            let project =
+                crate::Project::load_exact(&vfs, Path::new("/project/default.project.json"), None)
+                    .unwrap();
+            let mut expected = Vec::new();
+            for (index, name) in names.iter().enumerate() {
+                let directory = Path::new("/project/.rojo").join(name);
+                match case / 3_usize.pow(index as u32) % 3 {
+                    0 => {}
+                    1 => vfs.create_dir_all(&directory).unwrap(),
+                    _ => {
+                        vfs.create_dir_all(directory.join("entry")).unwrap();
+                        expected.push(directory);
+                    }
+                }
+            }
+            let before = vfs.lock().snapshot_tree(Path::new("/project")).unwrap();
+            assert_eq!(pending_recovery(&vfs, &project).unwrap(), expected);
+            assert_eq!(
+                vfs.lock().snapshot_tree(Path::new("/project")).unwrap(),
+                before
+            );
+        }
+    }
 
     #[test]
     fn non_parent_updates_keep_their_original_order_without_graph_validation() {
@@ -1085,20 +1196,13 @@ mod tests {
         assert!(!temp.path().join(".rojo").exists());
         let cache = cache_directory(&project);
         std::fs::create_dir_all(&cache).unwrap();
-        let mut permissions = std::fs::metadata(&cache).unwrap().permissions();
+        let original_permissions = std::fs::metadata(&cache).unwrap().permissions();
+        let mut permissions = original_permissions.clone();
         permissions.set_readonly(true);
         std::fs::set_permissions(&cache, permissions).unwrap();
         let result = recover_relocations(&vfs, &project);
         // Restore before the temporary directory is cleaned up, also on Windows.
-        let mut permissions = std::fs::metadata(&cache).unwrap().permissions();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            permissions.set_mode(0o700);
-        }
-        #[cfg(not(unix))]
-        permissions.set_readonly(false);
-        std::fs::set_permissions(&cache, permissions).unwrap();
+        std::fs::set_permissions(&cache, original_permissions).unwrap();
         result.unwrap();
         assert!(!relocation_lock_path(&cache).unwrap().exists());
     }

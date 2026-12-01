@@ -300,6 +300,15 @@ impl Project {
 
     pub(crate) fn load_initial_project(vfs: &Vfs, path: &Path) -> Result<Self, ProjectError> {
         if Self::is_project_file(path) {
+            if !vfs.exists(path).map_err(Error::from)? {
+                if let Some(bytes) =
+                    crate::syncback::relocation_transaction::document_project_preimage(vfs, path)
+                        .map_err(Error::from)?
+                {
+                    return Self::load_from_slice(&bytes, path.to_owned(), None)
+                        .map_err(Into::into);
+                }
+            }
             Self::load_exact(vfs, path, None)
         } else {
             // Check for default projects.
@@ -307,6 +316,15 @@ impl Project {
                 let project_path = path.join(default_project_name);
                 if let Ok(true) = vfs.exists(&project_path) {
                     return Self::load_exact(vfs, &project_path, None);
+                }
+                if let Some(bytes) =
+                    crate::syncback::relocation_transaction::document_project_preimage(
+                        vfs,
+                        &project_path,
+                    )
+                    .map_err(Error::from)?
+                {
+                    return Self::load_from_slice(&bytes, project_path, None).map_err(Into::into);
                 }
             }
             Err(Error::NoProjectFound {

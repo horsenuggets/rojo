@@ -20,6 +20,76 @@ use serde::{Deserialize, Serialize};
 pub struct StudioService {
     pub name: String,
     pub class_name: String,
+    pub excluded_children: Vec<String>,
+}
+
+/// An exact direct child exclusion, never a path prefix or a normalized path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExcludedStudioChild {
+    service: String,
+    child: String,
+}
+
+impl std::str::FromStr for ExcludedStudioChild {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> anyhow::Result<Self> {
+        let segments: Vec<_> = value.split('/').collect();
+        anyhow::ensure!(
+            segments.len() == 2
+                && segments.iter().all(|segment| !segment.is_empty()
+                    && *segment != "."
+                    && *segment != ".."
+                    && !segment.contains(['\\', '\0'])
+                    && segment.trim() == *segment),
+            "Studio child exclusion must be exactly SERVICE/CHILD without empty, normalized, or deeper segments"
+        );
+        Ok(Self {
+            service: segments[0].to_owned(),
+            child: segments[1].to_owned(),
+        })
+    }
+}
+
+impl ExcludedStudioChild {
+    /// Resolve against the immutable project mapping before starting the receiver.
+    pub fn apply(&self, services: &mut [StudioService]) -> anyhow::Result<()> {
+        let matches: Vec<_> = services
+            .iter_mut()
+            .filter(|service| service.name == self.service)
+            .collect();
+        anyhow::ensure!(
+            matches.len() == 1,
+            "Studio exclusion service \"{}\" must have exactly one project mapping",
+            self.service
+        );
+        let service = matches.into_iter().next().unwrap();
+        if !service.excluded_children.contains(&self.child) {
+            service.excluded_children.push(self.child.clone());
+        }
+        Ok(())
+    }
+
+    /// Match structural ancestry, so slashes in unrelated instance names cannot alias scope.
+    pub(super) fn excludes(&self, tree: &WeakDom, mut id: rbx_dom_weak::types::Ref) -> bool {
+        while let Some(instance) = tree.get_by_ref(id) {
+            let Some(parent) = tree.get_by_ref(instance.parent()) else {
+                return false;
+            };
+            if parent.parent() == tree.root_ref() {
+                return parent.name == self.service && instance.name == self.child;
+            }
+            id = instance.parent();
+        }
+        false
+    }
+
+    pub(super) fn intersects_parent(&self, tree: &WeakDom, id: rbx_dom_weak::types::Ref) -> bool {
+        id == tree.root_ref()
+            || tree.get_by_ref(id).is_some_and(|instance| {
+                instance.parent() == tree.root_ref() && instance.name == self.service
+            })
+    }
 }
 
 /// One top-level child the plugin passed to `SerializeInstancesAsync`, in the
@@ -61,6 +131,7 @@ pub fn studio_services(tree: &WeakDom) -> anyhow::Result<Vec<StudioService>> {
             StudioService {
                 name: child.name.clone(),
                 class_name: child.class.to_string(),
+                excluded_children: Vec::new(),
             }
         })
         .collect())
@@ -125,9 +196,31 @@ pub fn assemble_place(
     manifest: &[ManifestEntry],
     current_camera: Option<&[usize]>,
 ) -> anyhow::Result<AssembledPlace> {
+    let mut names = std::collections::HashSet::new();
+    for service in services {
+        anyhow::ensure!(
+            names.insert(&service.name),
+            "Studio service mappings must be unique"
+        );
+    }
+    // Validate even entries that the native serializer dropped, before decoding or writing.
+    for entry in manifest {
+        let service = services
+            .iter()
+            .find(|service| service.name == entry.service)
+            .context("The upload manifest names an unmapped service")?;
+        anyhow::ensure!(
+            !service.excluded_children.contains(&entry.name),
+            "The upload manifest includes excluded Studio child \"{}/{}\"",
+            entry.service,
+            entry.name
+        );
+    }
     let mut dom = if bytes.is_empty() {
         WeakDom::new(InstanceBuilder::new("DataModel"))
     } else {
+        crate::cli::ensure_upload_safe(bytes)
+            .context("Cannot preserve the serialized place from Studio")?;
         rbx_binary::from_reader(bytes).context("Could not decode the place from Studio")?
     };
     let root_ref = dom.root_ref();
@@ -244,6 +337,7 @@ mod test {
         StudioService {
             name: name.to_owned(),
             class_name: name.to_owned(),
+            excluded_children: Vec::new(),
         }
     }
 
@@ -297,6 +391,63 @@ mod test {
             studio_services(&tree).unwrap(),
             vec![service("ReplicatedStorage"), service("Workspace")]
         );
+    }
+
+    #[test]
+    fn exclusions_are_exact_two_segment_scopes_with_one_mapping() {
+        let exclusion: ExcludedStudioChild = "ServerStorage/LocalConfig".parse().unwrap();
+        let mut services = vec![service("ServerStorage"), service("ReplicatedStorage")];
+        exclusion.apply(&mut services).unwrap();
+        exclusion.apply(&mut services).unwrap();
+        assert_eq!(services[0].excluded_children, ["LocalConfig"]);
+        assert!(services[1].excluded_children.is_empty());
+        assert!(exclusion.apply(&mut [service("serverStorage")]).is_err());
+        assert!(exclusion
+            .apply(&mut [service("ServerStorage"), service("ServerStorage")])
+            .is_err());
+        for malformed in [
+            "",
+            "ServerStorage",
+            "/LocalConfig",
+            "ServerStorage/",
+            "ServerStorage/LocalConfig/Child",
+            "ServerStorage//LocalConfig",
+            "ServerStorage/..",
+            "./LocalConfig",
+            "ServerStorage\\LocalConfig",
+            "ServerStorage/ LocalConfig",
+            "ServerStorage/LocalConfig\0",
+        ] {
+            assert!(
+                malformed.parse::<ExcludedStudioChild>().is_err(),
+                "{malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn excluded_and_unmapped_manifest_entries_are_rejected_even_when_dropped() {
+        let mut storage = service("ServerStorage");
+        storage.excluded_children.push("LocalConfig".into());
+        let services = [storage, service("ReplicatedStorage")];
+        for manifest in [
+            entry("ServerStorage", "LocalConfig", "Folder"),
+            entry("Missing", "Absent", "Folder"),
+        ] {
+            assert!(assemble_place(&[], &services, &[manifest], None).is_err());
+        }
+        // Exact names only. These dropped entries are in scope and are valid.
+        let place = assemble_place(
+            &[],
+            &services,
+            &[
+                entry("ServerStorage", "LocalConfigBackup", "Folder"),
+                entry("ReplicatedStorage", "LocalConfig", "Folder"),
+            ],
+            None,
+        )
+        .unwrap();
+        assert_eq!(place.dropped.len(), 2);
     }
 
     #[test]
@@ -416,19 +567,25 @@ mod test {
                 .with_property("Value", Variant::Ref(target)),
         );
 
+        let mut storage = service("ServerStorage");
+        "ServerStorage/LocalConfig"
+            .parse::<ExcludedStudioChild>()
+            .unwrap()
+            .apply(std::slice::from_mut(&mut storage))
+            .unwrap();
         let place = assemble_place(
             &serialize(&source, &[target, pointer]),
-            &[service("ReplicatedStorage"), service("Workspace")],
+            &[storage, service("Workspace")],
             &[
                 entry("Workspace", "Target", "Part"),
-                entry("ReplicatedStorage", "Pointer", "ObjectValue"),
+                entry("ServerStorage", "Pointer", "ObjectValue"),
             ],
             None,
         )
         .unwrap();
 
         let dom = &place.dom;
-        let storage = find_child(dom, dom.root_ref(), "ReplicatedStorage");
+        let storage = find_child(dom, dom.root_ref(), "ServerStorage");
         let pointer = dom.get_by_ref(find_child(dom, storage, "Pointer")).unwrap();
         let Some(Variant::Ref(value)) = pointer.properties.get(&ustr("Value")) else {
             panic!("Pointer.Value should be a Ref");

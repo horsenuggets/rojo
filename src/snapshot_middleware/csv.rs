@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::{
-    dir::{snapshot_dir_no_meta, syncback_dir_no_meta},
+    dir::{project_root_child_order, snapshot_dir_no_meta, syncback_dir_no_meta},
     meta_file::{AdjacentMetadata, DirectoryMetadata},
     PathExt as _,
 };
@@ -115,12 +115,13 @@ pub fn syncback_csv<'sync>(
             .path
             .parent_err()?
             .join(format!("{}.meta.json", snapshot.file_stem()));
-        if !meta.is_empty() || super::lua::metadata_exists(snapshot.vfs(), &meta_path) {
-            fs_snapshot.add_file(
-                meta_path,
-                crate::json::to_vec_pretty(&meta).context("cannot serialize metadata")?,
-            )
-        }
+        super::meta_file::write_metadata(
+            snapshot.vfs(),
+            &mut fs_snapshot,
+            &meta_path,
+            &meta,
+            meta.is_empty(),
+        )?;
     }
 
     Ok(SyncbackReturn {
@@ -148,19 +149,22 @@ pub fn syncback_csv_init<'sync>(
         localization_to_csv(contents)?,
     );
 
-    let meta = DirectoryMetadata::from_syncback_snapshot(snapshot, snapshot.path.clone())?;
+    let meta = match DirectoryMetadata::from_syncback_snapshot(snapshot, snapshot.path.clone())? {
+        Some(meta) => Some(meta),
+        None => project_root_child_order(snapshot, &dir_syncback)?,
+    };
     if let Some(mut meta) = meta {
         // LocalizationTables have relatively few properties that we care
         // about, so shifting is fine.
         meta.properties.shift_remove(&ustr("Contents"));
         let meta_path = snapshot.path.join("init.meta.json");
-        if !meta.is_empty() || super::lua::metadata_exists(snapshot.vfs(), &meta_path) {
-            dir_syncback.fs_snapshot.add_file(
-                meta_path,
-                crate::json::to_vec_pretty(&meta)
-                    .context("could not serialize new init.meta.json")?,
-            );
-        }
+        super::meta_file::write_metadata(
+            snapshot.vfs(),
+            &mut dir_syncback.fs_snapshot,
+            &meta_path,
+            &meta,
+            meta.is_empty(),
+        )?;
     }
 
     Ok(dir_syncback)
@@ -219,7 +223,7 @@ fn convert_localization_csv(contents: &[u8]) -> anyhow::Result<String> {
     for record in &records {
         let mut entry = LocalizationEntry::default();
 
-        for (header, value) in headers.iter().zip(record.into_iter()) {
+        for (header, value) in headers.iter().zip(record) {
             if header.is_empty() || value.is_empty() {
                 continue;
             }
