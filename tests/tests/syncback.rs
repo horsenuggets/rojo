@@ -3601,7 +3601,13 @@ fn script_kind_suffixes_round_trip() {
 
 #[test]
 fn script_context_cleanup_preserves_metadata_source_overrides() {
-    for (directory, format) in [(false, "json"), (true, "jsonc")] {
+    let imported_override =
+        "local OverrideDependency = require(\"@shared/Dependency\")\nreturn OverrideDependency + 42\n";
+    for (directory, format, override_source) in [
+        (false, "json", "return 42"),
+        (false, "json", imported_override),
+        (true, "jsonc", imported_override),
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("default.project.json");
         let src = temp.path().join("src");
@@ -3632,7 +3638,7 @@ fn script_context_cleanup_preserves_metadata_source_overrides() {
             )
         };
         let authored =
-            "local Dependency = require(\"@shared/Dependency\")\r\nreturn Dependency\r\n";
+            "local PhysicalDependency = require(\"@shared/Dependency\")\r\nreturn PhysicalDependency + 1\r\n";
         fs_err::write(&source, authored).unwrap();
         let input = temp.path().join("input.rbxl");
         let build = || {
@@ -3660,10 +3666,34 @@ fn script_context_cleanup_preserves_metadata_source_overrides() {
         );
         fs_err::write(
             &metadata,
-            r#"{"properties":{"RunContext":"Server","Source":"return 42"},"attributes":{"Retained":true}}"#,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "properties": { "RunContext": "Server", "Source": override_source },
+                "attributes": { "Retained": true }
+            }))
+            .unwrap(),
         )
         .unwrap();
         build();
+        let lowered = rbx_binary::from_reader(fs_err::File::open(&input).unwrap()).unwrap();
+        let script = lowered
+            .descendants()
+            .find(|instance| instance.name == "Boot")
+            .unwrap();
+        let Variant::String(emitted_override) = &script.properties[&ustr("Source")] else {
+            unreachable!()
+        };
+        if override_source == imported_override {
+            assert!(
+                emitted_override.contains("@game/ReplicatedStorage/Dependency"),
+                "{emitted_override}"
+            );
+            assert!(emitted_override.contains("return OverrideDependency + 42"));
+            assert!(!emitted_override.contains("PhysicalDependency"));
+            assert!(!emitted_override.contains("@shared/Dependency"));
+            assert_ne!(emitted_override, override_source);
+        } else {
+            assert_eq!(emitted_override, override_source);
+        }
         let mut previous = None;
         for _ in 0..2 {
             let output = Command::new(ROJO_PATH)
@@ -3675,11 +3705,11 @@ fn script_context_cleanup_preserves_metadata_source_overrides() {
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
-            assert_eq!(fs_err::read_to_string(&source).unwrap(), authored);
+            assert_eq!(fs_err::read(&source).unwrap(), authored.as_bytes());
             let meta: serde_json::Value =
                 serde_json::from_slice(&fs_err::read(&metadata).unwrap()).unwrap();
             assert!(meta["properties"].get("RunContext").is_none());
-            assert_eq!(meta["properties"]["Source"], "return 42");
+            assert_eq!(meta["properties"]["Source"], override_source);
             assert_eq!(meta["attributes"]["Retained"], true);
             build();
             let built = rbx_binary::from_reader(fs_err::File::open(&input).unwrap()).unwrap();
@@ -3689,13 +3719,191 @@ fn script_context_cleanup_preserves_metadata_source_overrides() {
                 .unwrap();
             assert_eq!(
                 script.properties[&ustr("Source")],
-                Variant::String("return 42".into())
+                Variant::String(emitted_override.clone())
             );
             let files = read_files(&src);
             if let Some(previous) = previous.replace(files.clone()) {
                 assert_eq!(files, previous);
             }
         }
+    }
+}
+
+#[test]
+fn script_context_cleanup_preserves_crlf_source_without_override() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("default.project.json");
+    let src = temp.path().join("src");
+    fs_err::create_dir_all(&src).unwrap();
+    fs_err::write(
+        &project,
+        r#"{"name":"ContextCleanup","tree":{"$className":"Folder","src":{"$path":"src"}}}"#,
+    )
+    .unwrap();
+    let source = src.join("Boot.server.luau");
+    let metadata = src.join("Boot.meta.json");
+    let authored: &[u8] = b"local Value = 7\r\nreturn Value\r\n";
+    fs_err::write(&source, authored).unwrap();
+    fs_err::write(&metadata, r#"{"properties":{"RunContext":"Server"}}"#).unwrap();
+    let input = temp.path().join("input.rbxm");
+    native_property_cli("build", &project, "--output", &input);
+
+    let mut previous = None;
+    for _ in 0..2 {
+        native_property_cli("syncback", &project, "--input", &input);
+        assert!(!metadata.exists(), "Redundant metadata must be removed.");
+        assert_eq!(fs_err::read(&source).unwrap(), authored);
+        let files = read_files(&src);
+        if let Some(previous) = previous.replace(files.clone()) {
+            assert_eq!(files, previous);
+        }
+    }
+}
+
+#[test]
+fn script_context_cleanup_preserves_ignored_source() {
+    for (directory, sidecar) in [
+        (false, "{}"),
+        (true, r#"{"properties":{"RunContext":"Server"}}"#),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("default.project.json");
+        let src = temp.path().join("src");
+        fs_err::create_dir_all(&src).unwrap();
+        fs_err::write(
+            &project,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "name": "IgnoredSourceCleanup",
+                "syncbackRules": { "ignoreProperties": { "LuaSourceContainer": ["Source"] } },
+                "tree": { "$className": "Folder", "src": { "$path": "src" } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (source, metadata) = if directory {
+            let folder = src.join("Boot");
+            fs_err::create_dir_all(&folder).unwrap();
+            (
+                folder.join("init.server.luau"),
+                folder.join("init.meta.json"),
+            )
+        } else {
+            (src.join("Boot.server.luau"), src.join("Boot.meta.json"))
+        };
+        let authored: &[u8] = b"local IgnoredValue = 17\r\nreturn IgnoredValue\r\n";
+        fs_err::write(&source, authored).unwrap();
+        fs_err::write(&metadata, sidecar).unwrap();
+        let input = temp.path().join("input.rbxm");
+        native_property_cli("build", &project, "--output", &input);
+        let mut captured = rbx_binary::from_reader(fs_err::File::open(&input).unwrap()).unwrap();
+        let script = captured
+            .descendants()
+            .find(|instance| instance.name == "Boot")
+            .unwrap()
+            .referent();
+        captured
+            .get_by_ref_mut(script)
+            .unwrap()
+            .properties
+            .insert(ustr("Source"), Variant::String("return 999\n".into()));
+        rbx_binary::to_writer(
+            fs_err::File::create(&input).unwrap(),
+            &captured,
+            captured.root().children(),
+        )
+        .unwrap();
+
+        let mut previous = None;
+        for _ in 0..2 {
+            native_property_cli("syncback", &project, "--input", &input);
+            assert!(!metadata.exists(), "Redundant metadata must be removed.");
+            assert_eq!(fs_err::read(&source).unwrap(), authored);
+            let files = read_files(&src);
+            if let Some(previous) = previous.replace(files.clone()) {
+                assert_eq!(files, previous);
+            }
+        }
+    }
+}
+
+#[test]
+fn project_script_source_is_not_rejected_or_replaced_with_project_json() {
+    for ignore_source in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("default.project.json");
+        let src = temp.path().join("src");
+        fs_err::create_dir_all(&src).unwrap();
+        let source = src.join("Boot.server.luau");
+        let metadata = src.join("Boot.meta.json");
+        let authored = b"return 7\r\n";
+        fs_err::write(&source, authored).unwrap();
+        fs_err::write(
+            &metadata,
+            r#"{"properties":{"RunContext":"Server","Source":"return 42"}}"#,
+        )
+        .unwrap();
+        let mut config = serde_json::json!({
+            "name": "ProjectSource",
+            "tree": {
+                "$className": "Folder",
+                "Boot": { "$path": "src/Boot.server.luau", "$properties": { "Source": "return 64" } }
+            }
+        });
+        if ignore_source {
+            config["syncbackRules"] = serde_json::json!({
+                "ignoreProperties": { "LuaSourceContainer": ["Source"] }
+            });
+        }
+        fs_err::write(&project, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let before_project = fs_err::read(&project).unwrap();
+        let before_metadata = fs_err::read(&metadata).unwrap();
+        let input = temp.path().join("input.rbxm");
+        native_property_cli("build", &project, "--output", &input);
+        let mut captured = rbx_binary::from_reader(fs_err::File::open(&input).unwrap()).unwrap();
+        let script = captured
+            .descendants()
+            .find(|instance| instance.name == "Boot")
+            .unwrap()
+            .referent();
+        captured
+            .get_by_ref_mut(script)
+            .unwrap()
+            .properties
+            .insert(ustr("Disabled"), Variant::Bool(true));
+        rbx_binary::to_writer(
+            fs_err::File::create(&input).unwrap(),
+            &captured,
+            captured.root().children(),
+        )
+        .unwrap();
+        let output = Command::new(ROJO_PATH)
+            .arg("syncback")
+            .arg(&project)
+            .arg("--input")
+            .arg(&input)
+            .arg("--non-interactive")
+            .output()
+            .unwrap();
+        if ignore_source {
+            assert_eq!(fs_err::read(&source).unwrap(), authored);
+            if !output.status.success() {
+                assert_eq!(fs_err::read(&project).unwrap(), before_project);
+                assert_eq!(fs_err::read(&metadata).unwrap(), before_metadata);
+                continue;
+            }
+        }
+        assert!(output.status.success(), "{output:?}");
+        native_property_cli("build", &project, "--output", &input);
+        let built = rbx_binary::from_reader(fs_err::File::open(&input).unwrap()).unwrap();
+        let script = built
+            .descendants()
+            .find(|instance| instance.name == "Boot")
+            .unwrap();
+        assert_ne!(
+            fs_err::read(&source).unwrap(),
+            fs_err::read(&project).unwrap()
+        );
+        assert_eq!(script.properties[&ustr("Disabled")], Variant::Bool(true));
     }
 }
 
