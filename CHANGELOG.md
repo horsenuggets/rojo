@@ -31,6 +31,9 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Preserved outgoing references to unchanged objects when binary fallback replaces an
+  instance, alongside incoming references to the replacement.
+
 ## `7.7.1-horse.2.19`
 
 * Allowed live Studio moves and renames beside same-named siblings, allocating numbered
