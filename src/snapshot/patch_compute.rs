@@ -15,9 +15,66 @@ use super::{
     InstanceSnapshot, InstanceWithMeta, RojoTree,
 };
 
+/// Filesystem publication carries native observations separately from semantic edits.
+/// Preparing this value never mutates the live tree, including for native-only reads.
+#[derive(Default)]
+pub(crate) struct PreparedPatchSet {
+    pub(crate) patch: PatchSet,
+    native_refreshes: Vec<(Ref, Option<memofs::FileIdentity>)>,
+}
+
+impl From<PatchSet> for PreparedPatchSet {
+    fn from(patch: PatchSet) -> Self {
+        Self {
+            patch,
+            ..Self::default()
+        }
+    }
+}
+
+impl PreparedPatchSet {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.patch == PatchSet::new() && self.native_refreshes.is_empty()
+    }
+
+    pub(crate) fn with_native_observation(
+        mut self,
+        tree: &RojoTree,
+        id: Ref,
+        identity: Option<memofs::FileIdentity>,
+    ) -> Self {
+        if tree.source_identity(id) != identity {
+            self.native_refreshes.push((id, identity));
+        }
+        self
+    }
+
+    pub(crate) fn apply_with<R>(
+        self,
+        tree: &mut RojoTree,
+        apply: impl FnOnce(&mut RojoTree, PatchSet) -> R,
+    ) -> R {
+        let result = apply(tree, self.patch);
+        for (id, identity) in self.native_refreshes {
+            tree.set_source_identity(id, identity);
+        }
+        result
+    }
+}
+
+pub(crate) fn prepare_patch_set(
+    snapshot: Option<InstanceSnapshot>,
+    tree: &RojoTree,
+    id: Ref,
+    shallow: bool,
+    exact_values: bool,
+) -> PreparedPatchSet {
+    compute_patch_set_with(snapshot, tree, id, shallow, exact_values, true)
+}
+
 #[profiling::function]
 pub fn compute_patch_set(snapshot: Option<InstanceSnapshot>, tree: &RojoTree, id: Ref) -> PatchSet {
-    compute_patch_set_with(snapshot, tree, id, false, false)
+    compute_patch_set_with(snapshot, tree, id, false, false, false).patch
 }
 
 /// Like [`compute_patch_set`], for a snapshot from `snapshot_shallow_from_vfs`.
@@ -28,7 +85,7 @@ pub fn compute_shallow_patch_set(
     tree: &RojoTree,
     id: Ref,
 ) -> PatchSet {
-    compute_patch_set_with(snapshot, tree, id, true, false)
+    compute_patch_set_with(snapshot, tree, id, true, false, false).patch
 }
 
 /// Reconciles a saved owner exactly so approximate float equality cannot hide
@@ -38,7 +95,7 @@ pub(crate) fn compute_saved_patch_set(
     tree: &RojoTree,
     id: Ref,
 ) -> PatchSet {
-    compute_patch_set_with(snapshot, tree, id, true, true)
+    compute_patch_set_with(snapshot, tree, id, true, true, false).patch
 }
 
 fn compute_patch_set_with(
@@ -47,13 +104,16 @@ fn compute_patch_set_with(
     id: Ref,
     keep_sourced_children: bool,
     exact_values: bool,
-) -> PatchSet {
+    capture_native: bool,
+) -> PreparedPatchSet {
     let mut patch_set = PatchSet::new();
+    let mut native_refreshes = Vec::new();
 
     if let Some(snapshot) = snapshot {
         let mut context = ComputePatchContext {
             exact_values,
             keep_sourced_children,
+            native_refreshes: capture_native.then_some(&mut native_refreshes),
             ..Default::default()
         };
 
@@ -68,11 +128,15 @@ fn compute_patch_set_with(
         patch_set.removed_instances.push(id);
     }
 
-    patch_set
+    PreparedPatchSet {
+        patch: patch_set,
+        native_refreshes,
+    }
 }
 
 #[derive(Default)]
-struct ComputePatchContext {
+struct ComputePatchContext<'a> {
+    native_refreshes: Option<&'a mut Vec<(Ref, Option<memofs::FileIdentity>)>>,
     snapshot_id_to_instance_id: HashMap<Ref, Ref>,
     keep_sourced_children: bool,
     exact_values: bool,
@@ -150,6 +214,12 @@ fn compute_patch_set_internal(
     let instance = tree
         .get_instance(id)
         .expect("Instance did not exist in tree");
+
+    if let Some(refreshes) = &mut context.native_refreshes {
+        if tree.source_identity(id) != snapshot.source_identity {
+            refreshes.push((id, snapshot.source_identity));
+        }
+    }
 
     compute_property_patches(
         &mut snapshot,
@@ -470,6 +540,61 @@ mod test {
 
     use crate::snapshot::apply_patch_set;
 
+    #[test]
+    fn native_proof_is_not_snapshot_or_patch_semantics() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let vfs = memofs::Vfs::new(memofs::StdBackend::new().unwrap());
+        let identity = vfs.file_identity(file.path()).unwrap().unwrap();
+        let mut observed = InstanceSnapshot::new()
+            .name("Module")
+            .class_name("ModuleScript");
+        observed.source_identity = Some(identity);
+        let mut tree = RojoTree::new(observed.clone());
+        let id = tree.get_root_id();
+        let mut semantic = observed.clone();
+        semantic.source_identity = None;
+        assert_eq!(observed, semantic);
+        assert_eq!(
+            serde_json::to_value(&observed).unwrap(),
+            serde_json::to_value(&semantic).unwrap()
+        );
+        for compute in [
+            compute_patch_set,
+            compute_shallow_patch_set,
+            compute_saved_patch_set,
+        ] {
+            assert_eq!(compute(Some(semantic.clone()), &tree, id), PatchSet::new());
+        }
+        let addition = |instance| PatchSet {
+            added_instances: vec![PatchAdd {
+                parent_id: id,
+                instance,
+            }],
+            ..PatchSet::new()
+        };
+        assert_eq!(addition(observed), addition(semantic.clone()));
+        let prepared = prepare_patch_set(Some(semantic.clone()), &tree, id, false, false);
+        assert_eq!(prepared.patch, PatchSet::new());
+        assert!(!prepared.is_empty());
+        let mut candidate = tree.clone_for_mapping();
+        assert!(prepared
+            .apply_with(&mut candidate, apply_patch_set)
+            .is_empty());
+        assert_eq!(candidate.source_identity(id), None);
+        assert_eq!(tree.source_identity(id), Some(identity));
+        assert_eq!(tree.source_identity_owners(&identity), &[id]);
+        semantic
+            .properties
+            .insert(ustr("Source"), Variant::String("return 2\n".into()));
+        let prepared = prepare_patch_set(Some(semantic), &tree, id, true, false);
+        assert_eq!(prepared.patch.updated_instances.len(), 1);
+        assert!(prepared.patch.updated_instances[0]
+            .changed_metadata
+            .is_none());
+        prepared.apply_with(&mut tree, apply_patch_set);
+        assert!(tree.source_identity_owners(&identity).is_empty());
+    }
+
     #[cfg(windows)]
     #[test]
     fn namespace_only_metadata_changes_do_not_publish_filesystem_edits() {
@@ -719,6 +844,7 @@ mod test {
             properties: UstrMap::from_iter([(ustr("Self"), Variant::Ref(snapshot_id))]),
 
             metadata: Default::default(),
+            source_identity: None,
             name: Cow::Borrowed("foo"),
             class_name: ustr("foo"),
             children: Vec::new(),
@@ -794,12 +920,14 @@ mod test {
 
                 snapshot_id: Ref::none(),
                 metadata: Default::default(),
+                source_identity: None,
                 name: Cow::Borrowed("child"),
                 class_name: ustr("child"),
                 children: Vec::new(),
             }],
 
             metadata: Default::default(),
+            source_identity: None,
             properties: UstrMap::new(),
             name: Cow::Borrowed("foo"),
             class_name: ustr("foo"),
@@ -813,6 +941,7 @@ mod test {
                 instance: InstanceSnapshot {
                     snapshot_id: Ref::none(),
                     metadata: Default::default(),
+                    source_identity: None,
                     properties: UstrMap::from_iter([(ustr("Self"), Variant::Ref(root_id))]),
                     name: Cow::Borrowed("child"),
                     class_name: ustr("child"),

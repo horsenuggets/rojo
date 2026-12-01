@@ -1401,7 +1401,9 @@ fn filesystem_move_into_new_parent_ancestry_keeps_identity_and_siblings() {
                     .values()
                     .any(|instance| instance.name == "Sibling" && instance.parent == moved.parent)
         }),
-        "A same-burst move into new parent ancestry lost identity or sibling content"
+        "A same-burst move into new parent ancestry lost identity or sibling content. \
+         Expected module {module:?}. Final tree {:#?}",
+        session.get_api_read(info.root_instance_id).unwrap()
     );
     fs::write(destination.join("Module.luau"), "return 3\n").unwrap();
     assert!(
