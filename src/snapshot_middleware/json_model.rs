@@ -254,6 +254,7 @@ impl JsonModel {
 
         Ok(InstanceSnapshot {
             snapshot_id: Ref::none(),
+            source_identity: None,
             metadata: Default::default(),
             name: Cow::Owned(name),
             class_name,

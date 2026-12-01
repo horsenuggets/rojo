@@ -559,6 +559,7 @@ mod test {
 
         let snapshot = InstanceSnapshot {
             snapshot_id: Ref::none(),
+            source_identity: None,
             metadata: Default::default(),
             name: Cow::Borrowed("Foo"),
             class_name: ustr("Bar"),

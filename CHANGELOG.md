@@ -31,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Preserved moved instance identities when a held directory creation event snapshots the
+  destination before its rename arrives, using unique native ownership in the served tree.
 * Destroyed allocated Studio addition clones when pruning fails, retaining warnings and
   leaving their originals untracked.
 * Reconnected legacy marked live-edit places when the same project returns with a new
