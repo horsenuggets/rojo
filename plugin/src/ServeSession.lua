@@ -203,6 +203,10 @@ local validateServeOptions = t.strictInterface({
 	-- conflicts in favor of the filesystem without changing the user's setting.
 	twoWaySyncAuthority = t.optional(t.string),
 	liveEditMarker = t.optional(t.table),
+	expectedServerIdentity = t.optional(t.strictInterface({
+		projectName = t.string,
+		sessionId = t.optional(t.string),
+	})),
 })
 
 function ServeSession.new(options)
@@ -309,6 +313,7 @@ function ServeSession.new(options)
 		__configuredTwoWaySync = options.twoWaySync,
 		__twoWaySyncAuthority = options.twoWaySyncAuthority,
 		__liveEditMarker = options.liveEditMarker,
+		__expectedServerIdentity = options.expectedServerIdentity,
 		__reconciler = reconciler,
 		__instanceMap = instanceMap,
 		__changeBatcher = changeBatcher,
@@ -2275,6 +2280,16 @@ function ServeSession:start()
 		:andThen(function(serverInfo)
 			if not isCurrent() then
 				return Promise.reject(ServeSession.SYNC_CANCELLED)
+			end
+			local expected = self.__expectedServerIdentity
+			if
+				expected ~= nil
+				and (
+					serverInfo.projectName ~= expected.projectName
+					or (expected.sessionId ~= nil and serverInfo.sessionId ~= expected.sessionId)
+				)
+			then
+				return Promise.reject("The live edit recovery server changed project or session identity.")
 			end
 			self:__negotiateDirection(serverInfo)
 			if not isCurrent() then
