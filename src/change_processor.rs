@@ -4245,7 +4245,10 @@ impl JobThreadContext {
     ) -> anyhow::Result<RelocationOutcome> {
         use crate::syncback::{
             promotion::plan_promotion,
-            relocation::{cache_directory, execute_promotion, execute_relocation, plan_relocation},
+            relocation::{
+                cache_directory, execute_promotion, execute_relocation,
+                execute_transformed_relocation, plan_relocation,
+            },
             relocation_transaction::{Promotion, Relocation},
         };
         use anyhow::{ensure, Context as _};
@@ -4529,22 +4532,92 @@ impl JobThreadContext {
                 );
             }
         }
-        let plan = plan_relocation(
+        let requested_name = update.changed_name.as_deref().unwrap_or(instance.name());
+        let mut plan = plan_relocation(
             &source,
             middleware,
             instance.name(),
-            update.changed_name.as_deref().unwrap_or(instance.name()),
+            requested_name,
             &destination_directory,
         )?;
-        ensure!(
-            destination_parent
-                .children()
-                .iter()
-                .all(|&child| child == id
-                    || tree.get_instance(child).unwrap().name()
-                        != update.changed_name.as_deref().unwrap_or(instance.name())),
-            "The destination already contains an instance with this name"
-        );
+        let mut existing = HashSet::new();
+        if promotion.is_none() {
+            for entry in self.vfs.read_dir(&destination_directory)? {
+                let entry = entry?;
+                if entry.path() != source
+                    && !plan
+                        .sidecars
+                        .iter()
+                        .any(|(source, _)| entry.path() == source)
+                {
+                    existing.insert(
+                        entry
+                            .path()
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .to_lowercase(),
+                    );
+                }
+            }
+        }
+        let duplicate_name = destination_parent.children().iter().any(|&child| {
+            child != id
+                && tree.get_instance(child).unwrap().name().to_lowercase()
+                    == requested_name.to_lowercase()
+        });
+        let file_stem = plan.sidecars.first().map(|(_, sidecar)| {
+            sidecar
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_suffix(".meta.json")
+                .unwrap()
+        });
+        let suffix = file_stem.map(|stem| {
+            plan.destination
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix(stem)
+                .unwrap()
+        });
+        let occupied = std::iter::once(&plan.destination)
+            .chain(plan.sidecars.iter().map(|(_, destination)| destination))
+            .any(|path| {
+                existing.contains(&path.file_name().unwrap().to_string_lossy().to_lowercase())
+            })
+            || file_stem.is_some_and(|stem| {
+                crate::syncback::occupied_metadata_stems(&existing)
+                    .contains(stem.to_lowercase().as_str())
+            });
+        let numbered_destination = duplicate_name || occupied;
+        if numbered_destination {
+            let child =
+                WeakDom::new(InstanceBuilder::new(instance.class_name()).with_name(requested_name));
+            let required_number = crate::syncback::next_child_number(
+                tree,
+                destination_parent,
+                requested_name,
+                Some(id),
+            )?;
+            let stem = crate::syncback::free_child_stem_with_suffix(
+                child.root(),
+                middleware,
+                &existing,
+                required_number,
+                suffix,
+            )?;
+            plan.destination =
+                destination_directory.join(format!("{stem}{}", suffix.unwrap_or("")));
+            for ((_, destination), extension) in
+                plan.sidecars.iter_mut().zip(["meta.json", "meta.jsonc"])
+            {
+                *destination = destination_directory.join(format!("{stem}.{extension}"));
+            }
+        }
         if !middleware.is_dir() {
             let rules = crate::snapshot_middleware::default_sync_rules();
             let source_rule = rules
@@ -4807,6 +4880,64 @@ impl JobThreadContext {
         for entry in &moves {
             materialize_expected_tree(&own_vfs, &entry.destination, &entry.expected)?;
         }
+        let transformed_outputs = if numbered_destination {
+            let metadata = if middleware.is_dir() {
+                plan.destination.join("init.meta.json")
+            } else {
+                plan.sidecars[0].1.clone()
+            };
+            let (metadata, _) =
+                crate::snapshot_middleware::metadata_write_path(&own_vfs, &metadata)?;
+            ensure!(
+                !crate::snapshot::is_path_ignored(
+                    &destination_context.path_ignore_rules,
+                    &metadata
+                ),
+                "The destination name metadata is ignored"
+            );
+            ensure!(
+                destination_context.has_default_sync_mapping(&metadata, false)?,
+                "The destination name metadata uses a custom source mapping"
+            );
+            let mut value = match own_vfs.read(&metadata).with_not_found()? {
+                Some(bytes) => crate::json::from_slice::<serde_json::Value>(&bytes)?,
+                None => serde_json::json!({}),
+            };
+            value
+                .as_object_mut()
+                .context("Name metadata must be an object")?
+                .insert("name".into(), requested_name.into());
+            let bytes = crate::json::to_vec_pretty(&value)?;
+            let mut targets = FsSnapshot::new();
+            targets.add_file(&metadata, bytes.clone());
+            validate_write_targets(&self.project(), &targets)?;
+            own_vfs.write(&metadata, bytes)?;
+            let paths = if promotion.is_some() {
+                vec![destination_directory.clone()]
+            } else {
+                std::iter::once(plan.destination.clone())
+                    .chain(
+                        plan.sidecars
+                            .iter()
+                            .map(|(_, destination)| destination.clone()),
+                    )
+                    .collect()
+            };
+            Some(
+                paths
+                    .into_iter()
+                    .filter_map(|path| {
+                        own_vfs
+                            .snapshot_tree(&path)
+                            .with_not_found()
+                            .transpose()
+                            .map(|snapshot| snapshot.map(|snapshot| (path, snapshot)))
+                    })
+                    .collect::<io::Result<Vec<_>>>()?,
+            )
+        } else {
+            None
+        };
         let own_destination = snapshot_from_vfs(&destination_context, &own_vfs, &plan.destination)?
             .context("The staged relocation source is not visible at the destination")?;
         let own_promoted = if promotion.is_some() {
@@ -4825,7 +4956,16 @@ impl JobThreadContext {
                 expected: entry.expected.clone(),
             })
             .collect();
-        if promotion.is_some() {
+        if let Some(outputs) = &transformed_outputs {
+            execute_transformed_relocation(
+                &self.vfs,
+                &journal,
+                moves,
+                absent_paths,
+                promotion.as_ref().map(|_| destination_directory.clone()),
+                outputs.clone(),
+            )?;
+        } else if promotion.is_some() {
             execute_promotion(
                 &self.vfs,
                 &journal,
@@ -4850,11 +4990,11 @@ impl JobThreadContext {
             });
         let destination = match destination {
             Ok(snapshot) => snapshot,
-            Err(error) if promotion.is_some() => {
-                // Do not reverse committed output as disjoint moves. It contains
-                // nested paths; preserve it for filesystem snapshot reconciliation.
+            Err(error) if promotion.is_some() || transformed_outputs.is_some() => {
+                // Committed output can contain nested paths or rewritten metadata.
+                // Original-byte reverse moves cannot safely undo those changes.
                 return Err(error.context(format!(
-                    "Committed promotion output requires attention at {}",
+                    "Committed relocation output requires attention at {}",
                     destination_directory.display()
                 )));
             }
@@ -14783,7 +14923,7 @@ mod tests {
 
     #[test]
     fn retained_children_escape_before_ancestor_deletion_and_block_it_on_failure() {
-        for collision in [false, true] {
+        for scenario in ["free", "collision", "ignored"] {
             let (job, root) = script_job(
                 vec![(
                     "src",
@@ -14799,13 +14939,24 @@ mod tests {
             );
             let old = find(&job, &["Old"]);
             let child = find(&job, &["Old", "Child"]);
-            if collision {
+            if scenario != "free" {
                 job.vfs.write("/project/src/Child.lua", "occupied").unwrap();
+            }
+            if scenario == "ignored" {
+                let mut tree = job.tree.lock().unwrap();
+                let mut metadata = tree.get_metadata(root).unwrap().clone();
+                metadata
+                    .context
+                    .add_path_ignore_rules([crate::snapshot::PathIgnoreRule {
+                        base_path: "/project".into(),
+                        glob: crate::glob::IgnorableGlob::new("src/Child.__2.*").unwrap(),
+                    }]);
+                tree.update_metadata(root, metadata);
             }
             let mut patch = parent_update(child, root);
             patch.removed_instances.push(old);
             let (accepted, conflicts, errors) = job.handle_tree_event(patch);
-            if collision {
+            if scenario == "ignored" {
                 assert!(!errors.is_empty());
                 assert!(accepted.removed_instances.is_empty());
                 assert!(!conflicts.added_instances.is_empty());
@@ -14822,12 +14973,21 @@ mod tests {
                 assert!(errors.is_empty(), "{errors:?}");
                 assert_eq!(accepted.removed_instances, vec![old]);
                 assert_eq!(conflicts, PatchSet::new());
-                assert_eq!(find(&job, &["Child"]), child);
+                let tree = job.tree.lock().unwrap();
+                let instance = tree.get_instance(child).unwrap();
+                assert_eq!(instance.name(), "Child");
+                assert_eq!(instance.parent(), root);
                 assert!(!job.vfs.exists("/project/src/Old").unwrap());
-                assert_eq!(
-                    read_text(&job.vfs, "/project/src/Child.lua").as_deref(),
-                    Some("return 1")
-                );
+                let path = if scenario == "free" {
+                    "/project/src/Child.lua"
+                } else {
+                    assert_eq!(
+                        read_text(&job.vfs, "/project/src/Child.lua").as_deref(),
+                        Some("occupied")
+                    );
+                    "/project/src/Child.__2.lua"
+                };
+                assert_eq!(read_text(&job.vfs, path).as_deref(), Some("return 1"));
             }
         }
     }
@@ -15378,6 +15538,28 @@ mod tests {
                 .snapshot_tree(Path::new("/project/src/Left/Actor"))
                 .unwrap();
             let result = job.handle_tree_event(parent_update(actor, right));
+            if guard == "collision" {
+                assert!(result.2.is_empty(), "{result:?}");
+                assert_eq!(
+                    job.tree
+                        .lock()
+                        .unwrap()
+                        .get_instance(actor)
+                        .unwrap()
+                        .parent(),
+                    right
+                );
+                assert_eq!(
+                    read_text(&job.vfs, "/project/src/Right/Actor.__2/Code.local.luau").as_deref(),
+                    Some("print(1)")
+                );
+                assert!(job
+                    .vfs
+                    .metadata("/project/src/Right/Actor")
+                    .unwrap()
+                    .is_dir());
+                continue;
+            }
             if guard == "disk-conflict" {
                 assert!(result.2.is_empty(), "{result:?}");
                 assert_ne!(result.1, PatchSet::new());
@@ -19261,6 +19443,71 @@ mod tests {
     }
 
     #[test]
+    fn relocation_duplicate_directory_preserves_names_contents_and_identity() {
+        let (job, _, _, right) = relocation_job();
+        job.vfs.create_dir_all("/project/src/Right/Folder").unwrap();
+        job.vfs
+            .write(
+                "/project/src/Right/Folder/Existing.luau",
+                "return 'existing'",
+            )
+            .unwrap();
+        job.handle_vfs_event(VfsEvent::Create("/project/src/Right/Folder".into()));
+        let existing = find(&job, &["Right", "Folder"]);
+        let folder = find(&job, &["Left", "Folder"]);
+        let child = find(&job, &["Left", "Folder", "Child"]);
+        let result = job.handle_tree_event(parent_update(folder, right));
+        assert!(result.2.is_empty(), "{result:?}");
+        assert_eq!(
+            read_text(&job.vfs, "/project/src/Right/Folder.__2/unmanaged.bin").unwrap(),
+            "private bytes"
+        );
+        assert_eq!(
+            read_text(&job.vfs, "/project/src/Right/Folder/Existing.luau").unwrap(),
+            "return 'existing'"
+        );
+        for event in [
+            VfsEvent::Remove("/project/src/Left/Folder".into()),
+            VfsEvent::Create("/project/src/Right/Folder.__2".into()),
+            VfsEvent::Write("/project/src/Right/Folder.__2/Child.luau".into()),
+        ] {
+            job.handle_vfs_event(event);
+        }
+        let tree = job.tree.lock().unwrap();
+        for id in [existing, folder] {
+            let instance = tree.get_instance(id).unwrap();
+            assert_eq!(instance.name(), "Folder");
+            assert_eq!(instance.parent(), right);
+        }
+        assert_eq!(tree.get_instance(child).unwrap().parent(), folder);
+        let snapshot = snapshot_from_vfs(
+            &tree.get_instance(folder).unwrap().metadata().context,
+            &job.vfs,
+            Path::new("/project/src/Right/Folder.__2"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(snapshot.name, "Folder");
+        drop(tree);
+        let result = job.handle_tree_event(property_update(
+            child,
+            "Source",
+            Variant::String("return 'edited after move'".into()),
+        ));
+        assert!(result.2.is_empty(), "{result:?}");
+        assert_eq!(
+            read_text(&job.vfs, "/project/src/Right/Folder.__2/Child.luau").as_deref(),
+            Some("return 'edited after move'")
+        );
+        job.vfs.remove_dir_all("/project/src/Right/Folder").unwrap();
+        job.handle_vfs_event(VfsEvent::Write("/project/src/Right".into()));
+        let tree = job.tree.lock().unwrap();
+        assert!(tree.get_instance(existing).is_none());
+        assert_eq!(tree.get_instance(folder).unwrap().parent(), right);
+        assert_eq!(tree.get_instance(child).unwrap().parent(), folder);
+    }
+
+    #[test]
     fn relocation_rename_clears_a_metadata_name_override_before_accepting_name() {
         let (job, id) = script_job(
             vec![
@@ -19297,8 +19544,160 @@ mod tests {
     }
 
     #[test]
-    fn relocation_rejects_collisions_without_discarding_property_edits() {
-        let (job, _, left, right) = relocation_job();
+    fn relocation_duplicate_script_uses_sparse_ordinals_and_preserves_legacy_suffix() {
+        let (job, _, _, right) = relocation_job();
+        for (name, contents) in [
+            ("Code.luau", "return 'existing'"),
+            ("Code.__7.luau", "return 'seventh'"),
+            ("Code.__7.meta.json", r#"{"name":"Code"}"#),
+            ("Code.__8.meta.json", "{}"),
+            ("Code.__9.server.lua", "print('occupied')"),
+            ("Code.__10.client.luau", "print('separate middleware')"),
+            ("Code.__100.luau", "return 'natural name'"),
+        ] {
+            let path = Path::new("/project/src/Right").join(name);
+            job.vfs.write(&path, contents).unwrap();
+        }
+        job.handle_vfs_event(VfsEvent::Write("/project/src/Right".into()));
+        let id = find(&job, &["Left", "Code"]);
+        let existing = find(&job, &["Right", "Code"]);
+        let different_middleware = find(&job, &["Right", "Code.__10"]);
+        let mut update = parent_update(id, right);
+        update.updated_instances[0].changed_properties.insert(
+            ustr("Source"),
+            Some(Variant::String("print('saved')".into())),
+        );
+        let result = job.handle_tree_event(update);
+        assert!(result.2.is_empty(), "{result:?}");
+        assert_eq!(
+            read_text(&job.vfs, "/project/src/Right/Code.__11.server.lua").unwrap(),
+            "print('saved')"
+        );
+        assert!(read_text(&job.vfs, "/project/src/Right/Code.__11.server.luau").is_none());
+        assert_eq!(
+            read_text(&job.vfs, "/project/src/Right/Code.__8.meta.json").unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            read_text(&job.vfs, "/project/src/Right/Code.__9.server.lua").unwrap(),
+            "print('occupied')"
+        );
+        let tree = job.tree.lock().unwrap();
+        for id in [id, existing] {
+            let instance = tree.get_instance(id).unwrap();
+            assert_eq!(instance.name(), "Code");
+            assert_eq!(instance.parent(), right);
+        }
+        let instance = tree.get_instance(id).unwrap();
+        assert_eq!(
+            instance.properties().get(&ustr("Disabled")),
+            Some(&Variant::Bool(true))
+        );
+        let disk = snapshot_from_vfs(
+            &instance.metadata().context,
+            &job.vfs,
+            Path::new("/project/src/Right/Code.__11.server.lua"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(disk.name, "Code");
+        assert_eq!(disk.class_name, "Script");
+        drop(tree);
+        job.handle_vfs_event(VfsEvent::Write("/project/src/Right".into()));
+        assert_eq!(find(&job, &["Right", "Code.__10"]), different_middleware);
+    }
+
+    #[test]
+    fn relocation_reserves_unobserved_siblings_across_script_kinds_and_extensions() {
+        for filename in ["Code.client.luau", "Code.server.luau"] {
+            let (job, _, _, right) = relocation_job();
+            let id = find(&job, &["Left", "Code"]);
+            let path = Path::new("/project/src/Right").join(filename);
+            job.vfs.write(&path, "print('existing')").unwrap();
+            // Its watcher event has not arrived, so only the directory listing sees it.
+            let result = job.handle_tree_event(parent_update(id, right));
+            assert!(result.2.is_empty(), "{result:?}");
+            assert_eq!(
+                read_text(&job.vfs, "/project/src/Right/Code.__2.server.lua").as_deref(),
+                Some("print('original')")
+            );
+            let tree = job.tree.lock().unwrap();
+            let snapshot = snapshot_from_vfs(
+                &tree.get_instance(right).unwrap().metadata().context,
+                &job.vfs,
+                &path,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(snapshot.name, "Code");
+            assert_ne!(
+                snapshot.properties.get(&ustr("Disabled")),
+                Some(&Variant::Bool(true))
+            );
+            drop(tree);
+            job.handle_vfs_event(VfsEvent::Write("/project/src/Right".into()));
+            let tree = job.tree.lock().unwrap();
+            let moved = tree.get_instance(id).unwrap();
+            assert_eq!(moved.name(), "Code");
+            assert_eq!(moved.parent(), right);
+            assert_eq!(
+                moved.properties().get(&ustr("Source")),
+                Some(&Variant::String("print('original')".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn relocation_duplicate_rename_preserves_same_class_identity_after_parent_refresh() {
+        let (job, root) = script_job(
+            vec![(
+                "src",
+                VfsSnapshot::dir([
+                    ("A.luau", VfsSnapshot::file("return 'a'")),
+                    ("B.luau", VfsSnapshot::file("return 'b'")),
+                ]),
+            )],
+            "/project/src",
+        );
+        let id = find(&job, &["A"]);
+        let sibling = find(&job, &["B"]);
+        let result = job.handle_tree_event(rename_update(id, "B"));
+        assert!(result.2.is_empty(), "{result:?}");
+        assert_eq!(
+            read_text(&job.vfs, "/project/src/B.__2.luau").as_deref(),
+            Some("return 'a'")
+        );
+        job.handle_vfs_event(VfsEvent::Write("/project/src".into()));
+        for (id, source, path) in [
+            (id, "return 'a'", "/project/src/B.__2.luau"),
+            (sibling, "return 'b'", "/project/src/B.luau"),
+        ] {
+            let tree = job.tree.lock().unwrap();
+            let instance = tree.get_instance(id).unwrap();
+            assert_eq!(instance.name(), "B");
+            assert_eq!(instance.parent(), root);
+            assert_eq!(
+                instance.properties().get(&ustr("Source")),
+                Some(&Variant::String(source.into()))
+            );
+            assert!(
+                matches!(&instance.metadata().instigating_source, Some(InstigatingSource::Path(source)) if source == Path::new(path))
+            );
+            drop(tree);
+            let edited = format!("{source} -- edited");
+            let result = job.handle_tree_event(property_update(
+                id,
+                "Source",
+                Variant::String(edited.clone()),
+            ));
+            assert!(result.2.is_empty(), "{result:?}");
+            assert_eq!(read_text(&job.vfs, path).as_deref(), Some(edited.as_str()));
+        }
+    }
+
+    #[test]
+    fn relocation_avoids_sidecar_collisions_without_discarding_property_edits() {
+        let (job, _, _, right) = relocation_job();
         let id = find(&job, &["Left", "Code"]);
         job.vfs
             .write("/project/src/Right/Code.meta.json", "{}")
@@ -19309,7 +19708,7 @@ mod tests {
             Some(Variant::String("print('saved')".into())),
         );
         let result = job.handle_tree_event(update);
-        assert!(!result.2.is_empty());
+        assert!(result.2.is_empty(), "{result:?}");
         assert!(result
             .0
             .updated_instances
@@ -19317,14 +19716,14 @@ mod tests {
             .any(|update| update.changed_properties.contains_key(&ustr("Source"))));
         assert_eq!(
             job.tree.lock().unwrap().get_instance(id).unwrap().parent(),
-            left
+            right
         );
         assert_eq!(
             read_text(&job.vfs, "/project/src/Right/Code.meta.json").unwrap(),
             "{}"
         );
         assert_eq!(
-            read_text(&job.vfs, "/project/src/Left/Code.server.lua").unwrap(),
+            read_text(&job.vfs, "/project/src/Right/Code.__2.server.lua").unwrap(),
             "print('saved')"
         );
     }

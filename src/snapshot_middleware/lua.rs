@@ -1,13 +1,14 @@
 use std::{path::Path, str};
 
 use anyhow::Context as _;
-use memofs::{DirEntry, Vfs};
+use memofs::{DirEntry, IoResultExt as _, Vfs};
 use rbx_dom_weak::{
     types::{Enum, Variant},
     ustr, HashMapExt as _, UstrMap,
 };
 
 use crate::{
+    resolution::UnresolvedValue,
     snapshot::{InstanceContext, InstanceMetadata, InstanceSnapshot},
     syncback::{FsSnapshot, SyncbackReturn, SyncbackSnapshot},
 };
@@ -58,12 +59,10 @@ fn script_class(
     }
 }
 
-/// The `RunContext` a script middleware's file name already implies. A sidecar
-/// repeating it would be redundant, such as `RunContext: Server` beside `.server.luau`.
-fn implied_run_context(middleware: super::Middleware, emit_legacy_scripts: bool) -> Option<u32> {
+fn script_type(middleware: super::Middleware) -> Option<ScriptType> {
     use super::Middleware;
     // Mirrors the script types each middleware snapshots with.
-    let script_type = match middleware {
+    Some(match middleware {
         Middleware::ServerScript => ScriptType::Server,
         Middleware::ClientScript => ScriptType::Client,
         Middleware::PluginScript | Middleware::PluginScriptDir => ScriptType::Plugin,
@@ -76,9 +75,18 @@ fn implied_run_context(middleware: super::Middleware, emit_legacy_scripts: bool)
         Middleware::RunContextClientScript | Middleware::ClientScriptDir => {
             ScriptType::RunContextClient
         }
+        Middleware::LegacyClientScript | Middleware::LegacyClientScriptDir => {
+            ScriptType::LegacyClient
+        }
+        Middleware::ModuleScript | Middleware::ModuleScriptDir => ScriptType::Module,
         _ => return None,
-    };
-    script_class(&script_type, emit_legacy_scripts).1
+    })
+}
+
+/// The `RunContext` a script middleware's file name already implies. A sidecar
+/// repeating it would be redundant, such as `RunContext: Server` beside `.server.luau`.
+fn implied_run_context(middleware: super::Middleware, emit_legacy_scripts: bool) -> Option<u32> {
+    script_class(&script_type(middleware)?, emit_legacy_scripts).1
 }
 
 /// Whether the destination file name already declares the instance's `RunContext`,
@@ -95,6 +103,41 @@ fn run_context_is_implied(snapshot: &SyncbackSnapshot) -> bool {
         snapshot.new_inst().properties.get(&ustr("RunContext"))
             == Some(&Variant::Enum(Enum::from_u32(value)))
     })
+}
+
+/// Equivalent instance trees can still contain an obsolete context override.
+/// Revisit those scripts so a full export can remove redundant sidecars too.
+pub(crate) fn needs_script_metadata_cleanup(
+    vfs: &Vfs,
+    old: crate::snapshot::InstanceWithMeta,
+    middleware: super::Middleware,
+) -> anyhow::Result<bool> {
+    let context_is_implied = implied_run_context(
+        middleware,
+        old.metadata().context.emit_legacy_scripts,
+    )
+    .is_some_and(|context| {
+        old.properties().get(&ustr("RunContext")) == Some(&Variant::Enum(Enum::from_u32(context)))
+    });
+    for path in &old.metadata().relevant_paths {
+        if !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".meta.json") || name.ends_with(".meta.jsonc"))
+        {
+            continue;
+        }
+        let Some(contents) = vfs.read(path).with_not_found()? else {
+            continue;
+        };
+        let metadata: serde_json::Value = crate::json::from_slice(&contents)?;
+        if metadata.as_object().is_some_and(|fields| fields.is_empty())
+            || (context_is_implied && metadata["properties"].get("RunContext").is_some())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Core routine for turning Lua files into snapshots.
@@ -297,28 +340,112 @@ pub(super) fn track_init_file(snapshot: &mut InstanceSnapshot, init_path: &Path)
     }
 }
 
+/// Full exports can remove empty sidecars because script suffixes declare their
+/// class and context. Scoped writes must clear overrides without removing paths,
+/// which requires the full export's transactional persistence.
+fn write_script_metadata<T: serde::Serialize>(
+    snapshot: &SyncbackSnapshot,
+    output: &mut FsSnapshot,
+    path: &Path,
+    metadata: &T,
+    empty: bool,
+) -> anyhow::Result<()> {
+    if empty && !snapshot.is_scoped() {
+        let (path, exists) = super::meta_file::metadata_write_path(snapshot.vfs(), path)?;
+        if exists {
+            // A newly created script can share its sidecar stem with another source.
+            // Only the sole tracked owner may remove that sidecar.
+            anyhow::ensure!(
+                snapshot.exclusively_owns_path(&path),
+                crate::syncback::OwnershipConflict(format!(
+                    "Another source owns the same destination {}",
+                    path.display()
+                ))
+            );
+            output.remove_file(path);
+        }
+        Ok(())
+    } else {
+        super::meta_file::write_metadata(snapshot.vfs(), output, path, metadata, empty)
+    }
+}
+
+/// Metadata-only cleanup keeps unchanged files byte-for-byte, even when Source
+/// is ignored or supplied by metadata whose imports have been lowered.
+fn script_source(
+    snapshot: &SyncbackSnapshot,
+    destination: &Path,
+    metadata_path: &Path,
+) -> anyhow::Result<(Option<Vec<u8>>, Option<UnresolvedValue>)> {
+    let new_inst = snapshot.new_inst();
+    let source_value = new_inst.properties.get(&ustr("Source"));
+    let unchanged = snapshot.old_inst().filter(|old| {
+        !snapshot.is_scoped()
+            && matches!(
+                old.metadata().instigating_source,
+                Some(crate::snapshot::InstigatingSource::Path(_))
+            )
+            && old.metadata().middleware.and_then(script_type).is_some()
+            && old.properties().get(&ustr("Source")) == source_value
+    });
+    if let Some(old) = unchanged {
+        if let Some(old_source) = crate::syncback::source_file(&old) {
+            let source_override =
+                super::meta_file::existing_source_override(snapshot.vfs(), metadata_path);
+            if let (Some(value), Some(source_override)) = (source_value, source_override.as_ref()) {
+                let authored = source_override.clone().resolve(&new_inst.class, "Source")?;
+                let matches_transform =
+                    match (&authored, value, old.metadata().source_transform.as_ref()) {
+                        (Variant::String(authored), Variant::String(emitted), Some(transform)) => {
+                            authored == &transform.original && emitted == &transform.emitted
+                        }
+                        _ => false,
+                    };
+                anyhow::ensure!(
+                    authored == *value || matches_transform,
+                    "Metadata Source override does not match its captured source"
+                );
+            }
+            if old_source.as_path() == destination {
+                return Ok((None, source_override));
+            }
+            if source_override.is_some() || source_value.is_none() {
+                return Ok((
+                    Some(snapshot.vfs().read(&old_source)?.to_vec()),
+                    source_override,
+                ));
+            }
+        }
+    }
+    let Some(Variant::String(source)) = source_value else {
+        anyhow::bail!("Scripts must have a `Source` property that is a String")
+    };
+    let contents = match snapshot
+        .old_inst()
+        .and_then(|old| old.metadata().source_transform.as_ref())
+    {
+        Some(transform) => luaurc::restore_source(transform, source)
+            .context(luaurc::SourceSerializationDeferred)?
+            .into_bytes(),
+        None => source.as_bytes().to_vec(),
+    };
+    Ok((Some(contents), None))
+}
+
 pub fn syncback_lua<'sync>(
     snapshot: &SyncbackSnapshot<'sync>,
 ) -> anyhow::Result<SyncbackReturn<'sync>> {
     profiling::scope!("Rojo.SerializeScriptWrite");
-    let new_inst = snapshot.new_inst();
-
-    let contents = if let Some(Variant::String(source)) = new_inst.properties.get(&ustr("Source")) {
-        match snapshot
-            .old_inst()
-            .and_then(|old| old.metadata().source_transform.as_ref())
-        {
-            Some(transform) => luaurc::restore_source(transform, source)
-                .context(luaurc::SourceSerializationDeferred)?
-                .into_bytes(),
-            None => source.as_bytes().to_vec(),
-        }
-    } else {
-        anyhow::bail!("Scripts must have a `Source` property that is a String")
-    };
+    let meta_path = snapshot
+        .path
+        .parent_err()?
+        .join(format!("{}.meta.json", snapshot.file_stem()));
+    let (contents, source_override) = script_source(snapshot, &snapshot.path, &meta_path)?;
     snapshot.validate_script_destination(&snapshot.path)?;
     let mut fs_snapshot = FsSnapshot::new();
-    fs_snapshot.add_file(&snapshot.path, contents);
+    if let Some(contents) = contents {
+        fs_snapshot.add_file(&snapshot.path, contents);
+    }
     if let Some(old_source) = snapshot
         .old_inst()
         .as_ref()
@@ -340,17 +467,17 @@ pub fn syncback_lua<'sync>(
     if let Some(mut meta) = meta {
         // Scripts have relatively few properties that we care about, so shifting
         // is fine.
-        meta.properties.shift_remove(&ustr("Source"));
+        if let Some(source_override) = source_override {
+            meta.properties.insert(ustr("Source"), source_override);
+        } else {
+            meta.properties.shift_remove(&ustr("Source"));
+        }
         if run_context_is_implied(snapshot) {
             meta.properties.shift_remove(&ustr("RunContext"));
         }
 
-        let meta_path = snapshot
-            .path
-            .parent_err()?
-            .join(format!("{}.meta.json", snapshot.file_stem()));
-        super::meta_file::write_metadata(
-            snapshot.vfs(),
+        write_script_metadata(
+            snapshot,
             &mut fs_snapshot,
             &meta_path,
             &meta,
@@ -370,7 +497,6 @@ pub fn syncback_lua_init<'sync>(
     script_type: ScriptType,
     snapshot: &SyncbackSnapshot<'sync>,
 ) -> anyhow::Result<SyncbackReturn<'sync>> {
-    let new_inst = snapshot.new_inst();
     let mut path = snapshot.path.join(match script_type {
         ScriptType::Server => "init.server.luau",
         ScriptType::Client => "init.client.luau",
@@ -380,20 +506,6 @@ pub fn syncback_lua_init<'sync>(
         ScriptType::Plugin => "init.plugin.luau",
         _ => anyhow::bail!("syncback is not yet implemented for {script_type:?}"),
     });
-
-    let contents = if let Some(Variant::String(source)) = new_inst.properties.get(&ustr("Source")) {
-        match snapshot
-            .old_inst()
-            .and_then(|old| old.metadata().source_transform.as_ref())
-        {
-            Some(transform) => luaurc::restore_source(transform, source)
-                .context(luaurc::SourceSerializationDeferred)?
-                .into_bytes(),
-            None => source.as_bytes().to_vec(),
-        }
-    } else {
-        anyhow::bail!("Scripts must have a `Source` property that is a String")
-    };
 
     if let Some(old_source) = snapshot
         .old_inst()
@@ -414,8 +526,12 @@ pub fn syncback_lua_init<'sync>(
     if !snapshot.is_scoped() {
         snapshot.validate_script_destination(&path)?;
     }
+    let meta_path = snapshot.path.join("init.meta.json");
+    let (contents, source_override) = script_source(snapshot, &path, &meta_path)?;
     let mut dir_syncback = syncback_dir_no_meta(snapshot)?;
-    dir_syncback.fs_snapshot.add_file(&path, contents);
+    if let Some(contents) = contents {
+        dir_syncback.fs_snapshot.add_file(&path, contents);
+    }
     if let Some(old_source) = snapshot
         .old_inst()
         .as_ref()
@@ -434,14 +550,17 @@ pub fn syncback_lua_init<'sync>(
     if let Some(mut meta) = meta {
         // Scripts have relatively few properties that we care about, so shifting
         // is fine.
-        meta.properties.shift_remove(&ustr("Source"));
+        if let Some(source_override) = source_override {
+            meta.properties.insert(ustr("Source"), source_override);
+        } else {
+            meta.properties.shift_remove(&ustr("Source"));
+        }
         if run_context_is_implied(snapshot) {
             meta.properties.shift_remove(&ustr("RunContext"));
         }
 
-        let meta_path = snapshot.path.join("init.meta.json");
-        super::meta_file::write_metadata(
-            snapshot.vfs(),
+        write_script_metadata(
+            snapshot,
             &mut dir_syncback.fs_snapshot,
             &meta_path,
             &meta,
