@@ -23,7 +23,9 @@ mod yaml;
 pub(crate) use dir::{
     has_inline_children, validate_partial_studio_child_order, DirectoryChildOrder,
 };
+pub(crate) use lua::needs_script_metadata_cleanup;
 pub(crate) use luaurc::{ImportInputScope, SourceSerializationDeferred, UnmappedDataModelImport};
+pub(crate) use meta_file::metadata_write_path;
 
 use std::{
     path::{Component, Path, PathBuf},

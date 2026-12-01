@@ -447,6 +447,26 @@ pub(crate) fn execute_promotion(
     })
 }
 
+pub(crate) fn execute_transformed_relocation(
+    vfs: &memofs::Vfs,
+    journal: &Path,
+    moves: Vec<super::relocation_transaction::Relocation>,
+    absent_paths: Vec<PathBuf>,
+    promotion_destination: Option<PathBuf>,
+    outputs: Vec<(PathBuf, memofs::VfsSnapshot)>,
+) -> std::io::Result<()> {
+    execute_transaction(vfs, journal, || {
+        super::relocation_transaction::execute_transformed_relocation(
+            vfs,
+            journal,
+            moves,
+            absent_paths,
+            promotion_destination,
+            outputs,
+        )
+    })
+}
+
 pub(crate) fn execute_replacements(
     vfs: &memofs::Vfs,
     journal: &Path,

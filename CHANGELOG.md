@@ -34,6 +34,17 @@ Making a new release? Simply add the new header with the version and date undern
 * Preserved outgoing references to unchanged objects when binary fallback replaces an
   instance, alongside incoming references to the replacement.
 
+## `7.7.1-horse.2.19`
+
+* Allowed live Studio moves and renames beside same-named siblings, allocating numbered
+  filesystem paths such as `Model.__2` while preserving Roblox names, contents, and
+  identities. Name metadata is committed with the move and recovered after interruptions.
+* Removed script metadata sidecars when their last override is the RunContext already
+  declared by the script suffix. Full syncback also cleans up redundant context overrides
+  on unchanged scripts, while preserving other metadata and directory child order.
+* Preserved unchanged metadata Source overrides and original script bytes during cleanup,
+  including files whose imports are lowered for the runtime.
+
 ## `7.7.1-horse.2.18`
 
 * Preserved moved instance identities when a held directory creation event snapshots the

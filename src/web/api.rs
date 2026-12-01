@@ -3390,9 +3390,7 @@ mod tests {
                 )
                 .unwrap();
                 assert!(metadata["properties"].get("Source").is_none());
-                if value == 0 {
-                    assert!(metadata["properties"].get("RunContext").is_none());
-                }
+                assert!(metadata["properties"].get("RunContext").is_none());
                 assert_eq!(metadata["properties"]["Disabled"], true);
                 let tree = session.tree();
                 let instance = tree.get_instance(*id).unwrap();

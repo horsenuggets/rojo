@@ -202,7 +202,7 @@ pub fn syncback_new_subtree(
 /// Uses the same logical-name groups and physical ordinals as directory reload.
 /// Counting siblings would backfill sparse exports, while reading physical names
 /// alone would mistake an unrelated natural `Twin.__100` for the hundredth Twin.
-fn next_child_number(
+pub(crate) fn next_child_number(
     old_tree: &RojoTree,
     parent: InstanceWithMeta<'_>,
     logical_name: &str,

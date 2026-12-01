@@ -387,8 +387,25 @@ pub fn free_child_stem(
     existing: &HashSet<String>,
     required_number: u64,
 ) -> anyhow::Result<String> {
+    free_child_stem_with_suffix(child, middleware, existing, required_number, None)
+}
+
+/// Relocations retain their original suffix, including legacy `.lua` and `.jsonc`.
+/// Check that spelling rather than the serializer's preferred extension.
+pub(crate) fn free_child_stem_with_suffix(
+    child: &Instance,
+    middleware: Middleware,
+    existing: &HashSet<String>,
+    required_number: u64,
+    suffix: Option<&str>,
+) -> anyhow::Result<String> {
     anyhow::ensure!(required_number > 0, "Sibling ordinals must start at 1");
     let base = sanitize_stem(&child.name, &child.class);
+    let occupied_stems = if middleware.is_dir() {
+        HashSet::new()
+    } else {
+        occupied_metadata_stems(existing)
+    };
     let mut counter = required_number;
     loop {
         let stem = if counter == 1 {
@@ -396,11 +413,15 @@ pub fn free_child_stem(
         } else {
             format!("{base}.__{counter}")
         };
-        let free = output_paths(middleware, &stem).iter().all(|path| {
+        let mut paths = output_paths(middleware, &stem);
+        if let Some(suffix) = suffix {
+            paths[0] = format!("{stem}{suffix}");
+        }
+        let free = paths.iter().all(|path| {
             let entry = path.split('/').next().unwrap_or(path);
             !existing.contains(&entry.to_lowercase())
         });
-        if free {
+        if free && !occupied_stems.contains(stem.to_lowercase().as_str()) {
             return Ok(stem);
         }
         counter = counter.checked_add(1).with_context(|| {
@@ -410,6 +431,22 @@ pub fn free_child_stem(
             )
         })?;
     }
+}
+
+/// Adjacent metadata applies across file middleware. Reserve those stems even
+/// when another sibling uses a different script kind or source extension.
+pub(crate) fn occupied_metadata_stems(existing: &HashSet<String>) -> HashSet<&str> {
+    existing
+        .iter()
+        .filter_map(|name| {
+            let path = Path::new(name);
+            crate::snapshot_middleware::default_sync_rules()
+                .iter()
+                .find(|rule| rule.matches(path))
+                .filter(|rule| rule.middleware != Middleware::Ignore)
+                .and_then(|rule| rule.file_name_for_path(path).ok())
+        })
+        .collect()
 }
 
 /// Returns every path a child can occupy, including its adjacent metadata.
