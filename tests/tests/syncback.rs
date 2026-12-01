@@ -3599,6 +3599,106 @@ fn script_kind_suffixes_round_trip() {
     }
 }
 
+#[test]
+fn script_context_cleanup_preserves_metadata_source_overrides() {
+    for (directory, format) in [(false, "json"), (true, "jsonc")] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("default.project.json");
+        let src = temp.path().join("src");
+        fs_err::create_dir_all(&src).unwrap();
+        fs_err::write(
+            &project,
+            r#"{"name":"SourceOverride","tree":{"$className":"DataModel","ReplicatedStorage":{"$path":"src"}}}"#,
+        )
+        .unwrap();
+        fs_err::write(
+            temp.path().join(".luaurc"),
+            r#"{"aliases":{"shared":"src"}}"#,
+        )
+        .unwrap();
+        fs_err::write(src.join("Dependency.luau"), "return 7").unwrap();
+        let (source, metadata) = if directory {
+            let folder = src.join("Boot");
+            fs_err::create_dir_all(&folder).unwrap();
+            fs_err::write(folder.join("Child.luau"), "return 1").unwrap();
+            (
+                folder.join("init.server.luau"),
+                folder.join(format!("init.meta.{format}")),
+            )
+        } else {
+            (
+                src.join("Boot.server.luau"),
+                src.join(format!("Boot.meta.{format}")),
+            )
+        };
+        let authored =
+            "local Dependency = require(\"@shared/Dependency\")\r\nreturn Dependency\r\n";
+        fs_err::write(&source, authored).unwrap();
+        let input = temp.path().join("input.rbxl");
+        let build = || {
+            let output = Command::new(ROJO_PATH)
+                .arg("build")
+                .arg(&project)
+                .arg("--output")
+                .arg(&input)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        build();
+        let lowered = rbx_binary::from_reader(fs_err::File::open(&input).unwrap()).unwrap();
+        let script = lowered
+            .descendants()
+            .find(|instance| instance.name == "Boot")
+            .unwrap();
+        let Variant::String(emitted) = &script.properties[&ustr("Source")] else {
+            unreachable!()
+        };
+        assert!(
+            emitted.contains("@game/ReplicatedStorage/Dependency"),
+            "{emitted}"
+        );
+        fs_err::write(
+            &metadata,
+            r#"{"properties":{"RunContext":"Server","Source":"return 42"},"attributes":{"Retained":true}}"#,
+        )
+        .unwrap();
+        build();
+        let mut previous = None;
+        for _ in 0..2 {
+            let output = Command::new(ROJO_PATH)
+                .arg("syncback")
+                .arg(&project)
+                .arg("--input")
+                .arg(&input)
+                .arg("--non-interactive")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(fs_err::read_to_string(&source).unwrap(), authored);
+            let meta: serde_json::Value =
+                serde_json::from_slice(&fs_err::read(&metadata).unwrap()).unwrap();
+            assert!(meta["properties"].get("RunContext").is_none());
+            assert_eq!(meta["properties"]["Source"], "return 42");
+            assert_eq!(meta["attributes"]["Retained"], true);
+            build();
+            let built = rbx_binary::from_reader(fs_err::File::open(&input).unwrap()).unwrap();
+            let script = built
+                .descendants()
+                .find(|instance| instance.name == "Boot")
+                .unwrap();
+            assert_eq!(
+                script.properties[&ustr("Source")],
+                Variant::String("return 42".into())
+            );
+            let files = read_files(&src);
+            if let Some(previous) = previous.replace(files.clone()) {
+                assert_eq!(files, previous);
+            }
+        }
+    }
+}
+
 /// Existing legacy-emission files must not keep ambiguous suffixes after their
 /// script sources change, or the next build could produce a different class.
 #[test]

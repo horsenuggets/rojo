@@ -223,6 +223,14 @@ impl ExistingMetadata {
     }
 }
 
+pub(super) fn existing_source_override(vfs: &Vfs, path: &Path) -> Option<UnresolvedValue> {
+    ExistingMetadata::read(vfs, path)
+        .values
+        .properties
+        .get(&rbx_dom_weak::ustr("Source"))
+        .cloned()
+}
+
 fn same_value(old: anyhow::Result<Variant>, new: anyhow::Result<Variant>) -> bool {
     let (Ok(old), Ok(new)) = (old, new) else {
         return false;

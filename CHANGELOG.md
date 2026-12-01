@@ -36,6 +36,8 @@ Making a new release? Simply add the new header with the version and date undern
 * Removed script metadata sidecars when their last override is the RunContext already
   declared by the script suffix. Full syncback also cleans up redundant context overrides
   on unchanged scripts, while preserving other metadata and directory child order.
+* Preserved unchanged metadata Source overrides and original script bytes during cleanup,
+  including files whose imports are lowered for the runtime.
 
 ## `7.7.1-horse.2.18`
 
