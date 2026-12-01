@@ -397,8 +397,29 @@ fn compute_children_patches(
 
     let mut paired_instances = vec![false; instance_children.len()];
 
-    for snapshot_child in take(&mut snapshot.children) {
-        let matching_instance =
+    let mut snapshot_children = take(&mut snapshot.children).into_iter();
+    while let Some(snapshot_child) = snapshot_children.next() {
+        // Prefer the surviving owner even when an earlier duplicate disappeared.
+        let matching_source = if context.keep_sourced_children {
+            None
+        } else {
+            snapshot_child
+                .metadata
+                .instigating_source
+                .as_ref()
+                .and_then(|source| {
+                    instance_children.iter().enumerate().find(|(index, child)| {
+                        let child = tree
+                            .get_instance(**child)
+                            .expect("Instance did not exist in tree");
+                        !paired_instances[*index]
+                            && snapshot_child.name == child.name()
+                            && snapshot_child.class_name == child.class_name()
+                            && child.metadata().instigating_source.as_ref() == Some(source)
+                    })
+                })
+        };
+        let matching_instance = matching_source.or_else(|| {
             instance_children
                 .iter()
                 .enumerate()
@@ -422,15 +443,30 @@ fn compute_children_patches(
                     if snapshot_child.name == instance_child.name()
                         && snapshot_child.class_name == instance_child.class_name()
                     {
-                        paired_instances[*instance_index] = true;
+                        // Reserve a known source for its later duplicate. A new sibling
+                        // or renamed file must not take that instance's referent first.
+                        if let Some(source) = &instance_child.metadata().instigating_source {
+                            if snapshot_child.metadata.instigating_source.as_ref() != Some(source)
+                                && snapshot_children.as_slice().iter().any(|pending| {
+                                    pending.name == instance_child.name()
+                                        && pending.class_name == instance_child.class_name()
+                                        && pending.metadata.instigating_source.as_ref()
+                                            == Some(source)
+                                })
+                            {
+                                return false;
+                            }
+                        }
                         return true;
                     }
 
                     false
-                });
+                })
+        });
 
         match matching_instance {
-            Some((_, instance_child_id)) => {
+            Some((instance_index, instance_child_id)) => {
+                paired_instances[instance_index] = true;
                 compute_patch_set_internal(
                     context,
                     snapshot_child,

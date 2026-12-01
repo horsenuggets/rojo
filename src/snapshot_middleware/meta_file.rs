@@ -50,7 +50,7 @@ pub(super) fn write_metadata<T: Serialize>(
 /// Readers apply both sidecars in order, but writers cannot safely split one
 /// instance's new metadata between two owners. Refuse before staging a rewrite;
 /// the typed conflict also prevents destructive directory-to-model fallback.
-pub(super) fn metadata_write_path(vfs: &Vfs, json_path: &Path) -> anyhow::Result<(PathBuf, bool)> {
+pub(crate) fn metadata_write_path(vfs: &Vfs, json_path: &Path) -> anyhow::Result<(PathBuf, bool)> {
     let jsonc_path = json_path.with_extension("jsonc");
     let is_file = |path: &Path| -> anyhow::Result<bool> {
         Ok(vfs

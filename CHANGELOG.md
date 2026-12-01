@@ -31,6 +31,10 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Allowed live Studio moves and renames beside same-named siblings, allocating numbered
+  filesystem paths such as `Model.__2` while preserving Roblox names, contents, and
+  identities. Name metadata is committed with the move and recovered after interruptions.
+
 ## `7.7.1-horse.2.18`
 
 * Preserved moved instance identities when a held directory creation event snapshots the
