@@ -4528,7 +4528,7 @@ fn studio_move_promotes_script_parent_through_real_watcher_events() {
 }
 
 #[test]
-fn studio_move_cannot_overwrite_an_occupied_destination() {
+fn studio_move_numbers_duplicate_names_without_overwriting_the_destination() {
     use librojo::web_api::{InstanceUpdate, WriteAuthority, WriteRequest, WriteResponse};
     use rbx_dom_weak::UstrMap;
     use std::{
@@ -4555,13 +4555,13 @@ fn studio_move_cannot_overwrite_an_occupied_destination() {
         )
         .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        let (destination, cursor) =
+        let (destination, cursor, existing) =
             loop {
                 let response = session.get_api_read(root).unwrap();
                 if let Some(instance) = response.instances.values().find(|instance| {
                     instance.name == "Destination" && !instance.children.is_empty()
                 }) {
-                    break (instance.id, response.message_cursor);
+                    break (instance.id, response.message_cursor, instance.children[0]);
                 }
                 assert!(
                     Instant::now() < deadline,
@@ -4598,25 +4598,27 @@ fn studio_move_cannot_overwrite_an_occupied_destination() {
             .bytes()
             .unwrap();
         let response: WriteResponse = deserialize_msgpack(&response).unwrap();
-        assert!(!response.errors.is_empty());
-        assert!(response.accepted.updated_instances.is_empty());
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert!(response.conflicts.updated_instances.is_empty());
         assert!(response
-            .conflicts
+            .accepted
             .updated_instances
             .iter()
-            .any(|update| update.id == source && update.changed_parent == Some(root)));
+            .any(|update| update.id == source && update.changed_parent == Some(destination)));
+        assert!(!session.path().join("src/foo.lua").exists());
         assert_eq!(
-            fs::read(session.path().join("src/foo.lua")).unwrap(),
+            fs::read(session.path().join("src/Destination/foo.__2.lua")).unwrap(),
             original
         );
         assert_eq!(
             fs::read_to_string(session.path().join("src/Destination/foo.lua")).unwrap(),
             "return 'occupied'\n"
         );
-        assert_eq!(
-            session.get_api_read(root).unwrap().instances[&source].parent,
-            root
-        );
+        let after = session.get_api_read(root).unwrap();
+        for id in [source, existing] {
+            assert_eq!(after.instances[&id].name, "foo");
+            assert_eq!(after.instances[&id].parent, destination);
+        }
     });
 }
 

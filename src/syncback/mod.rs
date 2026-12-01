@@ -40,6 +40,7 @@ use crate::{
     Project, REF_POINTER_ATTRIBUTE_PREFIX,
 };
 
+pub(crate) use addition::next_child_number;
 pub use addition::{drop_duplicate_ids, drop_ignored_properties, syncback_new_subtree};
 #[cfg(test)]
 pub(crate) use file_names::sanitize_stem;
@@ -47,7 +48,9 @@ pub use file_names::{
     directory_middleware_for_instance, extension_for_middleware, name_for_inst, sibling_order_key,
     unique_child_stems, validate_file_name,
 };
-pub(crate) use file_names::{free_child_stem, sibling_number};
+pub(crate) use file_names::{
+    free_child_stem, free_child_stem_with_suffix, occupied_metadata_stems, sibling_number,
+};
 pub use fs_snapshot::FsSnapshot;
 pub use hash::*;
 pub(crate) use inline::is_script_class;

@@ -25,6 +25,7 @@ pub(crate) use dir::{
 };
 pub(crate) use lua::needs_script_metadata_cleanup;
 pub(crate) use luaurc::{ImportInputScope, SourceSerializationDeferred, UnmappedDataModelImport};
+pub(crate) use meta_file::metadata_write_path;
 
 use std::{
     path::{Component, Path, PathBuf},
