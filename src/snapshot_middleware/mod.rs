@@ -20,7 +20,9 @@ mod txt;
 mod util;
 mod yaml;
 
-pub(crate) use dir::DirectoryChildOrder;
+pub(crate) use dir::{
+    has_inline_children, validate_partial_studio_child_order, DirectoryChildOrder,
+};
 pub(crate) use luaurc::{ImportInputScope, SourceSerializationDeferred, UnmappedDataModelImport};
 
 use std::{
@@ -38,7 +40,7 @@ use crate::{
     syncback::{SyncbackReturn, SyncbackSnapshot},
 };
 use crate::{
-    snapshot::{InstanceContext, InstanceSnapshot, SyncRule},
+    snapshot::{InstanceContext, InstanceSnapshot, InstigatingSource, SyncRule},
     syncback::validate_file_name,
 };
 
@@ -244,7 +246,12 @@ pub fn snapshot_from_vfs(
         None => return Ok(None),
     };
 
-    if meta.is_dir() {
+    let source_identity = if vfs.is_watch_enabled() && !context.omit_import_witness {
+        vfs.file_identity(path).ok().flatten()
+    } else {
+        None
+    };
+    let mut snapshot = if meta.is_dir() {
         // Watched discovery must not recursively watch an entire project root.
         // Only non-watching builds can discard enumeration errors and fall back
         // to direct probes for searchable but non-listable directories.
@@ -278,7 +285,14 @@ pub fn snapshot_from_vfs(
         }
 
         snapshot_from_path(context, vfs, path)
+    }?;
+    if let Some(snapshot) = &mut snapshot {
+        if matches!(&snapshot.metadata.instigating_source, Some(InstigatingSource::Path(source)) if source == path)
+        {
+            snapshot.source_identity = source_identity;
+        }
     }
+    Ok(snapshot)
 }
 
 /// The `init` files that turn a directory into something other than a Folder,
@@ -755,6 +769,37 @@ mod test {
 
     use memofs::{InMemoryFs, VfsSnapshot};
     use std::path::Path;
+
+    #[test]
+    fn native_source_ownership_is_only_captured_for_watched_two_way_snapshots() {
+        use memofs::test_support::RecordingBackend;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("Module.luau");
+        std::fs::write(&path, "return 1\n").unwrap();
+        for (watched, filesystem_only) in [(false, false), (true, true), (true, false)] {
+            let (backend, recording) = RecordingBackend::new(memofs::StdBackend::new().unwrap());
+            let vfs = Vfs::new(backend);
+            vfs.set_watch_enabled(watched);
+            let mut context = InstanceContext::new();
+            context.omit_import_witness = filesystem_only;
+            recording.start();
+            let snapshot = snapshot_from_vfs(&context, &vfs, &path).unwrap().unwrap();
+            let calls: u64 = recording
+                .stop()
+                .iter()
+                .filter(|(call, _)| call.operation == "file_identity")
+                .map(|(_, count)| count)
+                .sum();
+            assert_eq!(calls, u64::from(watched && !filesystem_only));
+            assert_eq!(
+                snapshot.source_identity.is_some(),
+                watched && !filesystem_only
+            );
+            let encoded = serde_json::to_value(&snapshot).unwrap();
+            assert!(encoded.get("source_identity").is_none());
+        }
+    }
 
     fn require_fixture() -> (
         Vfs,

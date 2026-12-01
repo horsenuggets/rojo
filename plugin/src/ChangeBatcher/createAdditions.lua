@@ -124,20 +124,22 @@ return function(instanceMap, candidates, serialize, makeId)
 		-- The copy and the ids are taken together, before serializing yields, so
 		-- they describe the same subtree. Tracking starts right away, so edits
 		-- made while serializing are queued like any other.
-		local copied, copy = pcall(function()
-			local clone = instance:Clone()
-			if clone ~= nil then
-				prune(instance, clone)
+		local copy
+		local copied, err = pcall(function()
+			copy = instance:Clone()
+			if copy ~= nil then
+				prune(instance, copy)
 			end
-			return clone
 		end)
-		-- Services Studio creates on demand, like TextBoxService, can't be cloned
-		-- and never belong on disk, so they are not additions at all.
-		if copied and copy == nil then
+		if not copied then
+			if copy ~= nil then
+				copy:Destroy()
+			end
+			Log.warn("Could not send {} to the file system. {}", instance:GetFullName(), err)
 			continue
 		end
-		if not copied then
-			Log.warn("Could not send {} to the file system. {}", instance:GetFullName(), copy)
+		-- Studio-created services can return nil from Clone and are skipped.
+		if copy == nil then
 			continue
 		end
 		local first = #inserts + 1

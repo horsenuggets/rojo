@@ -46,6 +46,10 @@ pub const PROTOCOL_VERSION: u64 = 12;
 /// Version 13 makes older peers reject directional sessions before reading the tree.
 pub const DIRECTIONAL_PROTOCOL_VERSION: u64 = 13;
 
+/// Studio capture requires pre-serialization direct-child exclusion support.
+/// Older plugins reject this revision before collecting any instances.
+pub const SYNCBACK_PROTOCOL_VERSION: u64 = 14;
+
 /// Message returned by Rojo API when a change has occurred.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

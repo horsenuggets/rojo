@@ -150,6 +150,7 @@ pub fn snapshot_project_node(
     let mut properties = UstrMap::new();
     let mut children = Vec::new();
     let mut metadata = InstanceMetadata::new().context(context);
+    let mut source_identity = None;
 
     if let Some(path_node) = &node.path {
         let path = path_node.path();
@@ -189,6 +190,7 @@ pub fn snapshot_project_node(
             // Take the snapshot's metadata as-is, which will be mutated later
             // on.
             metadata = snapshot.metadata;
+            source_identity = snapshot.source_identity;
         }
     }
 
@@ -374,6 +376,7 @@ pub fn snapshot_project_node(
 
     Ok(Some(InstanceSnapshot {
         snapshot_id: Ref::none(),
+        source_identity,
         name,
         class_name,
         properties,
@@ -541,6 +544,11 @@ pub fn syncback_project<'sync>(
             }
         }
         for child_ref in old_inst.children() {
+            // Capture omissions are not deletions and need no name-based pairing,
+            // including duplicate excluded siblings. Their files stay independent.
+            if snapshot.studio_excludes_old(*child_ref) {
+                continue;
+            }
             let child = snapshot
                 .get_old_instance(*child_ref)
                 .expect("all children of Instances should be in old DOM");
