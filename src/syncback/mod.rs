@@ -1347,6 +1347,9 @@ fn syncback_loop_with_studio_scope(
             &old.metadata().context.sync_rules,
         )
         .is_some_and(|canonical| canonical != name)
+            || (!get_property_filter(project, instance)
+                .is_some_and(|ignored| ignored.contains(&ustr("RunContext")))
+                && crate::snapshot_middleware::needs_script_metadata_cleanup(vfs, old, middleware)?)
         {
             let mut current = old.id();
             while relayout.insert(current) {
@@ -3400,6 +3403,91 @@ mod test {
         // one keeps its original text even though it'd be written shorter now.
         assert!(contents.contains("\"Transparency\": 0.6,"), "{contents}");
         assert!(contents.contains("1.100000023841858"), "{contents}");
+    }
+
+    #[test]
+    fn scoped_script_writes_clear_implied_context_without_removing_paths() {
+        let contexts = &rbx_reflection_database::get().unwrap().enums["RunContext"].items;
+        for directory in [false, true] {
+            for (suffix, class, context, format, retain) in [
+                ("server", "Script", "Server", "json", false),
+                ("client", "Script", "Client", "jsonc", false),
+                ("legacy", "Script", "Legacy", "json", false),
+                ("plugin", "Script", "Plugin", "jsonc", true),
+                ("local", "LocalScript", "Legacy", "json", true),
+            ] {
+                let vfs = Vfs::new(memofs::InMemoryFs::new());
+                vfs.set_watch_enabled(false);
+                vfs.create_dir_all("/project/Code").unwrap();
+                vfs.write(
+                    "/project/default.project.json",
+                    r#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+                )
+                .unwrap();
+                let project = Project::load_exact(
+                    &vfs,
+                    Path::new("/project/default.project.json"),
+                    Some("Test"),
+                )
+                .unwrap();
+                let (path, source, metadata) = if directory {
+                    (
+                        PathBuf::from("/project/Code"),
+                        PathBuf::from(format!("/project/Code/init.{suffix}.luau")),
+                        PathBuf::from(format!("/project/Code/init.meta.{format}")),
+                    )
+                } else {
+                    let source = PathBuf::from(format!("/project/Code.{suffix}.luau"));
+                    (
+                        source.clone(),
+                        source,
+                        PathBuf::from(format!("/project/Code.meta.{format}")),
+                    )
+                };
+                vfs.write(&source, "return 1").unwrap();
+                let mut sidecar = serde_json::json!({"properties": {"RunContext": context}});
+                if retain {
+                    sidecar["attributes"] = serde_json::json!({"Retained": true});
+                }
+                vfs.write(&metadata, serde_json::to_vec(&sidecar).unwrap())
+                    .unwrap();
+                let snapshot =
+                    crate::snapshot_middleware::snapshot_from_vfs(&Default::default(), &vfs, &path)
+                        .unwrap()
+                        .unwrap();
+                let tree = RojoTree::new(snapshot);
+                let mut builder = rbx_dom_weak::InstanceBuilder::new(class)
+                    .with_name("Code")
+                    .with_property("Source", "return 2")
+                    .with_property(
+                        "RunContext",
+                        rbx_dom_weak::types::Enum::from_u32(contexts[context]),
+                    );
+                if retain {
+                    builder = builder
+                        .with_property("Attributes", Attributes::new().with("Retained", true));
+                }
+                let output = syncback_instance(
+                    &vfs,
+                    &tree,
+                    &project,
+                    tree.get_root_id(),
+                    WeakDom::new(builder),
+                )
+                .unwrap();
+                output.write_to_vfs(Path::new("/project"), &vfs).unwrap();
+                assert_eq!(vfs.read_to_string(&source).unwrap().as_str(), "return 2");
+                assert!(output.removed_files().is_empty());
+                let contents: serde_json::Value =
+                    crate::json::from_slice(&vfs.read(&metadata).unwrap()).unwrap();
+                assert!(contents["properties"].get("RunContext").is_none());
+                if retain {
+                    assert_eq!(contents["attributes"]["Retained"], true);
+                } else {
+                    assert_eq!(contents, serde_json::json!({}));
+                }
+            }
+        }
     }
 
     #[test]

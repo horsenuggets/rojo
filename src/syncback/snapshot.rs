@@ -304,6 +304,22 @@ impl<'sync> SyncbackSnapshot<'sync> {
             .and_then(|old| self.data.old_tree.get_instance(old))
     }
 
+    /// Whether a tracked path belongs exclusively to this instance, not an alias.
+    pub(crate) fn exclusively_owns_path(&self, path: &Path) -> bool {
+        self.old_inst().is_some_and(|old| {
+            old.metadata()
+                .relevant_paths
+                .iter()
+                .any(|tracked| tracked == path)
+                && self
+                    .data
+                    .old_tree
+                    .get_ids_at_path(path)
+                    .iter()
+                    .all(|id| *id == old.id())
+        })
+    }
+
     /// The 'new' Instance this snapshot is for.
     #[inline]
     pub fn new_inst(&self) -> &'sync Instance {
