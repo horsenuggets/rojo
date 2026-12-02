@@ -43,6 +43,8 @@ Making a new release? Simply add the new header with the version and date undern
 * Coalesced filesystem subtree deletion notifications into their containing directory
   refresh instead of publishing each child removal separately, preserving dependency
   refreshes and project-root handling.
+* Kept live latency benchmark registrations private and verified every duplicated script's
+  contents before reporting Studio-to-filesystem convergence.
 
 ## `7.7.1-horse.2.20`
 
