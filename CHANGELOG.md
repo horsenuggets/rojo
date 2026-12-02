@@ -31,6 +31,10 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Coalesced filesystem subtree deletion notifications into their containing directory
+  refresh instead of publishing each child removal separately, preserving dependency
+  refreshes and project-root handling.
+
 ## `7.7.1-horse.2.20`
 
 * Preserved outgoing references to unchanged objects when binary fallback replaces an

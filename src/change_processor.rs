@@ -389,6 +389,31 @@ impl JobThreadContext {
         native_lookahead_done: &mut bool,
     ) -> anyhow::Result<Vec<AppliedPatchSet>> {
         let mut tree = self.tree.lock().unwrap();
+        let mut removed_directory = None;
+        if path.file_name().is_none_or(|name| name != ".luaurc") {
+            // The directory's own removal event may arrive later, even after queued
+            // child creation events start observing its deletion. Refresh the missing
+            // owner once instead of publishing a separate removal for every child.
+            for ancestor in path.ancestors().skip(1) {
+                let owned_directory =
+                    tree.get_ids_at_path(ancestor).iter().any(|id| {
+                        tree.get_metadata(*id).is_some_and(|metadata| {
+                        metadata.middleware.is_some_and(|middleware| middleware.is_dir())
+                            && matches!(
+                                metadata.instigating_source.as_ref(),
+                                Some(InstigatingSource::Path(owner)) if owner.as_path() == ancestor
+                            )
+                    })
+                    });
+                if owned_directory {
+                    match self.vfs.exists(ancestor) {
+                        Ok(false) => removed_directory = Some(ancestor.to_path_buf()),
+                        _ => break,
+                    }
+                }
+            }
+        }
+        let path = removed_directory.unwrap_or(path);
         let (patches, source_count) = self.prepare_filesystem_patches(&mut tree, &path);
         if !self.vfs.is_watch_enabled() || tree.root().metadata().context.omit_import_witness {
             return self.publish_filesystem_patches(
@@ -10909,6 +10934,56 @@ mod tests {
             project: Arc::new(project).into(),
             sync_direction: None,
         }
+    }
+
+    #[test]
+    fn removed_subtree_watcher_batch_publishes_one_removal() {
+        let job = project_job(
+            "default.project.json",
+            r#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#,
+            vec![(
+                "src",
+                VfsSnapshot::dir([
+                    (
+                        "Removed",
+                        VfsSnapshot::dir((0..8).map(|index| {
+                            (format!("Child{index}.luau"), VfsSnapshot::file("return 1"))
+                        })),
+                    ),
+                    ("Kept.luau", VfsSnapshot::file("return 2")),
+                ]),
+            )],
+        );
+        let kept = find(&job, &["Kept"]);
+        let removed = find(&job, &["Removed"]);
+        let cursor = job.message_queue.cursor();
+        job.vfs.remove_dir_all("/project/src/Removed").unwrap();
+        let events = (0..8)
+            .map(|index| {
+                let path = format!("/project/src/Removed/Child{index}.luau").into();
+                match index {
+                    0 => VfsEvent::Create(path),
+                    1 => VfsEvent::Write(path),
+                    _ => VfsEvent::Remove(path),
+                }
+            })
+            .collect::<Vec<_>>();
+        job.handle_vfs_events(vec![VfsEvent::Batch(events)]);
+        let after_children = job.message_queue.cursor();
+        job.handle_vfs_events(vec![VfsEvent::Remove("/project/src/Removed".into())]);
+        assert_eq!(job.message_queue.cursor(), after_children);
+        let tree = job.tree.lock().unwrap();
+        assert!(tree.get_instance(removed).is_none());
+        assert!(tree.get_instance(kept).is_some());
+        let (_, messages) =
+            futures::executor::block_on(job.message_queue.subscribe(cursor)).unwrap();
+        assert_eq!(
+            messages.len(),
+            1,
+            "One deletion must not publish every child separately"
+        );
+        let fresh = compute_changes(&tree, &job.vfs, tree.root().children()[0], false).unwrap();
+        assert_eq!(fresh, PatchSet::new());
     }
 
     #[test]
@@ -25786,7 +25861,10 @@ mod tests {
         find(&job, &["Declared"]);
         let target = job.project().folder_location().join("src/Target");
         std::fs::remove_dir_all(&target).unwrap();
-        job.handle_vfs_event(VfsEvent::Remove(target));
+        job.handle_vfs_events(vec![
+            VfsEvent::Remove(target.join("Child.luau")),
+            VfsEvent::Remove(target),
+        ]);
         let tree = job.tree.lock().unwrap();
         let parent = tree.root().children()[0];
         assert_eq!(
@@ -25813,7 +25891,10 @@ mod tests {
         find(&job, &["Declared"]);
         let target = job.project().folder_location().join("src/Target");
         std::fs::remove_dir_all(&target).unwrap();
-        job.handle_vfs_event(VfsEvent::Remove(target));
+        job.handle_vfs_events(vec![
+            VfsEvent::Remove(target.join("Child.luau")),
+            VfsEvent::Remove(target),
+        ]);
         let tree = job.tree.lock().unwrap();
         let parent = tree.root().children()[0];
         assert_eq!(
