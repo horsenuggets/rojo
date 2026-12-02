@@ -35,6 +35,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 * Preserved outgoing references to unchanged objects when binary fallback replaces an
   instance, alongside incoming references to the replacement.
+* Isolated synthetic retired-source limit tests from native filesystem notifications,
+  preserving real-disk checkpoints and publication assertions.
 
 ## `7.7.1-horse.2.19`
 

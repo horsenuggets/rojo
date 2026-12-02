@@ -1205,6 +1205,16 @@ mod tests {
         rules: serde_json::Value,
         sync_direction: Option<SyncDirection>,
     ) -> (tempfile::TempDir, Arc<ServeSession>, Ref) {
+        recovery_session_with_vfs_factory(rules, sync_direction, || {
+            memofs::Vfs::new_default().unwrap()
+        })
+    }
+
+    fn recovery_session_with_vfs_factory(
+        rules: serde_json::Value,
+        sync_direction: Option<SyncDirection>,
+        make_vfs: impl FnOnce() -> memofs::Vfs,
+    ) -> (tempfile::TempDir, Arc<ServeSession>, Ref) {
         let directory = tempfile::tempdir().unwrap();
         fs::create_dir(directory.path().join("src")).unwrap();
         fs::write(directory.path().join("src/Editor.luau"), "return 'disk'\n").unwrap();
@@ -1213,12 +1223,7 @@ mod tests {
         fs::write(&project, serde_json::to_vec(&serde_json::json!({"name":"Recovery", "syncbackRules": rules,
             "tree":{"$className":"Folder","$path":"src","Mapped":{"$path":"Mapped.luau"},"Part":{"$className":"Part"}}})).unwrap()).unwrap();
         let session = Arc::new(
-            ServeSession::new_with_sync_direction(
-                memofs::Vfs::new_default().unwrap(),
-                &project,
-                sync_direction,
-            )
-            .unwrap(),
+            ServeSession::new_with_sync_direction(make_vfs(), &project, sync_direction).unwrap(),
         );
         let tree = session.tree();
         let id = tree
@@ -2955,7 +2960,13 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_retired_entry_payload_and_expiry_limits_fail_closed() {
         for limit in ["entries", "payload", "oversized", "expiry"] {
-            let (directory, session, id) = recovery_session();
+            let (directory, session, id) =
+                recovery_session_with_vfs_factory(serde_json::json!({}), None, || {
+                    let vfs = memofs::Vfs::new_default().unwrap();
+                    // Native filesystem events must not undo synthetic tree removals.
+                    vfs.set_watch_enabled(false);
+                    vfs
+                });
             let ids = {
                 let mut tree = session.tree();
                 let root = tree.get_root_id();
