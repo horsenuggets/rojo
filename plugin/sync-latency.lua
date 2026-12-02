@@ -72,6 +72,34 @@ const function nativeDisk(path, predicate)
 	end)
 end
 
+const function sameScriptChildren(original, copy)
+	if not copy then
+		return false
+	end
+	const originals = original:GetChildren()
+	const children = copy:GetChildren()
+	if #children ~= #originals then
+		return false
+	end
+	const expected = {}
+	for _, child in originals do
+		expected[child.Name] = child
+	end
+	for _, child in children do
+		const source = expected[child.Name]
+		if
+			not source
+			or child.ClassName ~= source.ClassName
+			or child.Source ~= source.Source
+			or ScriptEditorService:GetEditorSource(child) ~= ScriptEditorService:GetEditorSource(source)
+		then
+			return false
+		end
+		expected[child.Name] = nil
+	end
+	return true
+end
+
 local mounted
 local api
 local settings
@@ -98,6 +126,31 @@ const function main()
 	settings._values.twoWaySync = true
 	settings._values.twoWaySyncAuthority = "Studio"
 	if config.scenario == "unit-tests" then
+		const original = Instance.new("Folder")
+		const source = Instance.new("ModuleScript")
+		source.Name = "Expected"
+		source.Source = "return 1\n"
+		source.Parent = original
+		const copy = original:Clone()
+		assert(not sameScriptChildren(original, nil), "A missing copy must not converge.")
+		assert(sameScriptChildren(original, copy), "Matching scripts must converge.")
+		copy.Expected.Source = ""
+		assert(not sameScriptChildren(original, copy), "Pending Source must not converge.")
+		copy.Expected.Source = source.Source
+		copy.Expected.Name = "Wrong"
+		assert(not sameScriptChildren(original, copy), "Wrong names must not converge.")
+		copy.Wrong:Destroy()
+		const wrongClass = Instance.new("Folder")
+		wrongClass.Name = "Expected"
+		wrongClass.Parent = copy
+		assert(not sameScriptChildren(original, copy), "Wrong classes must not converge.")
+		wrongClass:Destroy()
+		assert(not sameScriptChildren(original, copy), "Missing children must not converge.")
+		source:Clone().Parent = copy
+		source:Clone().Parent = copy
+		assert(not sameScriptChildren(original, copy), "Extra children must not converge.")
+		copy:Destroy()
+		original:Destroy()
 		settings._values.typecheckingEnabled = true
 		const TestEZ = require(Rojo.Packages.TestEZ)
 		const started = os.clock()
@@ -235,8 +288,7 @@ const function main()
 			measure("duplicate-subtree", "filesystem-to-studio", function()
 				fs("copy", "Left/Move", nil, `Right/{name}`)
 				waitFor(function()
-					const copy = right:FindFirstChild(name)
-					return copy ~= nil and #copy:GetChildren() == config.size
+					return sameScriptChildren(move, right:FindFirstChild(name))
 				end)
 			end)
 			measure("delete-subtree", "filesystem-to-studio", function()
@@ -432,8 +484,7 @@ const function main()
 		measure("duplicate-subtree", "filesystem-to-studio", function()
 			fs("copy", "Left/Move", nil, `Right/{diskCopy}`)
 			waitFor(function()
-				const item = right:FindFirstChild(diskCopy)
-				return item ~= nil and #item:GetChildren() == config.size
+				return sameScriptChildren(move, right:FindFirstChild(diskCopy))
 			end)
 		end)
 		measure("delete-subtree", "filesystem-to-studio", function()
