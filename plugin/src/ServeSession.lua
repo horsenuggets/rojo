@@ -23,6 +23,7 @@ local InstanceMap = require(script.Parent.InstanceMap)
 local PatchSet = require(script.Parent.PatchSet)
 local Reconciler = require(script.Parent.Reconciler)
 local ReconcilerServices = require(script.Parent.Reconciler.services)
+local hasDataModelChanges = require("./Reconciler/hasDataModelChanges")
 local strict = require(script.Parent.strict)
 local Settings = require(script.Parent.Settings)
 local StudioExport = require(script.Parent.StudioExport)
@@ -3002,13 +3003,6 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 	self:__keepUndoneDeletions(patch)
 	patch = self:__protectLocalProperties(patch, publicationCursor)
 	checkCurrent()
-	local patchTimestamp = DateTime.now():FormatLocalTime("LTS", "en-us")
-	historyRecording = ChangeHistoryService:TryBeginRecording(ServeSession.PATCH_RECORDING_PREFIX .. patchTimestamp)
-	if not historyRecording then
-		-- There can only be one recording at a time
-		Log.debug("Failed to begin history recording for " .. patchTimestamp .. ". Another recording is in progress.")
-	end
-
 	if not prepared then
 		Timer.measure("precommitCallbacks", "wall", function()
 			-- Hooks may yield or edit documents. Revalidate intent after they return.
@@ -3028,12 +3022,29 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 	local checkpoint = self:__checkpointDisplacedSources(patch, publicationCursor, isCurrent)
 	checkCurrent()
 	if checkpoint ~= nil then
-		if historyRecording then
-			ChangeHistoryService:FinishRecording(historyRecording, Enum.FinishRecordingOperation.Commit)
-		end
 		return checkpoint:andThen(function()
 			return self:__applyPatchNow(patch, publicationCursor, true, isCurrent)
 		end)
+	end
+
+	-- Committing even an empty recording truncates Studio's redo stack. Metadata and
+	-- same-value acknowledgements still need reconciliation, but not a new waypoint.
+	if
+		hasDataModelChanges(self.__instanceMap, patch, function(instance)
+			-- An in-flight editor invocation may still change the text before this write.
+			if self.__sourcePendingCounts[instance] ~= nil then
+				return nil
+			end
+			return self:__readEditorSource(instance)
+		end)
+	then
+		local patchTimestamp = DateTime.now():FormatLocalTime("LTS", "en-us")
+		historyRecording = ChangeHistoryService:TryBeginRecording(ServeSession.PATCH_RECORDING_PREFIX .. patchTimestamp)
+		if not historyRecording then
+			Log.debug(
+				"Failed to begin history recording for " .. patchTimestamp .. ". Another recording is in progress."
+			)
+		end
 	end
 
 	local addedBefore = {}

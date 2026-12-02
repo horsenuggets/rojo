@@ -1011,6 +1011,37 @@ return function()
 		end
 	end)
 
+	it("should reconcile unchanged acknowledgements without opening a history recording", function()
+		local session, instance, control = sourceRecoverySession()
+		local history = game:GetService("ChangeHistoryService")
+		local recordings = 0
+		local connection = history.OnRecordingStarted:Connect(function(name)
+			if string.sub(name, 1, #ServeSession.PATCH_RECORDING_PREFIX) == ServeSession.PATCH_RECORDING_PREFIX then
+				recordings += 1
+			end
+		end)
+		local success, problem = pcall(function()
+			session.__sourceBaselines[instance] = { Cursor = 2, Revision = 0 }
+			session:__applyPatchNow({ added = {}, removed = {}, updated = {} }, 3)
+			session:__applyPatchNow(sourcePublication(control.text), 4)
+			session:__applyPatchNow({
+				added = {},
+				removed = {},
+				updated = {
+					{ id = "EDITED", changedProperties = {}, changedMetadata = { ignoreUnknownInstances = true } },
+				},
+			}, 8)
+			task.wait()
+			expect(recordings).to.equal(0)
+			expect(control.text).to.equal("return 'draft'")
+			expect(session.__sourceBaselines[instance].Cursor).to.equal(8)
+		end)
+		connection:Disconnect()
+		session:stop()
+		instance:Destroy()
+		assert(success, problem)
+	end)
+
 	it("should advance metadata-only context only for unchanged consumed documents", function()
 		for _, edited in { false, true } do
 			local session, instance, control = sourceRecoverySession()
