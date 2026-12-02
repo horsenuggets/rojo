@@ -31,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.21`
+
 * Coalesced filesystem subtree deletion notifications into their containing directory
   refresh instead of publishing each child removal separately, preserving dependency
   refreshes and project-root handling.
