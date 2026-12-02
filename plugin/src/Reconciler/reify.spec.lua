@@ -7,8 +7,13 @@ return function()
 	local setProperty = require(script.Parent.setProperty)
 
 	local function physicalFixture(className)
-		local root = {}
+		local root = {
+			IsA = function()
+				return false
+			end,
+		}
 		local state = { ClassName = className, Parent = root }
+		local children = {}
 		local writes, queries = 0, 0
 		local connected = {}
 		local instance = setmetatable({}, {
@@ -18,6 +23,14 @@ return function()
 						return class == className
 							or (class == "BasePart" and className == "Part")
 							or (class == "JointInstance" and (className == "Weld" or className == "Motor6D"))
+					end
+				elseif key == "GetDescendants" then
+					return function()
+						return children
+					end
+				elseif key == "GetChildren" then
+					return function()
+						return children
 					end
 				elseif key == "GetConnectedParts" then
 					return function(_, recursive)
@@ -37,6 +50,7 @@ return function()
 			Instance = instance,
 			State = state,
 			Connected = connected,
+			Children = children,
 			Map = {
 				fromInstances = { [instance] = "PUBLIC" },
 				forwardSyncPolicy = { Root = root, Services = {}, ExcludedRoots = {} },
@@ -62,21 +76,37 @@ return function()
 	end
 
 	it(
-		"should refuse joined transforms before actual setProperty assignment without inspecting connected identities",
+		"should refuse joined BasePart writes including velocity aliases without inspecting connected identities",
 		function()
 			local fixture = physicalFixture("Part")
 			local private = privateIdentity()
 			fixture.Connected[1] = private
-			for _, property in { "CFrame", "Position", "Orientation", "Rotation", "cframe", "position" } do
+			local properties = {
+				"CFrame",
+				"Position",
+				"Orientation",
+				"Rotation",
+				"cframe",
+				"position",
+				"AssemblyLinearVelocity",
+				"AssemblyAngularVelocity",
+				"Velocity",
+				"RotVelocity",
+				"velocity",
+				"Anchored",
+				"Size",
+				"Color",
+			}
+			for _, property in properties do
 				local success, problem = setProperty(fixture.Instance, property, CFrame.new(), fixture.Map)
 				expect(success).to.equal(false)
-				expect(problem.details.message:find("Joined BasePart transforms", 1, true) ~= nil).to.equal(true)
+				expect(problem.details.message:find("Joined BasePart writes", 1, true) ~= nil).to.equal(true)
 			end
 			local public = physicalFixture("Part")
 			fixture.Connected[1] = public.Instance
 			fixture.Map.fromInstances[public.Instance] = "CONNECTED_PUBLIC"
 			expect(setProperty(fixture.Instance, "CFrame", CFrame.new(), fixture.Map)).to.equal(false)
-			expect(fixture.Queries()).to.equal(7)
+			expect(fixture.Queries()).to.equal(#properties + 1)
 			expect(fixture.Writes()).to.equal(0)
 		end
 	)
@@ -106,6 +136,16 @@ return function()
 		expect(fixture.State.CFrame).to.equal(desired)
 		expect(fixture.Writes()).to.equal(1)
 		expect(fixture.Queries()).to.equal(0)
+		for _, property in { "AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "RotVelocity" } do
+			expect(setProperty(fixture.Instance, property, Vector3.new(1, 2, 3), fixture.Map)).to.equal(true)
+		end
+		expect(fixture.Queries()).to.equal(0)
+		table.clear(fixture.Connected)
+		fixture.Map.forwardSyncPolicy = { Root = fixture.State.Parent, Services = {}, ExcludedRoots = {} }
+		expect(setProperty(fixture.Instance, "AssemblyLinearVelocity", Vector3.new(3, 2, 1), fixture.Map)).to.equal(
+			true
+		)
+		expect(fixture.Queries()).to.equal(1)
 	end)
 
 	it("should refuse recursive Model scaling only in protected sessions", function()
@@ -186,6 +226,175 @@ return function()
 		end
 		expect(setProperty(joint.Instance, "C0", CFrame.new(), joint.Map)).to.equal(false)
 		expect(joint.Writes()).to.equal(0)
+	end)
+
+	it("should guard actual direct and container joint Parent assignments before endpoint payload access", function()
+		for _, className in { "Weld", "WeldConstraint" } do
+			local joint = physicalFixture(className)
+			local container = physicalFixture("Folder")
+			local private = privateIdentity()
+			joint.State.Part1 = private
+			container.Children[1] = joint.Instance
+			local map = InstanceMap.new()
+			map.__connectSignals = function() end
+			map:insert("JOINT", joint.Instance)
+			map:insert("CONTAINER", container.Instance)
+			map.forwardSyncPolicy = container.Map.forwardSyncPolicy
+			local destination = container.State.Parent
+			for _, mapped in { false, true } do
+				if mapped then
+					map.fromInstances[private] = "STALE_PRIVATE"
+					map.forwardSyncPolicy.ExcludedRoots[private] = true
+				end
+				for _, candidate in { joint.Instance, container.Instance } do
+					local previous = candidate.Parent
+					local success, problem = map:applyStructuralProperty(candidate, "Parent", destination)
+					expect(success).to.equal(false)
+					expect(tostring(problem):find("endpoint is not known managed-public", 1, true) ~= nil).to.equal(
+						true
+					)
+					expect(candidate.Parent).to.equal(previous)
+					expect(map.observedParents[candidate]).to.equal(previous)
+					expect(map.knownParents[candidate]).to.equal(previous)
+					expect(map.structuralAssignments[candidate]).to.equal(nil)
+					-- Raw retained-child and detach routes use this same actual assignment.
+					expect(pcall(map.__assignStructuralProperty, map, candidate, "Parent", nil)).to.equal(false)
+				end
+			end
+			local endpoint = physicalFixture("Part")
+			joint.State.Part1 = endpoint.Instance
+			map.fromInstances[endpoint.Instance] = "PUBLIC_ENDPOINT"
+			expect(map:applyStructuralProperty(container.Instance, "Parent", destination)).to.equal(true)
+			expect(map:applyStructuralProperty(joint.Instance, "Parent", destination)).to.equal(true)
+			-- Ordinary sessions retain the original behavior even with unknown endpoints.
+			joint.State.Part1 = private
+			map.forwardSyncPolicy = nil
+			expect(map:applyStructuralProperty(container.Instance, "Parent", destination)).to.equal(true)
+			expect(map:applyStructuralProperty(joint.Instance, "Parent", destination)).to.equal(true)
+			expect(joint.Writes()).to.equal(2)
+			expect(container.Writes()).to.equal(2)
+		end
+	end)
+
+	it("should refuse unknown joint components and protected descendants before structural traversal", function()
+		local container = physicalFixture("Folder")
+		local joint = physicalFixture("WeldConstraint")
+		local part = physicalFixture("Part")
+		local private = privateIdentity()
+		joint.State.Part0 = part.Instance
+		part.Connected[1] = private
+		container.Children[1] = joint.Instance
+		local map = InstanceMap.new()
+		map.fromInstances[part.Instance] = "ENDPOINT"
+		map.forwardSyncPolicy = container.Map.forwardSyncPolicy
+		local success, problem = pcall(map.__assignStructuralProperty, map, container.Instance, "Parent", nil)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("component is not known managed-public", 1, true) ~= nil).to.equal(true)
+		container.Children[1] = private
+		map.forwardSyncPolicy.ExcludedRoots[private] = true
+		expect(pcall(map.__assignStructuralProperty, map, container.Instance, "Parent", nil)).to.equal(false)
+		expect(container.Writes()).to.equal(0)
+		-- Refuse the oversized native result without walking even one child payload.
+		table.clear(map.forwardSyncPolicy.ExcludedRoots)
+		for index = 1, 257 do
+			container.Children[index] = private
+		end
+		local bounded, reason = pcall(map.__assignStructuralProperty, map, container.Instance, "Parent", nil)
+		expect(bounded).to.equal(false)
+		expect(tostring(reason):find("member limit", 1, true) ~= nil).to.equal(true)
+		expect(container.Writes()).to.equal(0)
+	end)
+
+	it(
+		"should refuse existing part simulation-container activation and detachment despite empty connectivity",
+		function()
+			local part = physicalFixture("Part")
+			local container = physicalFixture("Folder")
+			container.Children[1] = part.Instance
+			local world = {
+				IsA = function(_, class)
+					return class == "WorldRoot"
+				end,
+			}
+			local map = InstanceMap.new()
+			map.__connectSignals = function() end
+			map:insert("PART", part.Instance)
+			map:insert("CONTAINER", container.Instance)
+			map.forwardSyncPolicy = container.Map.forwardSyncPolicy
+			for _, candidate in { part.Instance, container.Instance } do
+				local success, problem = map:applyStructuralProperty(candidate, "Parent", world)
+				expect(success).to.equal(false)
+				expect(tostring(problem):find("latent incoming links cannot be verified", 1, true) ~= nil).to.equal(
+					true
+				)
+			end
+			expect(part.Queries()).to.equal(0)
+			-- Moving within the SAME simulation container is not an activation proof shortcut.
+			-- It still performs the ordinary component check, and refuses joined parts.
+			expect(map:applyStructuralProperty(part.Instance, "Parent", container.Instance)).to.equal(true)
+			part.State.Parent = world
+			expect(map:applyStructuralProperty(part.Instance, "Parent", nil)).to.equal(false)
+			expect(pcall(map.destroyInstance, map, part.Instance)).to.equal(false)
+			expect(part.State.Parent).to.equal(world)
+			map.forwardSyncPolicy = nil
+			expect(map:applyStructuralProperty(part.Instance, "Parent", nil)).to.equal(true)
+		end
+	)
+
+	it("should publish fresh owned parts immediately without extending proof to later moves", function()
+		local world = Instance.new("WorldModel")
+		local other = Instance.new("WorldModel")
+		local root = Instance.new("Folder")
+		world.Parent = root
+		other.Parent = root
+		local map = InstanceMap.new()
+		map.forwardSyncPolicy = { Root = root, Services = {}, ExcludedRoots = {} }
+		local virtual = {
+			ROOT = { ClassName = "Folder", Name = "FreshTree", Properties = {}, Children = { "PART" } },
+			PART = { ClassName = "Part", Name = "Fresh", Properties = {}, Children = {} },
+		}
+		local unapplied = reifyInstance({}, map, virtual, "ROOT", world, function() end)
+		local part = map.fromIds.PART
+		expect(part ~= nil).to.equal(true)
+		expect(map.fromIds.ROOT.Parent).to.equal(world)
+		expect(part.Parent).to.equal(map.fromIds.ROOT)
+		expect(next(unapplied.updated)).to.equal(nil)
+		local moved, problem = map:applyStructuralProperty(part, "Parent", other)
+		expect(moved).to.equal(false)
+		expect(tostring(problem):find("latent incoming links", 1, true) ~= nil).to.equal(true)
+		expect(part.Parent).to.equal(map.fromIds.ROOT)
+		map:stop()
+		root:Destroy()
+	end)
+
+	it("should refuse late physical publication without destroying an exposed detached part during cleanup", function()
+		local root = Instance.new("Folder")
+		local world = Instance.new("WorldModel")
+		world.Parent = root
+		local map = InstanceMap.new()
+		map.forwardSyncPolicy = { Root = root, Services = {}, ExcludedRoots = {} }
+		local detached
+		map.__assignStructuralProperty = function(self, instance, property, value)
+			if property == "Name" then
+				detached = instance
+			end
+			InstanceMap.__assignStructuralProperty(self, instance, property, value)
+		end
+		local success, problem = pcall(reifyInstance, {}, map, {
+			PART = { ClassName = "Part", Name = "Late", Properties = {}, Children = {} },
+		}, "PART", world)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("latent incoming links", 1, true) ~= nil).to.equal(true)
+		expect(detached ~= nil).to.equal(true)
+		expect(detached.Parent).to.equal(nil)
+		expect(map:size()).to.equal(0)
+		-- Cleanup cannot prove the absence of incoming private links after exposure.
+		-- Destroy would clear those references, so the original refusal must survive.
+		expect(pcall(function()
+			detached.Parent = root
+		end)).to.equal(true)
+		map:stop()
+		root:Destroy()
 	end)
 
 	it("should preserve protected joint endpoints during deferred reference assignments", function()

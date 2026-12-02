@@ -7,6 +7,46 @@ return function()
 
 	local container = Instance.new("Folder")
 
+	it(
+		"should report direct and container joint activation moves as unapplied without changing ordinary sync",
+		function()
+			local root = Instance.new("Folder")
+			local destination = Instance.new("Folder")
+			destination.Parent = root
+			local candidate = Instance.new("Folder")
+			candidate.Parent = root
+			local private = Instance.new("Part")
+			private.Parent = root
+			local joint = Instance.new("WeldConstraint")
+			joint.Part1 = private
+			joint.Parent = candidate
+			local map = InstanceMap.new()
+			map:insert("CONTAINER", candidate)
+			map:insert("JOINT", joint)
+			map:insert("DESTINATION", destination)
+			local policy = { Root = root, Services = {}, ExcludedRoots = { [private] = true } }
+			for _, id in { "JOINT", "CONTAINER" } do
+				map.forwardSyncPolicy = policy
+				local instance = map.fromIds[id]
+				local previous = instance.Parent
+				local patch = PatchSet.newEmpty()
+				patch.updated = { { id = id, changedParent = "DESTINATION", changedProperties = {} } }
+				local unapplied = applyPatch(map, patch, function() end, function() end)
+				expect(#unapplied.updated).to.equal(1)
+				expect(unapplied.updated[1].changedParent).to.equal("DESTINATION")
+				expect(instance.Parent).to.equal(previous)
+				expect(map.observedParents[instance]).to.equal(previous)
+				map.forwardSyncPolicy = nil
+				local ordinary = applyPatch(map, patch)
+				expect(#ordinary.updated).to.equal(0)
+				expect(instance.Parent).to.equal(destination)
+				instance.Parent = previous
+			end
+			map:stop()
+			root:Destroy()
+		end
+	)
+
 	for _, drift in { "public parent", "Source", "attribute", "descendant" } do
 		it(`should preserve a pending removal after a {drift} edit while earlier public work yields`, function()
 			local instanceMap = InstanceMap.new()

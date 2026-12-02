@@ -338,7 +338,7 @@ local function applyPatchInner(instanceMap, patch, step, beginMutation, accepted
 					error(problem, 0)
 				end
 			else
-				instance.Parent = nil
+				instanceMap:__assignStructuralProperty(instance, "Parent", nil)
 				finish(true)
 			end
 			instanceMap:removeInstance(instance)
@@ -539,7 +539,7 @@ local function applyPatchInner(instanceMap, patch, step, beginMutation, accepted
 						error(err, 0)
 					end
 				else
-					child.Parent = newInstance
+					instanceMap:__assignStructuralProperty(child, "Parent", newInstance)
 					finish(true)
 				end
 			end
@@ -554,7 +554,7 @@ local function applyPatchInner(instanceMap, patch, step, beginMutation, accepted
 			-- being reparented, like services.
 			replacementStep()
 			local finish = mutationBoundary(instance, "Parent", nil)
-			instance.Parent = nil
+			instanceMap:__assignStructuralProperty(instance, "Parent", nil)
 			finish(true)
 
 			-- This completes your rebuilding a plane mid-flight safety

@@ -48,7 +48,19 @@ local function reifyInstanceInner(deferredRefs, instanceMap, virtualInstances, s
 		if frame.instance == nil then
 			-- Validate the actual intermediate path, not a later move in the patch.
 			ForwardSyncPolicy.validatePublication(policy, frame.parent, virtualInstance.Name)
-			local createSuccess, instance = pcall(Instance.new, virtualInstance.ClassName)
+			-- Protected construction owns only this immediate empty identity, never an
+			-- arbitrary unparented subtree that could have latent incoming private links.
+			local createSuccess, instance
+			if cooperative and policy ~= nil then
+				createSuccess, instance = ForwardSyncPolicy.createPublicInstance(
+					instanceMap,
+					virtualInstance.ClassName,
+					virtualInstance.Name,
+					frame.parent
+				)
+			else
+				createSuccess, instance = pcall(Instance.new, virtualInstance.ClassName)
+			end
 			if not createSuccess then
 				addAllToPatch(unappliedPatch, virtualInstances, frame.id, step)
 				table.remove(pending)
@@ -58,7 +70,9 @@ local function reifyInstanceInner(deferredRefs, instanceMap, virtualInstances, s
 			if not cooperative then
 				created[instance] = frame.id
 			end
-			instance.Name = virtualInstance.Name
+			if not cooperative or policy == nil then
+				instanceMap:__assignStructuralProperty(instance, "Name", virtualInstance.Name)
+			end
 			if policy ~= nil then
 				frame.sourceAccessGuard = function()
 					-- Detached noncooperative frames still belong to their intended public
@@ -70,9 +84,11 @@ local function reifyInstanceInner(deferredRefs, instanceMap, virtualInstances, s
 			end
 			if cooperative then
 				ForwardSyncPolicy.validatePublication(policy, frame.parent, instance.Name)
-				-- Do not yield between parenting and mapping. Every created instance
-				-- is accounted for before the next cancellation boundary.
-				instance.Parent = frame.parent
+				-- Protected instances are already published inside their owned boundary.
+				-- Do not yield before mapping or the next cancellation boundary.
+				if policy == nil then
+					instanceMap:__assignStructuralProperty(instance, "Parent", frame.parent)
+				end
 				ForwardSyncPolicy.validateInstance(policy, instance)
 				instanceMap:insert(frame.id, instance)
 				frame.published = true
@@ -131,7 +147,7 @@ local function reifyInstanceInner(deferredRefs, instanceMap, virtualInstances, s
 				-- Property work (notably Source) can yield even without a budget callback.
 				ForwardSyncPolicy.validateInstance(policy, frame.instance)
 				ForwardSyncPolicy.validatePublication(policy, frame.parent, frame.instance.Name)
-				frame.instance.Parent = frame.parent
+				instanceMap:__assignStructuralProperty(frame.instance, "Parent", frame.parent)
 				ForwardSyncPolicy.validateInstance(policy, frame.instance)
 				instanceMap:insert(frame.id, frame.instance)
 			end
@@ -160,8 +176,15 @@ local function reifyInstance(deferredRefs, instanceMap, virtualInstances, rootId
 		-- objects, including any already-mapped children of a noncooperative frame.
 		for _, frame in pending do
 			local instance = frame.instance
-			if instance ~= nil and not frame.published and instance.Parent == nil then
+			if instance ~= nil and not frame.published then
 				if not pcall(ForwardSyncPolicy.validateRemoval, instanceMap.forwardSyncPolicy, instance) then
+					continue
+				end
+				if instance.Parent ~= nil then
+					continue
+				end
+				local safe, refusal = pcall(ForwardSyncPolicy.physicalBoundary, instanceMap, instance, "Destroy", nil)
+				if not safe or refusal ~= nil then
 					continue
 				end
 				for child, id in created do
@@ -169,7 +192,13 @@ local function reifyInstance(deferredRefs, instanceMap, virtualInstances, rootId
 						instanceMap:removeInstance(child)
 					end
 				end
-				instance:Destroy()
+				-- Recheck after observer teardown; Destroy also performs native detachment.
+				local checked, blocked, check =
+					pcall(ForwardSyncPolicy.physicalBoundary, instanceMap, instance, "Destroy", nil)
+				if checked and blocked == nil then
+					check()
+					instance:Destroy()
+				end
 			end
 		end
 		error(result, 0)

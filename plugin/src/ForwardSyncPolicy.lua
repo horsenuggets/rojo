@@ -14,6 +14,9 @@ const ScriptEditorService = game:GetService("ScriptEditorService")
 
 const ForwardSyncPolicy = {}
 const PROTOCOL_VERSION = 15
+const MAX_PHYSICAL_MEMBERS = 256
+const MAX_PHYSICAL_CHECKS = 4096
+const PHYSICAL_BUDGET = 0.1
 const removalProperties = {}
 
 -- Unlike diff's fuzzy equality, removal evidence must retain exact component values,
@@ -408,11 +411,14 @@ function ForwardSyncPolicy.validateInstance(policy, instance)
 	)
 end
 
-function ForwardSyncPolicy.validateAssignment(policy, instance, propertyName, value)
+function ForwardSyncPolicy.validateAssignment(policy, instance, propertyName, value, check)
 	if policy == nil then
 		return
 	end
-	ForwardSyncPolicy.validateInstance(policy, instance)
+	assert(
+		not ForwardSyncPolicy.excludesInstance(policy, instance, check),
+		"A mutation targets a protected Studio-only subtree."
+	)
 	if isProtectedAncestor(policy, instance) then
 		assert(
 			propertyName ~= "Parent" and (propertyName ~= "Name" or instance == policy.Root),
@@ -421,7 +427,7 @@ function ForwardSyncPolicy.validateAssignment(policy, instance, propertyName, va
 	end
 	if propertyName == "Parent" and value ~= nil then
 		assert(
-			not ForwardSyncPolicy.excludesInstance(policy, value),
+			not ForwardSyncPolicy.excludesInstance(policy, value, check),
 			"A structural assignment would enter a protected Studio-only subtree."
 		)
 		assert(
@@ -435,6 +441,225 @@ function ForwardSyncPolicy.validateAssignment(policy, instance, propertyName, va
 			"A structural assignment would create a protected Studio-only child."
 		)
 	end
+end
+
+-- All physical checks and the final native write must share a non-yielding window.
+-- Returned identities from BasePart connectivity are never inspected, even when mapped.
+-- GetJoints only reports ACTIVE simulation links, so an empty query cannot authorize
+-- moving an existing part between Workspace/WorldModel containers (including nil).
+const function physicalBoundary(instanceMap, instance, propertyName, value, owned)
+	const policy = instanceMap.forwardSyncPolicy
+	if policy == nil then
+		return nil, function() end
+	end
+	local checks = 0
+	const deadline = os.clock() + PHYSICAL_BUDGET
+	const function check()
+		checks += 1
+		assert(
+			checks <= MAX_PHYSICAL_CHECKS and os.clock() < deadline,
+			"Physical assignment verification exceeded its synchronous budget. Assignment was refused."
+		)
+	end
+	if ForwardSyncPolicy.excludesInstance(policy, instance, check) then
+		return "A physical assignment targets a protected Studio-only subtree. Assignment was refused.", check
+	end
+	const descriptor = RbxDom.findCanonicalPropertyDescriptor(instance.ClassName, propertyName)
+	const canonical = if descriptor ~= nil then descriptor.name else propertyName
+	ForwardSyncPolicy.validateAssignment(policy, instance, canonical, value, check)
+	const property = string.lower(canonical)
+	if property == "destroy" then
+		ForwardSyncPolicy.validateRemoval(policy, instance, check)
+		assert(instance.Parent == nil, "Construction cleanup reached a published instance. Destruction was refused.")
+	end
+	if instance:IsA("Model") and property == "scale" then
+		return "Recursive Model scaling is unsupported in protected sessions. Assignment was refused.", check
+	end
+	const mapped = instanceMap.fromInstances
+	const function managedPublic(part)
+		check()
+		-- Membership precedes ALL endpoint/member ancestry or payload access.
+		return type(mapped) == "table"
+			and rawget(mapped, part) ~= nil
+			and not ForwardSyncPolicy.excludesInstance(policy, part, check)
+	end
+	const function connectedParts(part)
+		check()
+		-- Catch only native failure, never cancellation/budget errors or identities.
+		const success, parts = pcall(function()
+			return part:GetConnectedParts(true)
+		end)
+		check()
+		if not success or type(parts) ~= "table" or getmetatable(parts) ~= nil then
+			return nil
+		end
+		return parts
+	end
+	local members = 0
+	const function validateJoint(joint, endpointWrite)
+		const endpoints = { joint.Part0, joint.Part1, if endpointWrite then value else nil }
+		for index = 1, 3 do
+			const endpoint = endpoints[index]
+			if endpoint ~= nil and not managedPublic(endpoint) then
+				return "A rigid-joint endpoint is not known managed-public. Assignment was refused."
+			end
+		end
+		const seen = {}
+		for index = 1, 3 do
+			const endpoint = endpoints[index]
+			if endpoint == nil or seen[endpoint] then
+				continue
+			end
+			seen[endpoint] = true
+			const parts = connectedParts(endpoint)
+			if parts == nil or #parts > MAX_PHYSICAL_MEMBERS then
+				return "The bounded rigid-joint connectivity boundary is unsupported. Assignment was refused."
+			end
+			for _, part in parts do
+				members += 1
+				if members > MAX_PHYSICAL_MEMBERS then
+					return "Rigid-joint connectivity exceeded its member limit. Assignment was refused."
+				end
+				if not managedPublic(part) then
+					return "A rigid-joint component is not known managed-public. Assignment was refused."
+				end
+			end
+		end
+		return nil
+	end
+	const function validatePart(part)
+		if part == owned then
+			-- Only createPublicInstance can supply this exact, immediately constructed
+			-- empty identity. No caller callback, properties, references or yield intervenes.
+			return nil
+		end
+		const parts = connectedParts(part)
+		if parts == nil then
+			return "The physical connectivity boundary is unsupported. Assignment was refused."
+		end
+		if next(parts) ~= nil then
+			return "Joined BasePart writes are unsupported in protected sessions. Assignment was refused."
+		end
+		return nil
+	end
+	const function simulationContainer(node)
+		while node ~= nil do
+			check()
+			assert(
+				not ForwardSyncPolicy.excludesInstance(policy, node, check),
+				"A simulation boundary reached a protected Studio-only subtree. Assignment was refused."
+			)
+			if node:IsA("WorldRoot") then
+				return node
+			end
+			node = node.Parent
+		end
+		return nil
+	end
+	if property == "parent" or property == "destroy" then
+		const oldContainer = simulationContainer(instance.Parent)
+		const newContainer = simulationContainer(value)
+		const pending = { instance }
+		local visited = 0
+		while #pending > 0 do
+			check()
+			const current = table.remove(pending)
+			-- Never traverse or read the payload of an excluded root/descendant.
+			assert(
+				not ForwardSyncPolicy.excludesInstance(policy, current, check),
+				"A physical subtree contains protected Studio-only content. Assignment was refused."
+			)
+			visited += 1
+			if visited > MAX_PHYSICAL_MEMBERS then
+				return "The physical subtree exceeded its member limit. Assignment was refused.", check
+			end
+			local refusal
+			if current:IsA("BasePart") then
+				-- Destroy can clear latent incoming endpoint references even while detached.
+				if property == "destroy" then
+					return "BasePart destruction cannot verify latent incoming links in protected sessions. Cleanup was refused.",
+						check
+				end
+				if oldContainer ~= newContainer and current ~= owned then
+					return "Existing BasePart simulation-container changes are unsupported because latent incoming links cannot be verified. Assignment was refused.",
+						check
+				end
+				refusal = validatePart(current)
+			elseif current:IsA("JointInstance") or current:IsA("WeldConstraint") then
+				refusal = validateJoint(current, false)
+			elseif current:IsA("Constraint") or current:IsA("Attachment") then
+				return "This physical subtree activation boundary is unsupported. Assignment was refused.", check
+			end
+			if refusal ~= nil then
+				return refusal, check
+			end
+			check()
+			const success, children = pcall(function()
+				return current:GetChildren()
+			end)
+			check()
+			if not success or type(children) ~= "table" or getmetatable(children) ~= nil then
+				return "The physical subtree boundary is unsupported. Assignment was refused.", check
+			end
+			for _, child in children do
+				check()
+				if visited + #pending >= MAX_PHYSICAL_MEMBERS then
+					return "The physical subtree exceeded its member limit. Assignment was refused.", check
+				end
+				table.insert(pending, child)
+			end
+		end
+	elseif instance:IsA("BasePart") then
+		-- Every BasePart property is conservative, including all velocity aliases and
+		-- canonical descriptors. Another transform-only allowlist is not a safe fence.
+		const refusal = validatePart(instance)
+		if refusal ~= nil then
+			return refusal, check
+		end
+	elseif instance:IsA("JointInstance") or instance:IsA("WeldConstraint") then
+		const endpointWrite = property == "part0" or property == "part1"
+		if
+			endpointWrite
+			or property == "enabled"
+			or property == "c0"
+			or property == "c1"
+			or property == "transform"
+		then
+			const refusal = validateJoint(instance, endpointWrite)
+			if refusal ~= nil then
+				return refusal, check
+			end
+		end
+	end
+	check()
+	return nil, check
+end
+
+function ForwardSyncPolicy.physicalBoundary(instanceMap, instance, propertyName, value)
+	return physicalBoundary(instanceMap, instance, propertyName, value, nil)
+end
+
+const function assignStructuralProperty(instanceMap, instance, propertyName, value, owned)
+	const refusal, check = physicalBoundary(instanceMap, instance, propertyName, value, owned)
+	assert(refusal == nil, refusal)
+	check()
+	instance[propertyName] = value
+end
+
+function ForwardSyncPolicy.assignStructuralProperty(instanceMap, instance, propertyName, value)
+	assignStructuralProperty(instanceMap, instance, propertyName, value, nil)
+end
+
+-- The proof is lexical and cannot be acquired from an unparented or mapped identity.
+-- Publish before any property work, callbacks or yields can expose this new identity.
+function ForwardSyncPolicy.createPublicInstance(instanceMap, className, name, parent)
+	const success, instance = pcall(Instance.new, className)
+	if not success then
+		return false, instance
+	end
+	assignStructuralProperty(instanceMap, instance, "Name", name, instance)
+	assignStructuralProperty(instanceMap, instance, "Parent", parent, instance)
+	return true, instance
 end
 
 function ForwardSyncPolicy.validateVirtual(policy, instances, rootId, step)

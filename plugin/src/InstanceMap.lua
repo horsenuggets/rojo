@@ -97,7 +97,7 @@ function InstanceMap:setSource(instance, value, completed, serverOperation, acce
 end
 
 function InstanceMap:__assignStructuralProperty(instance, propertyName, value)
-	instance[propertyName] = value
+	ForwardSyncPolicy.assignStructuralProperty(self, instance, propertyName, value)
 end
 
 -- Native signals may still be queued when reconciliation reaches this instance. Capture
@@ -277,7 +277,7 @@ function InstanceMap:destroyInstance(instance, step)
 				error(problem, 0)
 			end
 		else
-			instance.Parent = nil
+			self:__assignStructuralProperty(instance, "Parent", nil)
 		end
 		self:removeInstance(instance)
 		return
@@ -295,7 +295,7 @@ function InstanceMap:destroyInstance(instance, step)
 			error(err, 0)
 		end
 	else
-		instance.Parent = nil
+		self:__assignStructuralProperty(instance, "Parent", nil)
 	end
 
 	-- After the instance is successfully destroyed,
