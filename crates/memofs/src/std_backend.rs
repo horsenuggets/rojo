@@ -103,6 +103,16 @@ impl StdBackend {
             identities,
         })
     }
+
+    fn register_watch(&mut self, path: &Path) -> io::Result<()> {
+        self.watcher
+            .get_mut()
+            .unwrap()
+            .watch(path, RecursiveMode::Recursive)
+            .map_err(io::Error::other)?;
+        self.watches.insert(path.to_path_buf());
+        Ok(())
+    }
 }
 
 impl VfsBackend for StdBackend {
@@ -386,26 +396,37 @@ impl VfsBackend for StdBackend {
         {
             Ok(())
         } else {
-            self.watcher
-                .get_mut()
-                .unwrap()
-                .watch(path, RecursiveMode::Recursive)
-                .map_err(io::Error::other)?;
-            self.watches.insert(path.to_path_buf());
-            Ok(())
+            self.register_watch(path)
         }
     }
 
-    fn unwatch(&mut self, path: &Path) -> io::Result<()> {
-        // Unknown paths can restart the native stream even when unwatch returns an error.
-        if !self.watches.remove(path) {
-            return Ok(());
+    fn refresh_watch(&mut self, path: &Path) -> io::Result<()> {
+        if fs_err::metadata(path)?.is_dir() {
+            // Native rename cleanup can retire a moved inode's descendant watches.
+            // Rearm only the settled destination subtree, not its entire ancestor.
+            self.register_watch(path)?;
         }
-        self.watcher
-            .get_mut()
-            .unwrap()
-            .unwatch(path)
-            .map_err(io::Error::other)
+        Ok(())
+    }
+
+    fn unwatch(&mut self, path: &Path) -> io::Result<()> {
+        let mut watched: Vec<_> = self
+            .watches
+            .iter()
+            .filter(|watched| watched.starts_with(path))
+            .cloned()
+            .collect();
+        // Unknown paths can restart the native stream even when unwatch returns an error.
+        // Retire child registrations first, before a recursive parent removes them.
+        watched.sort_by_key(|watched| std::cmp::Reverse(watched.components().count()));
+        let mut result = Ok(());
+        for watched in watched {
+            self.watches.remove(&watched);
+            if let Err(error) = self.watcher.get_mut().unwrap().unwatch(&watched) {
+                result = Err(io::Error::other(error));
+            }
+        }
+        result
     }
 }
 
@@ -1406,6 +1427,84 @@ mod tests {
                 vfs.commit_event(event).unwrap();
             }
             assert_eq!(vfs.read_to_string(&path).unwrap().as_str(), contents);
+        }
+    }
+
+    #[test]
+    fn moved_descendants_keep_reporting_writes_after_parent_renames() {
+        for index in 0..40 {
+            let root = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(root.path()).unwrap();
+            let parent = root.join("Parent");
+            let tree = parent.join("Tree");
+            let source = tree.join("Child.luau");
+            std::fs::create_dir_all(&tree).unwrap();
+            std::fs::write(&source, "return 1").unwrap();
+            let vfs = crate::Vfs::new(StdBackend::new().unwrap());
+            let receiver = vfs.event_receiver();
+            let commit = |events: &[VfsEvent]| {
+                // The server recovers moves before ordinary ancestor refreshes.
+                for event in events
+                    .iter()
+                    .filter(|event| matches!(event, VfsEvent::Rename { .. }))
+                    .chain(
+                        events
+                            .iter()
+                            .filter(|event| !matches!(event, VfsEvent::Rename { .. })),
+                    )
+                {
+                    vfs.commit_event(event).unwrap();
+                }
+            };
+            vfs.read_dir(&root).unwrap();
+            for path in [&parent, &tree, &source] {
+                vfs.metadata(path).unwrap();
+            }
+            thread::sleep(Duration::from_millis(500));
+
+            let renamed = root.join("Renamed");
+            std::fs::rename(&parent, &renamed).unwrap();
+            let parent_moved = |events: &[VfsEvent]| {
+                events.iter().any(|event| {
+                    matches!(event,
+                    VfsEvent::Rename { to, .. } | VfsEvent::Create(to) if to == &renamed)
+                })
+            };
+            let events = collect_until(&receiver, parent_moved);
+            assert!(parent_moved(&events), "The parent rename was not observed.");
+            commit(&events);
+            vfs.read_dir(&renamed).unwrap();
+            vfs.metadata(renamed.join("Tree")).unwrap();
+
+            let destination = root.join("New/Deep/Tree");
+            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            std::fs::rename(renamed.join("Tree"), &destination).unwrap();
+            let tree_moved = |events: &[VfsEvent]| {
+                events.iter().any(|event| {
+                    matches!(event,
+                    VfsEvent::Rename { to, .. } | VfsEvent::Create(to)
+                    if destination.starts_with(to) && to != &root)
+                })
+            };
+            let events = collect_until(&receiver, tree_moved);
+            assert!(tree_moved(&events), "The descendant move was not observed.");
+            commit(&events);
+            vfs.read_dir(&destination).unwrap();
+            let source = destination.join("Child.luau");
+            std::fs::write(&source, "return 2").unwrap();
+            let changed = |events: &[VfsEvent]| {
+                events.iter().any(|event| {
+                    matches!(event,
+                    VfsEvent::Write(path) | VfsEvent::Create(path) if path == &source)
+                })
+            };
+            let events = collect_until(&receiver, changed);
+            assert!(
+                changed(&events),
+                "The moved source stopped reporting writes on run {}.",
+                index
+            );
+            assert_eq!(vfs.read_to_string(&source).unwrap().as_str(), "return 2");
         }
     }
 

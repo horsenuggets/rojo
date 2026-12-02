@@ -1107,6 +1107,11 @@ impl JobThreadContext {
             {
                 // Writes to intermediate spellings may no longer resolve to a watched
                 // instance. A proven round trip must refresh its final endpoint.
+                let _ = self.vfs.commit_event(&VfsEvent::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
+                    identity: *identity,
+                });
                 ordinary.push(VfsEvent::Write(to.clone()));
                 continue;
             }
@@ -1325,14 +1330,21 @@ impl JobThreadContext {
         renames: &[ObservedRename],
         listings: &mut RenameDirectoryListings,
     ) -> bool {
-        if identity.is_some() && self.vfs.file_identity(created).ok().flatten() != identity {
-            return false;
-        }
         if [removed, created].iter().any(|path| {
             is_keep_file(path)
                 || self.is_in_state_directory(&VfsEvent::Remove(path.to_path_buf()))
                 || self.is_project_file(path)
         }) {
+            return false;
+        }
+        // Even refused identity recovery falls back to reading this destination.
+        // Native coverage must follow the move before an ancestor can mask rewatching.
+        let _ = self.vfs.commit_event(&VfsEvent::Rename {
+            from: removed.to_path_buf(),
+            to: created.to_path_buf(),
+            identity,
+        });
+        if identity.is_some() && self.vfs.file_identity(created).ok().flatten() != identity {
             return false;
         }
         let (Some(removed_parent), Some(removed_name)) = (removed.parent(), removed.file_name())
@@ -1403,7 +1415,6 @@ impl JobThreadContext {
             return false;
         }
         let context = tree.get_metadata(parent).unwrap().context.clone();
-        let _ = self.vfs.commit_event(&VfsEvent::Remove(removed.clone()));
         let Ok(Some(mut snapshot)) = snapshot_from_vfs(&context, &self.vfs, &created) else {
             return false;
         };
