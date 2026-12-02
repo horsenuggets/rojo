@@ -22,7 +22,10 @@ return function()
 					return function(_, class)
 						return class == className
 							or (class == "BasePart" and className == "Part")
-							or (class == "JointInstance" and (className == "Weld" or className == "Motor6D"))
+							or (
+								class == "JointInstance"
+								and (className == "Weld" or className == "Motor" or className == "Motor6D")
+							)
 					end
 				elseif key == "GetDescendants" then
 					return function()
@@ -185,6 +188,65 @@ return function()
 			end
 			expect(fixture.Writes()).to.equal(0)
 			expect(fixture.Queries()).to.equal(0)
+		end
+	end)
+
+	it("should guard Motor scalar joint writes after an endpoint stops being managed-public", function()
+		local motor = physicalFixture("Motor")
+		local endpoint = physicalFixture("Part")
+		local private = privateIdentity()
+		motor.State.Part0 = endpoint.Instance
+		motor.Map.fromInstances[endpoint.Instance] = "ENDPOINT"
+		for _, property in { "DesiredAngle", "MaxVelocity" } do
+			expect(setProperty(motor.Instance, property, 0.5, motor.Map)).to.equal(true)
+			expect(motor.State[property]).to.equal(0.5)
+		end
+		motor.State.Part1 = private
+		for _, property in { "DesiredAngle", "MaxVelocity" } do
+			local success, problem = setProperty(motor.Instance, property, 1, motor.Map)
+			expect(success).to.equal(false)
+			expect(problem.details.message:find("endpoint is not known managed-public", 1, true) ~= nil).to.equal(true)
+		end
+		motor.Map.fromInstances[private] = "STALE"
+		motor.Map.forwardSyncPolicy.ExcludedRoots[private] = true
+		for _, property in { "DesiredAngle", "MaxVelocity" } do
+			expect(setProperty(motor.Instance, property, 1, motor.Map)).to.equal(false)
+			expect(motor.State[property]).to.equal(0.5)
+		end
+		expect(motor.Writes()).to.equal(2)
+		expect(endpoint.Queries()).to.equal(2)
+		motor.Map.forwardSyncPolicy = nil
+		for _, property in { "DesiredAngle", "MaxVelocity" } do
+			expect(setProperty(motor.Instance, property, 1, motor.Map)).to.equal(true)
+			expect(motor.State[property]).to.equal(1)
+		end
+		expect(motor.Writes()).to.equal(4)
+		expect(endpoint.Queries()).to.equal(2)
+	end)
+
+	it("should refuse unsupported Constraint and Attachment scalar writes only in protected sessions", function()
+		for _, case in
+			{
+				{ ClassName = "HingeConstraint", Property = "Enabled", Value = false },
+				{ ClassName = "Attachment", Property = "CFrame", Value = CFrame.new(1, 2, 3) },
+			}
+		do
+			local instance = Instance.new(case.ClassName)
+			local previous = instance[case.Property]
+			local map = {
+				fromInstances = { [instance] = "PUBLIC" },
+				forwardSyncPolicy = { Root = instance, Services = {}, ExcludedRoots = {} },
+			}
+			local success, problem = setProperty(instance, case.Property, case.Value, map)
+			expect(success).to.equal(false)
+			expect(problem.details.message:find("physical scalar assignment boundary is unsupported", 1, true) ~= nil).to.equal(
+				true
+			)
+			expect(instance[case.Property]).to.equal(previous)
+			map.forwardSyncPolicy = nil
+			expect(setProperty(instance, case.Property, case.Value, map)).to.equal(true)
+			expect(instance[case.Property]).to.equal(case.Value)
+			instance:Destroy()
 		end
 	end)
 

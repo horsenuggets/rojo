@@ -617,19 +617,15 @@ const function physicalBoundary(instanceMap, instance, propertyName, value, owne
 			return refusal, check
 		end
 	elseif instance:IsA("JointInstance") or instance:IsA("WeldConstraint") then
+		-- Every joint write needs the same fence, including motor-specific scalar setters.
 		const endpointWrite = property == "part0" or property == "part1"
-		if
-			endpointWrite
-			or property == "enabled"
-			or property == "c0"
-			or property == "c1"
-			or property == "transform"
-		then
-			const refusal = validateJoint(instance, endpointWrite)
-			if refusal ~= nil then
-				return refusal, check
-			end
+		const refusal = validateJoint(instance, endpointWrite)
+		if refusal ~= nil then
+			return refusal, check
 		end
+	elseif instance:IsA("Constraint") or instance:IsA("Attachment") then
+		-- Scalar writes can activate or move links just as structural publication can.
+		return "This physical scalar assignment boundary is unsupported. Assignment was refused.", check
 	end
 	check()
 	return nil, check
