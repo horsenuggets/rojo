@@ -292,6 +292,63 @@ local function build(patch, instanceMap, changeListHeaders, check, fence, start,
 	local tree = Tree.new()
 
 	local knownAncestors = {}
+	local updatesById
+
+	-- Resolve the same virtual/live ancestry used for additions. Structural detail
+	-- cells keep strings, not live references for the UI to inspect after this guard.
+	local function ancestry(parentId, parentObject, destination, stopAtKnown)
+		if destination and updatesById == nil then
+			updatesById = {}
+			for _, change in patch.updated do
+				clock = yieldIfNeeded(clock)
+				check()
+				updatesById[change.id] = change
+			end
+		end
+		local ids, names, seen = {}, {}, {}
+		local previousId
+		while parentId or parentObject do
+			clock = yieldIfNeeded(clock)
+			check()
+			parentObject = parentObject or instanceMap.fromIds[parentId]
+			check(parentObject)
+			local key = parentId or parentObject
+			assert(not seen[key], "Patch ancestry is cyclic.")
+			seen[key] = true
+			if stopAtKnown and knownAncestors[parentId] then
+				previousId = parentId
+				break
+			end
+			if parentId then
+				table.insert(ids, 1, parentId)
+			end
+			local parentData = patch.added[parentId]
+			local update = if destination then updatesById[parentId] else nil
+			if parentData then
+				if not stopAtKnown then
+					table.insert(names, 1, parentData.Name)
+				end
+				parentId, parentObject = parentData.Parent, nil
+			elseif parentObject then
+				if not stopAtKnown and parentObject ~= game then
+					table.insert(
+						names,
+						1,
+						if update and update.changedName then update.changedName else read(parentObject, "Name")
+					)
+				end
+				if update and update.changedParent then
+					parentId, parentObject = update.changedParent, nil
+				else
+					parentObject = read(parentObject, "Parent")
+					parentId = renderMap.fromInstances[parentObject]
+				end
+			else
+				error("Patch destination ancestry is unavailable.", 0)
+			end
+		end
+		return ids, previousId, if #names > 0 then table.concat(names, ".") else "[Unparented]"
+	end
 
 	start("patch.updated")
 	for _, change in patch.updated do
@@ -326,7 +383,7 @@ local function build(patch, instanceMap, changeListHeaders, check, fence, start,
 
 		-- Gather detail text
 		local changeList, changeInfo = nil, nil
-		if next(change.changedProperties) or change.changedName then
+		if next(change.changedProperties) or change.changedName or change.changedParent or change.changedClassName then
 			changeList = {}
 
 			local changeIndex = 0
@@ -337,6 +394,15 @@ local function build(patch, instanceMap, changeListHeaders, check, fence, start,
 
 			-- Gather the changes
 
+			if change.changedParent then
+				local _, _, currentPath = ancestry(nil, read(instance, "Parent"), false, false)
+				local _, _, destinationPath = ancestry(change.changedParent, nil, true, false)
+				addProp("Parent", currentPath, destinationPath)
+			end
+			if change.changedClassName then
+				addProp("ClassName", read(instance, "ClassName"), change.changedClassName)
+				addProp("Identity", "Existing instance", "Destructive replacement (new instance)")
+			end
 			if change.changedName then
 				addProp("Name", read(instance, "Name"), change.changedName)
 			end
@@ -440,34 +506,9 @@ local function build(patch, instanceMap, changeListHeaders, check, fence, start,
 		check()
 
 		-- Gather ancestors from existing DOM or future additions
-		local ancestryIds = {}
-		local parentId = change.Parent
-		local parentData = patch.added[parentId]
-		local parentObject = instanceMap.fromIds[parentId]
-		local previousId = nil
-		while parentId do
-			check(parentObject)
-			if knownAncestors[parentId] then
-				-- We've already added this ancestor
-				previousId = parentId
-				break
-			end
-
-			table.insert(ancestryIds, 1, parentId)
-			knownAncestors[parentId] = true
-			parentId = nil
-
-			if parentData then
-				-- object is parented to an instance that does not exist yet
-				parentId = parentData.Parent
-				parentData = patch.added[parentId]
-				parentObject = instanceMap.fromIds[parentId]
-			elseif parentObject then
-				-- object is parented to an instance that exists
-				parentObject = read(parentObject, "Parent")
-				parentId = renderMap.fromInstances[parentObject]
-				parentData = patch.added[parentId]
-			end
+		local ancestryIds, previousId = ancestry(change.Parent, nil, false, true)
+		for _, ancestorId in ancestryIds do
+			knownAncestors[ancestorId] = true
 		end
 
 		tree:buildAncestryNodes(previousId, ancestryIds, patch, renderMap, check)
@@ -579,7 +620,9 @@ local function updateMetadata(tree, patch, instanceMap, unappliedPatch, check, f
 		for _, change in node.changeList do
 			local property = change[1]
 			local propertyFailedToApply = if property == "Name"
-				then failedChange.changedName ~= nil -- Name is not in changedProperties, so it needs a special case
+				then failedChange.changedName ~= nil
+				elseif property == "Parent" then failedChange.changedParent ~= nil
+				elseif property == "ClassName" or property == "Identity" then failedChange.changedClassName ~= nil
 				else failedChange.changedProperties[property] ~= nil
 
 			if not propertyFailedToApply then

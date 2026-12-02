@@ -1187,6 +1187,7 @@ function App:startSession(reconnectInfo)
 				serverInfo = serverInfo,
 				patch = patch,
 				instanceMap = instanceMap,
+				checkAccess = checkAccess,
 			},
 			toolbarIcon = Assets.Images.PluginButton,
 		})

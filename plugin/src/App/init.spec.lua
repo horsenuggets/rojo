@@ -599,6 +599,7 @@ return function()
 						return session.confirm(instanceMap, patch, {}, accessGuard)
 					end)
 					expect(resume(thread)).to.equal("confirming")
+					expect(app.state.confirmData.checkAccess).to.equal(accessGuard)
 					expect(resume(thread, "Accept")).to.equal("Accept")
 				end
 				session.status(ServeSession.Status.Connected, "Current")

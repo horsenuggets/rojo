@@ -390,6 +390,105 @@ return function()
 		expect(Timer._entries[coroutine.running()]).to.equal(nil)
 	end)
 
+	local function details(node)
+		local result = {}
+		for index = 2, #node.changeList do
+			local row = node.changeList[index]
+			result[row[1]] = row
+		end
+		return result
+	end
+
+	it("should display current and destination ancestry for a parent-only update", function()
+		local map, _, parent = fixture()
+		map:insert("PARENT", parent)
+		local destination = Instance.new("Folder")
+		destination.Name = "Destination"
+		table.insert(instances, destination)
+		map:insert("DESTINATION", destination)
+		local patch = PatchSet.newEmpty()
+		table.insert(patch.updated, { id = "SCRIPT", changedProperties = {}, changedParent = "DESTINATION" })
+		local tree = PatchTree.build(patch, map, { "Property", "Current", "Incoming" })
+		local node = tree:getNode("SCRIPT")
+		local rows = details(node)
+		expect(node.changeInfo.edits).to.equal(1)
+		expect(rows.Parent[2]).to.equal("Unknown ancestor")
+		expect(rows.Parent[3]).to.equal("Destination")
+		-- Deferred UI formatting must not need to inspect a live parent reference.
+		destination.Name = "Later edit"
+		expect(rows.Parent[3]).to.equal("Destination")
+	end)
+
+	it("should disclose old and new classes and destructive identity replacement for a class-only update", function()
+		local map, _, parent = fixture()
+		map:insert("PARENT", parent)
+		local patch = PatchSet.newEmpty()
+		local change = { id = "SCRIPT", changedProperties = {}, changedClassName = "Folder" }
+		table.insert(patch.updated, change)
+		local tree = PatchTree.build(patch, map, { "Property", "Current", "Incoming" })
+		local node = tree:getNode("SCRIPT")
+		local rows = details(node)
+		expect(node.changeInfo.edits).to.equal(2)
+		expect(rows.ClassName[2]).to.equal("ModuleScript")
+		expect(rows.ClassName[3]).to.equal("Folder")
+		expect(rows.Identity[3]).to.equal("Destructive replacement (new instance)")
+		local failed = PatchTree.updateMetadata(tree, patch, map, patch)
+		local failedRows = details(failed:getNode("SCRIPT"))
+		expect(failedRows.ClassName[4].isWarning).to.equal(true)
+		expect(failedRows.Identity[4].isWarning).to.equal(true)
+		expect(failed:getNode("SCRIPT").changeInfo.failed).to.equal(2)
+	end)
+
+	it("should combine structural and scalar details with a destination inside added ancestry", function()
+		local map, _, parent = fixture()
+		map:insert("PARENT", parent)
+		local patch = PatchSet.newEmpty()
+		patch.added.NEW = { Id = "NEW", Parent = "PARENT", Name = "New", ClassName = "Folder", Properties = {} }
+		patch.added.NESTED = { Id = "NESTED", Parent = "NEW", Name = "Nested", ClassName = "Folder", Properties = {} }
+		table.insert(patch.updated, {
+			id = "SCRIPT",
+			changedParent = "NESTED",
+			changedClassName = "Folder",
+			changedName = "Renamed",
+			changedProperties = { Archivable = { Bool = false } },
+		})
+		local tree = PatchTree.build(patch, map, { "Property", "Current", "Incoming" })
+		local node = tree:getNode("SCRIPT")
+		local rows = details(node)
+		expect(node.changeInfo.edits).to.equal(5)
+		expect(rows.Parent[2]).to.equal("Unknown ancestor")
+		expect(rows.Parent[3]).to.equal("Unknown ancestor.New.Nested")
+		expect(rows.ClassName[3]).to.equal("Folder")
+		expect(rows.Identity[3]).to.equal("Destructive replacement (new instance)")
+		expect(rows.Name[3]).to.equal("Renamed")
+		expect(rows.Archivable[3]).to.equal(false)
+		expect(tree:getNode("NESTED").patchType).to.equal("Add")
+	end)
+
+	it("should refuse a move destination that becomes private during path resolution", function()
+		local map, _, parent, leaf = fixture()
+		map:insert("PARENT", parent)
+		local guard, private = protectedGuard()
+		local destination = Instance.new("Folder")
+		destination.Name = "Destination"
+		table.insert(instances, destination)
+		map:insert("DESTINATION", destination)
+		local patch = PatchSet.newEmpty()
+		table.insert(patch.updated, { id = "SCRIPT", changedProperties = {}, changedParent = "DESTINATION" })
+		controlClock(4)
+		local success, tree
+		local thread = coroutine.create(function()
+			success, tree = pcall(PatchTree.build, patch, map, nil, nil, guard)
+		end)
+		expect(resume(thread)).to.equal("building")
+		destination.Parent = private
+		resume(thread)
+		expect(success).to.equal(false)
+		expect(typeof(tree)).to.equal("string")
+		expect(leaf.Parent).to.equal(parent)
+		expect(Timer._entries[thread]).to.equal(nil)
+	end)
+
 	it("should reject a retired empty build and preserve a current empty build", function()
 		local map = fixture()
 		local patch = PatchSet.newEmpty()

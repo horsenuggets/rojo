@@ -134,6 +134,46 @@ function SharedAPI.describeStatus(app)
 	return result
 end
 
+function SharedAPI.describeConfirmation(app, limit, offset)
+	if app == nil then
+		return { success = false, error = "Rojo+ plugin is not loaded" }
+	end
+	if app.state.appStatus ~= "Confirming" then
+		return { success = false, error = "Not in confirming state" }
+	end
+	const confirmData = app.state.confirmData
+	const success, summary = pcall(function()
+		assert(confirmData ~= nil, "Confirmation data is unavailable.")
+		-- Protected confirmations must retain their original guard, never capture a
+		-- fresh baseline here. Ordinary callers may still have no access guard.
+		assert(
+			not (confirmData.serverInfo and confirmData.serverInfo.forwardSyncPolicy) or confirmData.checkAccess ~= nil,
+			"Confirmation access guard is unavailable."
+		)
+		const function check(instance)
+			assert(
+				app.state.appStatus == "Confirming" and app.state.confirmData == confirmData,
+				"Confirmation was replaced."
+			)
+			if confirmData.checkAccess then
+				confirmData.checkAccess(instance)
+			end
+		end
+		return summarizePatch(confirmData.patch, confirmData.instanceMap, limit or 100, offset, check)
+	end)
+	if not success then
+		-- Guard/native errors can themselves contain protected identities. Discard
+		-- both the error and any partial page rather than stringify either of them.
+		return {
+			success = false,
+			error = "Unable to safely summarize this confirmation. Check page arguments or reconnect to review a fresh patch.",
+		}
+	end
+	summary.forwardSyncPolicy = confirmData.serverInfo and confirmData.serverInfo.forwardSyncPolicy
+	summary.success = true
+	return summary
+end
+
 function SharedAPI.register(app)
 	if not RunService:IsEdit() then
 		return
@@ -297,21 +337,7 @@ function SharedAPI.register(app)
 	end
 
 	function api.getConfirmationSummary(limit, offset)
-		if registeredApp == nil then
-			return { success = false, error = "Rojo+ plugin is not loaded" }
-		end
-		if registeredApp.state.appStatus ~= "Confirming" then
-			return {
-				success = false,
-				error = "Not in confirming state, current status is " .. tostring(registeredApp.state.appStatus),
-			}
-		end
-
-		local confirmData = registeredApp.state.confirmData
-		local summary = summarizePatch(confirmData.patch, confirmData.instanceMap, limit or 100, offset)
-		summary.forwardSyncPolicy = confirmData.serverInfo and confirmData.serverInfo.forwardSyncPolicy
-		summary.success = true
-		return summary
+		return SharedAPI.describeConfirmation(registeredApp, limit, offset)
 	end
 
 	function api.getNotifications()
