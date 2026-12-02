@@ -2024,8 +2024,13 @@ mod tests {
         use std::time::Duration;
 
         const TIMEOUT: Duration = Duration::from_secs(10);
-        let (directory, session, id) = recovery_session();
-        session.vfs().set_watch_enabled(false);
+        let (directory, session, id) =
+            recovery_session_with_vfs_factory(serde_json::json!({}), None, || {
+                let vfs = memofs::Vfs::new_default().unwrap();
+                // Unrelated watcher jobs must not contend with the tree lock probes.
+                vfs.set_watch_enabled(false);
+                vfs
+            });
         let draft = serde_json::json!({"sessionId":session.session_id(), "id":id,
             "source":"retained editor", "expectedSource":"baseline", "messageCursor":0});
         let (status, seed) = recovery_call(
@@ -2467,8 +2472,12 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_capture_releases_tree_before_opening_durable_storage() {
         use crate::source_checkpoints::STORE_OPEN_OBSERVER;
-        let (_directory, session, id) = recovery_session();
-        session.vfs().set_watch_enabled(false);
+        let (_directory, session, id) =
+            recovery_session_with_vfs_factory(serde_json::json!({}), None, || {
+                let vfs = memofs::Vfs::new_default().unwrap();
+                vfs.set_watch_enabled(false);
+                vfs
+            });
         let tree = session.tree_handle();
         let observations = std::rc::Rc::new(std::cell::Cell::new(0));
         let observed = observations.clone();
