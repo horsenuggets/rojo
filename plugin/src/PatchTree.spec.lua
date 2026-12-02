@@ -4,6 +4,10 @@ return function()
 	local PatchSet = require(Plugin.PatchSet)
 	local PatchTree = require(Plugin.PatchTree)
 	local Timer = require(Plugin.Timer)
+	local ForwardSyncPolicy = require(Plugin.ForwardSyncPolicy)
+	local ServeSession = require(Plugin.ServeSession)
+	local RbxDom = require(Plugin.Parent.Packages.RbxDom)
+	local originalDescriptor
 	local createSourceSetter = require(Plugin.Reconciler.setSource)
 
 	local maps, instances
@@ -11,11 +15,13 @@ return function()
 
 	beforeEach(function()
 		maps, instances = {}, {}
+		originalDescriptor = RbxDom.findCanonicalPropertyDescriptor
 		environment = getfenv(PatchTree.build)
 		originalOs, originalTask = environment.os, environment.task
 	end)
 
 	afterEach(function()
+		RbxDom.findCanonicalPropertyDescriptor = originalDescriptor
 		environment.os, environment.task = originalOs, originalTask
 		for _, map in maps do
 			map:stop()
@@ -84,6 +90,157 @@ return function()
 		local old = newMap()
 		old:insert("SCRIPT", leaf)
 		return old, newMap, parent, leaf
+	end
+
+	local function protectedGuard()
+		local root = Instance.new("Folder")
+		local private = Instance.new("Folder")
+		private.Parent = root
+		table.insert(instances, root)
+		local policy = ForwardSyncPolicy.new({
+			protocolVersion = 15,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		-- A discovered exclusion remains private even after moving or renaming it.
+		policy.ExcludedRoots[private] = true
+		private.Name = "Renamed exclusion"
+		local preview = { Changed = false, RemovedParents = {} }
+		local session = setmetatable({ __forwardSyncPolicy = policy, __forwardPreview = preview }, ServeSession)
+		return session:__patchTreeGuard(preview), private
+	end
+
+	for _, drift in { false, true } do
+		it(`should guard updated Source reads after an ancestry yield with drift {drift}`, function()
+			local map, _, parent, leaf = fixture()
+			map:insert("PARENT", parent)
+			local guard, private = protectedGuard()
+			local reads, hiddenReads = 0, 0
+			RbxDom.findCanonicalPropertyDescriptor = function(className, property)
+				if property ~= "Source" then
+					return originalDescriptor(className, property)
+				end
+				return {
+					scriptability = "Read",
+					read = function(_, instance)
+						reads += 1
+						if instance:IsDescendantOf(private) then
+							hiddenReads += 1
+						end
+						return true, "Current editor text"
+					end,
+				}
+			end
+			local patch = PatchSet.newEmpty()
+			table.insert(patch.updated, { id = "SCRIPT", changedProperties = { Source = { String = "Incoming" } } })
+			controlClock(2)
+			local success, tree
+			local thread = coroutine.create(function()
+				success, tree = pcall(PatchTree.build, patch, map, { "Property", "Current", "Incoming" }, nil, guard)
+			end)
+			expect(resume(thread)).to.equal("building")
+			if drift then
+				leaf.Parent = private
+			end
+			resume(thread)
+			expect(coroutine.status(thread)).to.equal("dead")
+			expect(success).to.equal(not drift)
+			expect(hiddenReads).to.equal(0)
+			expect(reads).to.equal(if drift then 0 else 1)
+			if not drift then
+				expect(tree:getNode("SCRIPT").changeList[2][2]).to.equal("Current editor text")
+			end
+			expect(Timer._entries[thread]).to.equal(nil)
+		end)
+	end
+
+	for _, path in { "build", "metadata fallback" } do
+		it(`should not read or map an untracked removal ancestor moved during the {path} yield`, function()
+			local map, _, parent, leaf = fixture()
+			map:stop()
+			local guard, private = protectedGuard()
+			local patch = PatchSet.newEmpty()
+			table.insert(patch.removed, leaf)
+			local inserts = 0
+			map.insert = function()
+				inserts += 1
+			end
+			controlClock(2)
+			local success
+			local thread = coroutine.create(function()
+				success = pcall(function()
+					if path == "build" then
+						return PatchTree.build(patch, map, nil, nil, guard)
+					end
+					return PatchTree.updateMetadata(nil, patch, map, PatchSet.newEmpty(), nil, guard)
+				end)
+			end)
+			expect(resume(thread)).to.equal("building")
+			expect(inserts).to.equal(0)
+			parent.Parent = private
+			resume(thread)
+			expect(coroutine.status(thread)).to.equal("dead")
+			expect(success).to.equal(false)
+			expect(inserts).to.equal(0)
+			expect(next(map.fromIds)).to.equal(nil)
+			expect(next(map.fromInstances)).to.equal(nil)
+			expect(Timer._entries[thread]).to.equal(nil)
+		end)
+	end
+
+	it("should discard staged mappings when an earlier removal becomes private during a later branch", function()
+		local map, _, parent, leaf = fixture()
+		map:stop()
+		local guard, private = protectedGuard()
+		local later = Instance.new("Folder")
+		table.insert(instances, later)
+		local patch = PatchSet.newEmpty()
+		patch.removed = { leaf, later }
+		controlClock(3)
+		local success
+		local thread = coroutine.create(function()
+			success = pcall(PatchTree.build, patch, map, nil, nil, guard)
+		end)
+		expect(resume(thread)).to.equal("building")
+		expect(next(map.fromIds)).to.equal(nil)
+		parent.Parent = private
+		resume(thread)
+		expect(success).to.equal(false)
+		expect(next(map.fromIds)).to.equal(nil)
+		expect(next(map.fromInstances)).to.equal(nil)
+		expect(Timer._entries[thread]).to.equal(nil)
+	end)
+
+	for _, valueKind in { "incoming reference", "current reference" } do
+		it(`should refuse a protected {valueKind} rather than retain its identity in the tree`, function()
+			local map, _, parent, leaf = fixture()
+			map:insert("PARENT", parent)
+			local guard, private = protectedGuard()
+			local reference = Instance.new("Folder")
+			reference.Parent = private
+			-- Use a plain lookup for a previously captured identity without observing it.
+			map.fromIds.REFERENCE = reference
+			RbxDom.findCanonicalPropertyDescriptor = function()
+				return {
+					scriptability = "Read",
+					read = function()
+						return true, reference
+					end,
+				}
+			end
+			local patch = PatchSet.newEmpty()
+			table.insert(patch.updated, {
+				id = "SCRIPT",
+				changedProperties = {
+					Value = if valueKind == "incoming reference" then { Ref = "REFERENCE" } else { String = "Public" },
+				},
+			})
+			expect(function()
+				PatchTree.build(patch, map, nil, nil, guard)
+			end).to.throw()
+			expect(leaf.Parent).to.equal(parent)
+			expect(Timer._entries[coroutine.running()]).to.equal(nil)
+		end)
 	end
 
 	for _, phase in { "updated", "removed", "added" } do

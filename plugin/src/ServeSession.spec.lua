@@ -106,6 +106,61 @@ return function()
 		root:Destroy()
 	end)
 
+	it("should pass original preview evidence into confirmation without recapturing it", function()
+		local root = Instance.new("Folder")
+		local policy = require(script.Parent.ForwardSyncPolicy).new({
+			protocolVersion = 15,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		local session = sessionState({
+			__connections = {},
+			__syncDirection = "fs-to-studio",
+			__forwardSyncPolicy = policy,
+			__instanceMap = { fromIds = {}, fromInstances = {} },
+			__updateLoadingText = function() end,
+			__reconciler = {
+				hydrate = function() end,
+				diff = function()
+					return true, { added = {}, updated = {}, removed = {} }
+				end,
+			},
+			__apiContext = {
+				read = function()
+					return Promise.resolve({ messageCursor = 1, instances = {} })
+				end,
+				setMessageCursor = function() end,
+			},
+		}, ServeSession)
+		local called = false
+		session:setConfirmCallback(function(_, _, _, checkAccess)
+			called = true
+			expect(type(checkAccess)).to.equal("function")
+			local preview = session.__forwardPreview
+			checkAccess(root)
+			checkAccess()
+			expect(session.__forwardPreview).to.equal(preview)
+			preview.Changed = true
+			expect(function()
+				checkAccess(root)
+			end).to.throw()
+			preview.Changed = false
+			session:__clearForwardPreview(preview)
+			session:__beginForwardPreview({ added = {}, updated = {}, removed = {} })
+			expect(function()
+				checkAccess(root)
+			end).to.throw()
+			return "Abort"
+		end)
+		local success, problem = pcall(function()
+			expect(session:__initialSync({ rootInstanceId = "ROOT" }):await()).to.equal(false)
+			expect(called).to.equal(true)
+		end)
+		session:__clearForwardPreview(session.__forwardPreview)
+		root:Destroy()
+		assert(success, problem)
+	end)
+
 	for _, replacement in { false, true } do
 		it(
 			`should observe untracked descendants of {if replacement then "class replacements" else "removals"} until confirmation ends`,
@@ -211,6 +266,13 @@ return function()
 					expect(preview.Observed[part].Values.Color).to.equal(Color3.new(1, 0, 0))
 				end
 				local stepped = false
+				local renderGuard
+				session:hookPrecommit(function(_, _, checkAccess)
+					renderGuard = checkAccess
+					expect(type(renderGuard)).to.equal("function")
+					renderGuard(source)
+					expect(session.__forwardPreview).to.equal(preview)
+				end)
 				session.__reconciler.applyPatch = function(
 					reconciler,
 					acceptedPatch,
@@ -239,6 +301,7 @@ return function()
 				end
 				local applied = pcall(session.__applyPatchNow, session, patch)
 				expect(applied).to.equal(false)
+				expect(type(renderGuard)).to.equal("function")
 				expect(stepped).to.equal(true)
 				expect(removed.Parent).to.equal(if drift == "public parent" then secondParent else firstParent)
 				expect(source.Parent).to.equal(removed)

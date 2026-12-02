@@ -1172,11 +1172,35 @@ function ServeSession:__checkForwardPreview(preview, clock)
 	end
 	for instance, parent in preview.RemovedParents do
 		checkDeadline()
+		ForwardSyncPolicy.validateRemoval(self.__forwardSyncPolicy, instance, checkDeadline)
 		assert(
 			(instance.Parent or false) == parent,
 			"A removal target moved during confirmation. Reconnect to review a fresh patch."
 		)
 		checkDeadline()
+	end
+end
+
+-- Keep the captured preview identity, never the session's next preview. Postcommit
+-- views use only the captured policy because application intentionally retires evidence.
+function ServeSession:__patchTreeGuard(preview)
+	local policy = self.__forwardSyncPolicy
+	if policy == nil then
+		return nil
+	end
+	return function(instance)
+		self:__checkForwardPreviewFresh(preview)
+		if instance ~= nil then
+			ForwardSyncPolicy.validateInstance(policy, instance)
+			-- Fence this captured root without rescanning every removal at each read.
+			local parent = preview and preview.RemovedParents[instance]
+			if parent ~= nil then
+				assert(
+					(instance.Parent or false) == parent,
+					"A removal target moved during confirmation. Reconnect to review a fresh patch."
+				)
+			end
+		end
 	end
 end
 
@@ -3367,7 +3391,7 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 			-- Hooks may yield or edit documents. Revalidate intent after they return.
 			for _, callback in self.__precommitCallbacks do
 				checkCurrent()
-				local success, err = pcall(callback, patch, self.__instanceMap)
+				local success, err = pcall(callback, patch, self.__instanceMap, self:__patchTreeGuard(preview))
 				if not success then
 					Log.warn("Precommit hook errored: {}", err)
 				end
@@ -3561,12 +3585,13 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 	Timer.start("postcommitCallbacks")
 	-- Postcommit callbacks can be called with spawn since regardless of firing order, they are
 	-- guaranteed to be called after the commit
+	local checkPatchTreeAccess = self:__patchTreeGuard(nil)
 	for _, callback in self.__postcommitCallbacks do
 		task.spawn(function()
 			if isCurrent ~= nil and not isCurrent() then
 				return
 			end
-			local success, err = pcall(callback, patch, self.__instanceMap, unappliedPatch)
+			local success, err = pcall(callback, patch, self.__instanceMap, unappliedPatch, checkPatchTreeAccess)
 			if not success then
 				Log.warn("Postcommit hook errored: {}", err)
 			end
@@ -3695,7 +3720,8 @@ function ServeSession:__initialSync(serverInfo)
 
 		local userDecision = "Accept"
 		if self.__userConfirmCallback ~= nil then
-			userDecision = self.__userConfirmCallback(self.__instanceMap, catchUpPatch, serverInfo)
+			userDecision =
+				self.__userConfirmCallback(self.__instanceMap, catchUpPatch, serverInfo, self:__patchTreeGuard(preview))
 		end
 		checkCurrent()
 

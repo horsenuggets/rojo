@@ -582,19 +582,21 @@ return function()
 		for _, callback in { "pre", "confirm" } do
 			it(`should pass the {callback} ownership predicate into the real PatchTree builder`, function()
 				local predicate
-				PatchTree.build = function(changes, map, headers, isCurrent)
+				local accessGuard = function() end
+				PatchTree.build = function(changes, map, headers, isCurrent, checkAccess)
+					expect(checkAccess).to.equal(accessGuard)
 					predicate = isCurrent
 					expect(type(isCurrent)).to.equal("function")
 					expect(isCurrent()).to.equal(true)
-					return originalBuild(changes, map, headers, isCurrent)
+					return originalBuild(changes, map, headers, isCurrent, checkAccess)
 				end
 				app:startSession()
 				local session = app.serveSession
 				if callback == "pre" then
-					session.pre(patch, instanceMap)
+					session.pre(patch, instanceMap, accessGuard)
 				else
 					local thread = coroutine.create(function()
-						return session.confirm(instanceMap, patch, {})
+						return session.confirm(instanceMap, patch, {}, accessGuard)
 					end)
 					expect(resume(thread)).to.equal("confirming")
 					expect(resume(thread, "Accept")).to.equal("Accept")
@@ -687,6 +689,62 @@ return function()
 					end
 				)
 			end
+		end
+
+		for _, callback in { "pre", "confirm", "post" } do
+			it(`should visibly refuse a stale {callback} render without waiting or retaining a partial tree`, function()
+				local root = Instance.new("Folder")
+				table.insert(instances, root)
+				local policy = require(Plugin.ForwardSyncPolicy).new({
+					protocolVersion = 15,
+					syncDirection = "fs-to-studio",
+					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+				}, root)
+				local preview = { Changed = false, RemovedParents = {} }
+				local owner = setmetatable({ __forwardSyncPolicy = policy, __forwardPreview = preview }, ServeSession)
+				local guard = owner:__patchTreeGuard(preview)
+				local time = 0
+				patchEnvironment.os = setmetatable({
+					clock = function()
+						time += 0.1
+						return time
+					end,
+				}, { __index = originalOs })
+				patchEnvironment.task = setmetatable({
+					wait = function()
+						coroutine.yield("building")
+					end,
+				}, { __index = originalTask })
+				app:startSession()
+				local session = app.serveSession
+				app.state.patchTree = { partial = true }
+				if callback == "post" then
+					app.state.patchTree = nil -- Exercise updateMetadata's build fallback.
+				end
+				local success, problem
+				local thread = coroutine.create(function()
+					success, problem = pcall(function()
+						if callback == "pre" then
+							return session.pre(patch, instanceMap, guard)
+						elseif callback == "post" then
+							return session.post(patch, instanceMap, PatchSet.newEmpty(), guard)
+						end
+						return session.confirm(instanceMap, patch, {}, guard)
+					end)
+				end)
+				expect(resume(thread)).to.equal("building")
+				preview.Changed = true
+				resume(thread)
+				expect(coroutine.status(thread)).to.equal("dead")
+				expect(success).to.equal(callback ~= "confirm")
+				if callback == "confirm" then
+					expect(problem:find("Reconnect to review a fresh patch", 1, true) ~= nil).to.equal(true)
+				end
+				expect(app.state.patchTree).to.equal(require(Plugin.Parent.Packages.Roact).None)
+				expect(app.state.appStatus).never.to.equal("Confirming")
+				expect(app.notifications[#app.notifications]:find("diff view", 1, true) ~= nil).to.equal(true)
+				expect(Timer._entries[thread]).to.equal(nil)
+			end)
 		end
 
 		it("should not retain a synchronously rejected startup and should preserve its error", function()
