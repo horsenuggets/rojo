@@ -17,6 +17,7 @@ local Timer = require(script.Parent.Timer)
 local ChangeBatcher = require(script.Parent.ChangeBatcher)
 local Config = require(script.Parent.Config)
 local DirectionPolicy = require(script.Parent.DirectionPolicy)
+local ForwardSyncPolicy = require(script.Parent.ForwardSyncPolicy)
 local encodePatchUpdate = require(script.Parent.ChangeBatcher.encodePatchUpdate)
 local getWritablePropertyDescriptor = require(script.Parent.ChangeBatcher.getWritablePropertyDescriptor)
 local InstanceMap = require(script.Parent.InstanceMap)
@@ -30,6 +31,7 @@ local SourceHistory = require(script.Parent.SourceHistory)
 local orderSwaps = require(script.Parent.orderSwaps)
 local yieldBudget = require(script.Parent.yieldBudget)
 
+local FORWARD_PREVIEW_FENCE_SECONDS = 0.1
 local STRUCTURAL_FIELDS = { Name = "changedName", Parent = "changedParent" }
 local Status = strict("Session.Status", {
 	NotStarted = "NotStarted",
@@ -378,19 +380,36 @@ function ServeSession:getSyncDirection()
 	return self.__syncDirection
 end
 
+function ServeSession:getForwardSyncPolicy()
+	return self.__forwardSyncPolicy and self.__forwardSyncPolicy.Raw
+end
+
 function ServeSession:getResumeKey()
-	return self.__resumeKey
+	return if self.__forwardSyncPolicy == nil then self.__resumeKey else nil
 end
 
 -- The retained object owns real references and live Source observation generations.
 -- Reconstructing a map by names here would lose moves, detachments and editor-only nodes.
 function ServeSession:resume(apiContext, marker)
+	assert(
+		self.__forwardSyncPolicy == nil,
+		"Protected forward sync requires a fresh reviewed connection, not automatic resume."
+	)
 	assert(self.__suspended, "Only a suspended directional session can resume.")
 	self.__apiContext = apiContext
 	self.__liveEditMarker = marker
 end
 
 function ServeSession:__negotiateDirection(serverInfo)
+	self.__forwardSyncPolicy = ForwardSyncPolicy.new(serverInfo, game)
+	self.__instanceMap.forwardSyncPolicy = self.__forwardSyncPolicy
+	if self.__forwardSyncPolicy ~= nil then
+		assert(
+			not self.__suspended,
+			"Protected forward sync requires a fresh reviewed connection, not automatic resume."
+		)
+		self.__resumeKey = nil
+	end
 	local direction = DirectionPolicy.negotiate(
 		serverInfo,
 		self.__liveEditMarker,
@@ -416,7 +435,12 @@ function ServeSession:__negotiateDirection(serverInfo)
 	self.__syncDirection = direction
 	self.__twoWaySync = direction ~= "fs-to-studio"
 	self.__apiContext.__syncDirection = direction
-	if self.__resumeKey == nil and self.__liveEditMarker and self.__liveEditMarker.sessionId ~= nil then
+	if
+		self.__forwardSyncPolicy == nil
+		and self.__resumeKey == nil
+		and self.__liveEditMarker
+		and self.__liveEditMarker.sessionId ~= nil
+	then
 		if direction == "studio-to-fs" then
 			assert(
 				workspace:GetAttribute(Config.liveEditBootstrapAttribute) == nil,
@@ -653,6 +677,13 @@ function ServeSession:__queueObservedSource(instance, entry)
 end
 
 function ServeSession:__onInstanceChanged(instance, propertyName, observation)
+	if self.__forwardPreview ~= nil then
+		self.__forwardPreview.Changed = true
+	end
+	if ForwardSyncPolicy.excludesInstance(self.__forwardSyncPolicy, instance) then
+		self:__stopInternal("A managed instance entered a protected Studio-only subtree.")
+		return
+	end
 	if not self.__twoWaySync then
 		return
 	end
@@ -706,6 +737,12 @@ end
 -- An instance appeared under a known parent, which is how instances made in
 -- Studio show up. Like edits, they are held during the initial sync.
 function ServeSession:__onChildAdded(child)
+	if ForwardSyncPolicy.excludesInstance(self.__forwardSyncPolicy, child) then
+		return
+	end
+	if self.__forwardPreview ~= nil then
+		self.__forwardPreview.Changed = true
+	end
 	if not self.__twoWaySync then
 		return
 	end
@@ -987,9 +1024,163 @@ end
 function ServeSession:__syncStep(budget)
 	local startup, apiContext = self.__startup, self.__apiContext
 	return function()
-		if budget() and not self:__isStartupCurrent(startup, apiContext) then
+		if not self:__isStartupCurrent(startup, apiContext) then
 			error(ServeSession.SYNC_CANCELLED, 0)
 		end
+		budget()
+		if not self:__isStartupCurrent(startup, apiContext) then
+			error(ServeSession.SYNC_CANCELLED, 0)
+		end
+	end
+end
+
+function ServeSession:__validateForwardPatch(patch, step)
+	ForwardSyncPolicy.validatePatch(self.__forwardSyncPolicy, patch, self.__instanceMap, step)
+end
+
+function ServeSession:__clearForwardPreview(preview)
+	if preview == nil or self.__forwardPreview ~= preview then
+		return
+	end
+	self.__forwardPreview = nil
+	preview.Cleanup:Disconnect()
+	local index = table.find(self.__connections, preview.Cleanup)
+	if index ~= nil then
+		table.remove(self.__connections, index)
+	end
+end
+
+function ServeSession:__beginForwardPreview(patch, step)
+	if self.__forwardSyncPolicy == nil then
+		return nil
+	end
+	local preview = self.__forwardPreview
+	if preview == nil then
+		preview = { Changed = false, RemovedParents = {}, Observed = {}, Connections = {}, Active = true }
+		self.__forwardPreview = preview
+		preview.Cleanup = {
+			Disconnect = function()
+				if not preview.Active then
+					return
+				end
+				preview.Active = false
+				if self.__forwardPreview == preview then
+					self.__forwardPreview = nil
+				end
+				for _, connection in preview.Connections do
+					connection:Disconnect()
+				end
+				table.clear(preview.Connections)
+				table.clear(preview.Observed)
+				table.clear(preview.RemovedParents)
+				preview.DocumentConnection = nil
+			end,
+		}
+		table.insert(self.__connections, preview.Cleanup)
+	end
+	step = step or self:__syncStep(yieldBudget())
+	local function changed()
+		preview.Changed = true
+	end
+	local function observe(instance)
+		if preview.Observed[instance] then
+			return
+		end
+		ForwardSyncPolicy.validateRemoval(self.__forwardSyncPolicy, instance)
+		preview.Observed[instance] = true
+		table.insert(preview.Connections, instance.Changed:Connect(changed))
+		table.insert(preview.Connections, instance.AttributeChanged:Connect(changed))
+		if instance:IsA("ValueBase") then
+			table.insert(preview.Connections, instance:GetPropertyChangedSignal("Name"):Connect(changed))
+			table.insert(preview.Connections, instance:GetPropertyChangedSignal("Parent"):Connect(changed))
+		end
+	end
+	for _, removed in patch.removed do
+		step()
+		self:__checkForwardPreviewFresh(preview)
+		local instance = if typeof(removed) == "Instance" then removed else self.__instanceMap.fromIds[removed]
+		if instance ~= nil and preview.RemovedParents[instance] == nil then
+			ForwardSyncPolicy.validateRemoval(self.__forwardSyncPolicy, instance)
+			preview.RemovedParents[instance] = instance.Parent or false
+			table.insert(preview.Connections, instance.DescendantAdded:Connect(changed))
+			table.insert(preview.Connections, instance.DescendantRemoving:Connect(changed))
+			observe(instance)
+			ForwardSyncPolicy.visitDescendants(self.__forwardSyncPolicy, instance, function()
+				step()
+				self:__checkForwardPreviewFresh(preview)
+				ForwardSyncPolicy.validateRemoval(self.__forwardSyncPolicy, instance)
+			end, observe)
+		end
+	end
+	if preview.DocumentConnection == nil and next(preview.Observed) ~= nil then
+		preview.DocumentConnection = ScriptEditorService.TextDocumentDidChange:Connect(function(document)
+			if preview.Observed[document:GetScript()] then
+				changed()
+			end
+		end)
+		table.insert(preview.Connections, preview.DocumentConnection)
+	end
+	return preview
+end
+
+-- Walks and Source discovery must not rescan every removal root at each node.
+function ServeSession:__checkForwardPreviewFresh(preview)
+	if preview == nil then
+		return
+	end
+	assert(
+		self.__forwardPreview == preview and not preview.Changed,
+		"The managed Studio tree changed during confirmation. Reconnect to review a fresh patch."
+	)
+end
+
+-- Stage boundaries also fence physical parents in case signals have not run yet.
+-- Do not yield here, since an earlier checked root could move during that yield.
+-- Fail closed on oversized fences; individual engine reads remain noninterruptible.
+function ServeSession:__checkForwardPreview(preview, clock)
+	self:__checkForwardPreviewFresh(preview)
+	if preview == nil then
+		return
+	end
+	clock = clock or os.clock
+	local deadline = clock() + FORWARD_PREVIEW_FENCE_SECONDS
+	local function checkDeadline()
+		assert(
+			clock() < deadline,
+			"Removal target verification exceeded its budget. Reconnect to review a smaller patch."
+		)
+	end
+	for instance, parent in preview.RemovedParents do
+		checkDeadline()
+		assert(
+			(instance.Parent or false) == parent,
+			"A removal target moved during confirmation. Reconnect to review a fresh patch."
+		)
+		checkDeadline()
+	end
+end
+
+function ServeSession:__recordForwardApply(status, message, unapplied)
+	if self.__forwardSyncPolicy == nil then
+		return
+	end
+	local result = {
+		direction = "fs-to-studio",
+		partial = status ~= "Applied",
+		accepted = { removed_instances = {}, added_instances = {}, updated_instances = {} },
+		conflicts = { removed_instances = {}, added_instances = {}, updated_instances = {} },
+		errors = if message then { { kind = "forwardApplyIncomplete", message = message } } else {},
+		unappliedCounts = if unapplied
+			then {
+				added = PatchSet.countInstances({ added = unapplied.added, updated = {}, removed = {} }),
+				removed = #unapplied.removed,
+				updated = #unapplied.updated,
+			}
+			else nil,
+	}
+	table.insert(self.__syncResults, { status = status, result = result })
+	if self.__syncResultCallback ~= nil then
+		self.__syncResultCallback(status, result)
 	end
 end
 
@@ -1450,6 +1641,7 @@ function ServeSession:__captureStructuralChanges(patch)
 end
 
 function ServeSession:__beforeStructuralAssignment(instance, propertyName, value)
+	ForwardSyncPolicy.validateAssignment(self.__forwardSyncPolicy, instance, propertyName, value)
 	if not self.__twoWaySync then
 		return
 	end
@@ -2501,14 +2693,26 @@ end
 
 function ServeSession:__replaceInstances(idList, checkCurrent)
 	local apiContext = self.__apiContext
+	local budgetStep = self:__syncStep(yieldBudget())
 	local function check()
+		if checkCurrent ~= nil then
+			checkCurrent()
+		end
+		budgetStep()
 		if checkCurrent ~= nil then
 			checkCurrent()
 		end
 	end
 	check()
+	self:__validateForwardPatch({ removed = idList, added = {}, updated = {} }, check)
 	if #idList == 0 then
 		return true, PatchSet.newEmpty()
+	end
+	if self.__forwardSyncPolicy ~= nil then
+		-- These endpoints fetch current state independently, not the reviewed revision.
+		-- Keep protected work unapplied rather than importing an unreviewed replacement.
+		Log.warn("Protected forward-sync fallback requires revision-bound replacements and is disabled.")
+		return false
 	end
 	-- It would be annoying if selection went away, so we try to preserve it.
 	local selection = Selection:Get()
@@ -2564,9 +2768,10 @@ function ServeSession:__replaceInstances(idList, checkCurrent)
 	for id, replacement in replacements do
 		local oldInstance = self.__instanceMap.fromIds[id]
 		if not oldInstance then
-			-- TODO: Why would this happen?
+			-- A failed addition may have no original to swap. Keep the batch unapplied
+			-- rather than reporting success for an object that still does not exist.
 			Log.warn("Instance {} not found in InstanceMap during sync replacement", id)
-			continue
+			return false
 		end
 
 		table.insert(swaps, {
@@ -2591,18 +2796,32 @@ function ServeSession:__replaceInstances(idList, checkCurrent)
 		end
 	end
 
+	local replacementsSucceeded = true
 	for _, swap in orderSwaps(swaps) do
+		check()
 		local id, replacement, oldInstance = swap.id, swap.replacement, swap.oldInstance
+		self:__validateForwardPatch({ removed = { id }, added = {}, updated = {} })
 
 		self.__instanceMap:insert(id, replacement)
 		self.__instanceMap:pauseInstance(replacement)
 		Log.trace("Swapping Instance {} out via api/models/ endpoint", id)
 		local oldParent = oldInstance.Parent
+		local childrenTransferred = true
 		for _, child in oldInstance:GetChildren() do
+			check()
+			assert(
+				not ForwardSyncPolicy.excludesInstance(self.__forwardSyncPolicy, oldInstance),
+				"A replacement entered a protected Studio-only subtree."
+			)
+			assert(
+				not ForwardSyncPolicy.excludesChild(self.__forwardSyncPolicy, oldInstance, child),
+				"A replacement would move a protected Studio-only child."
+			)
 			self.__instanceMap:pauseInstance(child)
 			-- Some children cannot be reparented, such as a TouchTransmitter
 			local reparentSuccess, reparentError = attemptReparent(self.__instanceMap, child, replacement)
 			if not reparentSuccess then
+				childrenTransferred = false
 				Log.warn(
 					"Could not reparent child {} of instance {} during sync replacement: {}",
 					child.Name,
@@ -2615,10 +2834,21 @@ function ServeSession:__replaceInstances(idList, checkCurrent)
 		-- ChangeHistoryService doesn't like it if an Instance has been
 		-- Destroyed. So, we have to accept the potential memory hit and
 		-- just set the parent to `nil`.
-		local deleteSuccess, deleteError = attemptReparent(self.__instanceMap, oldInstance, nil)
-		local replaceSuccess, replaceError = attemptReparent(self.__instanceMap, replacement, oldParent)
+		check()
+		assert(
+			not ForwardSyncPolicy.excludesInstance(self.__forwardSyncPolicy, oldInstance),
+			"A replacement entered a protected Studio-only subtree."
+		)
+		local deleteSuccess, deleteError
+		local replaceSuccess, replaceError
+		if childrenTransferred then
+			deleteSuccess, deleteError = attemptReparent(self.__instanceMap, oldInstance, nil)
+			replaceSuccess, replaceError = attemptReparent(self.__instanceMap, replacement, oldParent)
+		end
 
-		if not (deleteSuccess and replaceSuccess) then
+		if not (childrenTransferred and deleteSuccess and replaceSuccess) then
+			replacementsSucceeded = false
+			replacementByOld[oldInstance] = nil
 			Log.warn(
 				"Could not swap instances {} and {} during sync replacement: {}",
 				oldInstance.Name,
@@ -2633,8 +2863,13 @@ function ServeSession:__replaceInstances(idList, checkCurrent)
 			attemptReparent(self.__instanceMap, oldInstance, oldParent)
 			self.__instanceMap:insert(id, oldInstance)
 
-			-- Our replacement should never have existed in the first place, so we can just destroy it.
-			replacement:Destroy()
+			-- Do not destroy retained children if their restoration also failed.
+			if #replacement:GetChildren() == 0 then
+				replacement:Destroy()
+			else
+				attemptReparent(self.__instanceMap, replacement, nil)
+				Log.warn("Could not restore all children of instance {} after a failed replacement.", oldInstance.Name)
+			end
 			continue
 		end
 
@@ -2653,19 +2888,35 @@ function ServeSession:__replaceInstances(idList, checkCurrent)
 		-- replacement, so restore order there instead.
 		local targetParent = replacementByOld[parent] or parent
 		for _, oldChild in originalChildren do
+			check()
 			local child = replacementByOld[oldChild] or oldChild
+			if ForwardSyncPolicy.excludesChild(self.__forwardSyncPolicy, targetParent, child) then
+				continue
+			end
 			if child.Parent == targetParent then
-				-- Reassigning Parent appends the child, so walking the original
-				-- order rebuilds GetChildren().
-				attemptReparent(self.__instanceMap, child, targetParent)
+				-- Assigning the same Parent is a no-op. Detach and restore each child
+				-- to append it in the captured order, without yielding between assignments.
+				local detached = attemptReparent(self.__instanceMap, child, nil)
+				local orderSuccess = detached and attemptReparent(self.__instanceMap, child, targetParent)
+				if not orderSuccess then
+					replacementsSucceeded = false
+					-- A failed append must not silently strand an otherwise retained child.
+					if child.Parent ~= targetParent then
+						attemptReparent(self.__instanceMap, child, targetParent)
+					end
+				end
+			else
+				replacementsSucceeded = false
 			end
 		end
 	end
 
-	local patchApplySuccess, unappliedPatch = pcall(self.__reconciler.applyPatch, self.__reconciler, refPatch)
+	self:__validateForwardPatch(refPatch, check)
+	local patchApplySuccess, unappliedPatch = pcall(self.__reconciler.applyPatch, self.__reconciler, refPatch, check)
 	if patchApplySuccess then
 		Selection:Set(selection)
-		return true, unappliedPatch
+		-- A partial swap must not clear the caller's original unapplied entries.
+		return replacementsSucceeded, unappliedPatch
 	else
 		error(unappliedPatch)
 	end
@@ -2691,12 +2942,43 @@ end
 
 function ServeSession:__checkpointDisplacedSources(patch, publicationCursor, isCurrent)
 	local apiContext = self.__apiContext
+	local preview = self.__forwardPreview
 	local function checkCurrent()
 		if isCurrent ~= nil and not isCurrent() then
 			error(ServeSession.SYNC_CANCELLED, 0)
 		end
+		self:__checkForwardPreviewFresh(preview)
+	end
+	local function checkReadable(instance)
+		checkCurrent()
+		assert(
+			not ForwardSyncPolicy.excludesInstance(self.__forwardSyncPolicy, instance),
+			"Source discovery reached a protected Studio-only subtree."
+		)
+	end
+	-- Editor helpers may yield. Recheck both freshness and membership before the
+	-- next inspection, not merely when application eventually reaches its fence.
+	local function hasOpenDocument(instance)
+		checkReadable(instance)
+		local open = self:__hasOpenScriptDocument(instance)
+		checkReadable(instance)
+		return open
+	end
+	local function readSource(instance)
+		checkReadable(instance)
+		local source = self:__readEditorSource(instance)
+		checkReadable(instance)
+		return source
+	end
+	local function guardedStep()
+		local step = self:__syncStep(yieldBudget())
+		return function()
+			step()
+			checkCurrent()
+		end
 	end
 	checkCurrent()
+	self:__validateForwardPatch(patch, guardedStep())
 	if self.__syncDirection == "fs-to-studio" then
 		if not self.__initialSourceRecovery then
 			return nil
@@ -2705,13 +2987,12 @@ function ServeSession:__checkpointDisplacedSources(patch, publicationCursor, isC
 		-- takeover of an open draft rather than overwrite it or issue a forbidden write.
 		local preservationError = "An open script document would be replaced during filesystem-only startup. "
 			.. "Save or copy its draft before reconnecting; the document was retained without writing a recovery checkpoint."
-		local step = self:__syncStep(yieldBudget())
+		local step = guardedStep()
 		local function displacesDocument(instance, expected)
 			step()
-			checkCurrent()
-			if instance:IsA("LuaSourceContainer") and self:__hasOpenScriptDocument(instance) then
-				local source = self:__readEditorSource(instance)
-				checkCurrent()
+			checkReadable(instance)
+			if instance:IsA("LuaSourceContainer") and hasOpenDocument(instance) then
+				local source = readSource(instance)
 				return expected == nil or source ~= expected
 			end
 			return false
@@ -2720,6 +3001,7 @@ function ServeSession:__checkpointDisplacedSources(patch, publicationCursor, isC
 			local instance = self.__instanceMap.fromIds[update.id]
 			local source = update.changedProperties and update.changedProperties.Source
 			if instance ~= nil then
+				checkReadable(instance)
 				if update.changedClassName ~= nil and update.changedClassName ~= instance.ClassName then
 					if displacesDocument(instance) then
 						return Promise.reject(preservationError)
@@ -2736,10 +3018,11 @@ function ServeSession:__checkpointDisplacedSources(patch, publicationCursor, isC
 				if displacesDocument(root) then
 					return Promise.reject(preservationError)
 				end
-				for _, instance in root:GetDescendants() do
-					if displacesDocument(instance) then
-						return Promise.reject(preservationError)
-					end
+				local safe = ForwardSyncPolicy.visitDescendants(self.__forwardSyncPolicy, root, step, function(instance)
+					return not displacesDocument(instance)
+				end)
+				if not safe then
+					return Promise.reject(preservationError)
 				end
 			end
 			checkCurrent()
@@ -2748,12 +3031,14 @@ function ServeSession:__checkpointDisplacedSources(patch, publicationCursor, isC
 	end
 	local targets = {}
 	local untrackedDocument = false
+	local sourceStep = guardedStep()
 	local function discover(instance)
-		checkCurrent()
+		sourceStep()
+		checkReadable(instance)
 		if
 			not self.__initialSourceRecovery
 			or not instance:IsA("LuaSourceContainer")
-			or not self:__hasOpenScriptDocument(instance)
+			or not hasOpenDocument(instance)
 		then
 			return
 		end
@@ -2765,8 +3050,7 @@ function ServeSession:__checkpointDisplacedSources(patch, publicationCursor, isC
 		checkCurrent()
 		if self.__sourceDrafts[id] == nil then
 			local revision = self:__sourceRevision(id, instance)
-			local source = self:__readEditorSource(instance)
-			checkCurrent()
+			local source = readSource(instance)
 			self.__sourceDrafts[id] = {
 				Instance = instance,
 				Revision = revision,
@@ -2790,7 +3074,7 @@ function ServeSession:__checkpointDisplacedSources(patch, publicationCursor, isC
 				draft
 				and draft.Instance == instance
 				and origin == "Independent"
-				and self:__readEditorSource(instance) ~= value.String
+				and readSource(instance) ~= value.String
 			then
 				targets[update.id] = { Draft = draft, Expected = value.String }
 			end
@@ -2813,9 +3097,7 @@ function ServeSession:__checkpointDisplacedSources(patch, publicationCursor, isC
 		for root, descendants in replaced do
 			discover(root)
 			if descendants and self.__initialSourceRecovery then
-				for _, instance in root:GetDescendants() do
-					discover(instance)
-				end
+				ForwardSyncPolicy.visitDescendants(self.__forwardSyncPolicy, root, sourceStep, discover)
 			end
 		end
 		if untrackedDocument then
@@ -2838,8 +3120,7 @@ function ServeSession:__checkpointDisplacedSources(patch, publicationCursor, isC
 	for id, target in targets do
 		checkCurrent()
 		local draft = target.Draft
-		local source = self:__readEditorSource(draft.Instance)
-		checkCurrent()
+		local source = readSource(draft.Instance)
 		if draft.CheckpointSource == source then
 			continue
 		end
@@ -2859,7 +3140,7 @@ function ServeSession:__checkpointDisplacedSources(patch, publicationCursor, isC
 					end
 					if
 						self.__instanceMap.fromIds[id] ~= draft.Instance
-						or self:__readEditorSource(draft.Instance) ~= source
+						or readSource(draft.Instance) ~= source
 						or self.__sourceDrafts[id] ~= draft
 					then
 						return Promise.reject(
@@ -2973,32 +3254,86 @@ function ServeSession:__applyPatchNow(patch, publicationCursor, prepared, isCurr
 	self.__sourceApplyBatches[thread] = operations
 	local success, result = pcall(self.__applyPatchBody, self, patch, publicationCursor, prepared, isCurrent)
 	self.__sourceApplyBatches[thread] = previous
+	if operations.FinishRecording ~= nil then
+		operations.FinishRecording()
+	end
 	if not success then
+		self:__recordForwardApply(
+			"Failed",
+			"Application stopped and may be partial. " .. tostring(result),
+			operations.Unapplied
+		)
 		error(result, 0)
 	end
 	local function awaitOperations()
 		if isCurrent ~= nil and not isCurrent() then
 			return Promise.reject(ServeSession.SYNC_CANCELLED)
 		end
-		return self:__awaitSourceOperations(operations)
+		local completion = self:__awaitSourceOperations(operations)
+		if self.__forwardSyncPolicy ~= nil then
+			return Promise.resolve(completion):andThen(function()
+				if isCurrent ~= nil and not isCurrent() then
+					return Promise.reject(ServeSession.SYNC_CANCELLED)
+				end
+				self:__recordForwardApply("Applied")
+			end)
+		end
+		return completion
 	end
-	if result ~= nil then
-		return result:andThen(awaitOperations)
+	local completion = if result ~= nil then result:andThen(awaitOperations) else awaitOperations()
+	if self.__forwardSyncPolicy ~= nil and completion ~= nil then
+		return completion:catch(function(problem)
+			self:__recordForwardApply("Failed", "Application stopped and may be partial. " .. tostring(problem))
+			return Promise.reject(problem)
+		end)
 	end
-	return awaitOperations()
+	return completion
 end
 
 function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCurrent)
 	local historyRecording
+	local removalGuards = {}
+	local removalRoots = {}
+	local removalsChanged = false
+	local function finishRecording()
+		for _, connection in removalGuards do
+			connection:Disconnect()
+		end
+		table.clear(removalGuards)
+		if historyRecording ~= nil then
+			local recording = historyRecording
+			historyRecording = nil
+			ChangeHistoryService:FinishRecording(recording, Enum.FinishRecordingOperation.Commit)
+		end
+	end
+	local operations = self.__sourceApplyBatches and self.__sourceApplyBatches[coroutine.running()]
+	if operations ~= nil then
+		operations.FinishRecording = finishRecording
+	end
+	local budgetStep = self:__syncStep(yieldBudget())
 	local function checkCurrent()
-		if isCurrent ~= nil and not isCurrent() then
+		local current, problem = pcall(budgetStep)
+		if not current or (isCurrent ~= nil and not isCurrent()) then
 			if historyRecording then
-				ChangeHistoryService:FinishRecording(historyRecording, Enum.FinishRecordingOperation.Commit)
+				finishRecording()
+				historyRecording = nil
 			end
-			error(ServeSession.SYNC_CANCELLED, 0)
+			error(if current then ServeSession.SYNC_CANCELLED else problem, 0)
+		end
+		if removalsChanged then
+			removalsChanged = false
+			for _, root in removalRoots do
+				assert(
+					not ForwardSyncPolicy.excludesInstance(self.__forwardSyncPolicy, root),
+					"A removal target entered a protected Studio-only subtree during application."
+				)
+			end
 		end
 	end
 	checkCurrent()
+	self:__checkForwardPreview(self.__forwardPreview)
+	self:__validateForwardPatch(patch, checkCurrent)
+	self:__checkForwardPreview(self.__forwardPreview)
 	self:__keepUndoneDeletions(patch)
 	patch = self:__protectLocalProperties(patch, publicationCursor)
 	checkCurrent()
@@ -3025,11 +3360,14 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 	checkCurrent()
 	patch = self:__protectLocalProperties(patch, publicationCursor)
 	checkCurrent()
+	self:__validateForwardPatch(patch, checkCurrent)
+	self:__checkForwardPreview(self.__forwardPreview)
 	local checkpoint = self:__checkpointDisplacedSources(patch, publicationCursor, isCurrent)
 	checkCurrent()
+	self:__checkForwardPreview(self.__forwardPreview)
 	if checkpoint ~= nil then
 		if historyRecording then
-			ChangeHistoryService:FinishRecording(historyRecording, Enum.FinishRecordingOperation.Commit)
+			finishRecording()
 		end
 		return checkpoint:andThen(function()
 			return self:__applyPatchNow(patch, publicationCursor, true, isCurrent)
@@ -3042,11 +3380,31 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 			addedBefore[id] = self.__instanceMap.fromIds[id] or false
 		end
 	end
-	local patchApplySuccess, unappliedPatch = pcall(self.__reconciler.applyPatch, self.__reconciler, patch)
+	self:__validateForwardPatch(patch, checkCurrent)
+	self:__checkForwardPreview(self.__forwardPreview)
+	self:__clearForwardPreview(self.__forwardPreview)
+	if self.__forwardSyncPolicy ~= nil then
+		for _, removed in patch.removed do
+			checkCurrent()
+			self:__validateForwardPatch({ removed = { removed }, added = {}, updated = {} })
+			local root = if typeof(removed) == "Instance" then removed else self.__instanceMap.fromIds[removed]
+			if root ~= nil and typeof(root) == "Instance" then
+				table.insert(removalRoots, root)
+				table.insert(
+					removalGuards,
+					root.AncestryChanged:Connect(function()
+						removalsChanged = true
+					end)
+				)
+			end
+		end
+	end
+	local patchApplySuccess, unappliedPatch =
+		pcall(self.__reconciler.applyPatch, self.__reconciler, patch, checkCurrent)
 	checkCurrent()
 	if not patchApplySuccess then
 		if historyRecording then
-			ChangeHistoryService:FinishRecording(historyRecording, Enum.FinishRecordingOperation.Commit)
+			finishRecording()
 		end
 		-- This might make a weird stack trace but the only way applyPatch can
 		-- fail is if a bug occurs so it's probably fine.
@@ -3057,7 +3415,7 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 		-- Fallback serializes the current disk tree, not this accepted publication.
 		-- It could import independent filesystem corrections across the direction gate.
 		if historyRecording then
-			ChangeHistoryService:FinishRecording(historyRecording, Enum.FinishRecordingOperation.Commit)
+			finishRecording()
 		end
 		error(
 			"Studio-only normalization could not be applied safely. Drafts were retained without fetching live filesystem replacements. Preserve/export this place before rebuilding.",
@@ -3116,6 +3474,17 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 			"Could not apply all changes requested by the Rojo+ server:\n{}",
 			PatchSet.humanSummary(self.__instanceMap, unappliedPatch)
 		)
+		if self.__forwardSyncPolicy ~= nil then
+			if operations ~= nil then
+				operations.Unapplied = unappliedPatch
+			end
+			error(
+				"The protected forward-sync patch was not completely applied. "
+					.. "Current-state replacement fallback is disabled because it is not bound to the reviewed revision. "
+					.. "Inspect the partial result before reconnecting.",
+				0
+			)
+		end
 	end
 
 	-- A metadata-only context refresh may change authored/emitted transforms without
@@ -3214,7 +3583,7 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 		end
 	end
 	if historyRecording then
-		ChangeHistoryService:FinishRecording(historyRecording, Enum.FinishRecordingOperation.Commit)
+		finishRecording()
 	end
 	return nil
 end
@@ -3248,6 +3617,7 @@ function ServeSession:__initialSync(serverInfo)
 		-- Both walks cover the whole place, which on a large one outlasts
 		-- Studio's script timeout unless they yield along the way.
 		local step = self:__syncStep(yieldBudget())
+		local preview = self:__beginForwardPreview(PatchSet.newEmpty())
 		self.__reconciler:hydrate(readResponseBody.instances, serverInfo.rootInstanceId, game, step)
 		checkCurrent()
 
@@ -3301,6 +3671,14 @@ function ServeSession:__initialSync(serverInfo)
 		end
 
 		Log.trace("Computed hydration patch: {:#?}", debugPatch(catchUpPatch))
+		self:__beginForwardPreview(catchUpPatch)
+		self:__checkForwardPreview(preview)
+		if self.__forwardSyncPolicy and self.__forwardSyncPolicy.Raw.requireInitialConfirmation then
+			assert(
+				self.__userConfirmCallback ~= nil,
+				"Protected forward sync requires an explicit confirmation callback."
+			)
+		end
 
 		local userDecision = "Accept"
 		if self.__userConfirmCallback ~= nil then
@@ -3367,6 +3745,9 @@ function ServeSession:__initialSync(serverInfo)
 			checkCurrent()
 			return apiContext:write(inversePatch, nil, "Studio")
 		elseif userDecision == "Accept" then
+			self:__checkForwardPreview(preview)
+			self:__validateForwardPatch(catchUpPatch, step)
+			self:__checkForwardPreview(preview)
 			local recovery = {}
 			self.__initialSourceRecovery = recovery
 			return Promise.try(function()
@@ -3376,6 +3757,7 @@ function ServeSession:__initialSync(serverInfo)
 				if self.__initialSourceRecovery == recovery then
 					self.__initialSourceRecovery = nil
 				end
+				self:__clearForwardPreview(preview)
 			end)
 		else
 			return Promise.reject("Invalid user decision: " .. userDecision)
@@ -3388,7 +3770,10 @@ function ServeSession:__stopInternal(err)
 		return
 	end
 	self.__status = Status.Disconnected
-	local resumable = self.__resumeKey ~= nil
+	local resumable = self:getResumeKey() ~= nil
+	if not resumable then
+		self.__resumeKey, self.__suspended = nil, nil
+	end
 	if resumable then
 		if not self.__suspended then
 			self.__resumeCursor = self.__apiContext:getMessageCursor()

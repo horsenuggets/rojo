@@ -1,10 +1,379 @@
 return function()
 	local applyPatch = require(script.Parent.applyPatch)
 
+	local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
 	local InstanceMap = require(script.Parent.Parent.InstanceMap)
 	local PatchSet = require(script.Parent.Parent.PatchSet)
 
 	local container = Instance.new("Folder")
+
+	it("should propagate cancellation between updates without leaving update suppression", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local first = Instance.new("Folder")
+		local second = Instance.new("Folder")
+		first.Parent = root
+		second.Parent = root
+		instanceMap:insert("FIRST", first)
+		instanceMap:insert("SECOND", second)
+		local patch = PatchSet.newEmpty()
+		patch.updated = {
+			{ id = "FIRST", changedName = "Applied", changedProperties = {} },
+			{ id = "SECOND", changedName = "NotApplied", changedProperties = {} },
+		}
+		local cancelled = {}
+		local success, problem = pcall(applyPatch, instanceMap, patch, function()
+			if first.Name == "Applied" then
+				error(cancelled, 0)
+			end
+		end)
+		expect(success).to.equal(false)
+		expect(problem).to.equal(cancelled)
+		expect(first.Name).to.equal("Applied")
+		expect(second.Name).to.equal("Folder")
+		expect(next(instanceMap.pausedUpdateInstances)).to.equal(nil)
+		expect(instanceMap.fromIds.FIRST).to.equal(first)
+		expect(instanceMap.fromInstances[first]).to.equal("FIRST")
+		instanceMap:stop()
+		root:Destroy()
+	end)
+
+	it("should stop a partial removal without swallowing cancellation or applying references", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local first = Instance.new("Folder")
+		local second = Instance.new("Folder")
+		local reference = Instance.new("ObjectValue")
+		first.Parent = root
+		second.Parent = root
+		instanceMap:insert("ROOT", root)
+		instanceMap:insert("FIRST", first)
+		instanceMap:insert("SECOND", second)
+		instanceMap:insert("REFERENCE", reference)
+		local patch = PatchSet.newEmpty()
+		patch.removed = { "ROOT" }
+		patch.updated = { { id = "REFERENCE", changedProperties = { Value = { Ref = "SECOND" } } } }
+		local cancelled = {}
+		local success, problem = pcall(applyPatch, instanceMap, patch, function()
+			if instanceMap.fromIds.FIRST == nil or instanceMap.fromIds.SECOND == nil then
+				error(cancelled, 0)
+			end
+		end)
+		expect(success).to.equal(false)
+		expect(problem).to.equal(cancelled)
+		local retired = if instanceMap.fromIds.FIRST == nil then first else second
+		local retained = if retired == first then second else first
+		expect(instanceMap.fromInstances[retired]).to.equal(nil)
+		expect(instanceMap.instancesToSignal[retired]).to.equal(nil)
+		expect(instanceMap.fromInstances[retained] ~= nil).to.equal(true)
+		expect(first.Parent).to.equal(root)
+		expect(second.Parent).to.equal(root)
+		expect(instanceMap.fromIds.ROOT).to.equal(root)
+		expect(reference.Value).to.equal(nil)
+		expect(next(instanceMap.pausedUpdateInstances)).to.equal(nil)
+		instanceMap:stop()
+		root:Destroy()
+		reference:Destroy()
+	end)
+
+	it("should preserve moved children and deferred references during budgeted ancestor removal", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local removed = Instance.new("Folder")
+		local retained = Instance.new("Folder")
+		local reference = Instance.new("ObjectValue")
+		removed.Parent = root
+		retained.Parent = removed
+		reference.Parent = root
+		instanceMap:insert("ROOT", root)
+		instanceMap:insert("REMOVED", removed)
+		instanceMap:insert("RETAINED", retained)
+		instanceMap:insert("REFERENCE", reference)
+		local patch = PatchSet.newEmpty()
+		patch.removed = { "REMOVED" }
+		patch.updated = {
+			{ id = "RETAINED", changedParent = "ROOT", changedProperties = {} },
+			{ id = "REFERENCE", changedProperties = { Value = { Ref = "RETAINED" } } },
+		}
+		local steps = 0
+		local unapplied = applyPatch(instanceMap, patch, function()
+			steps += 1
+		end)
+		expect(PatchSet.isEmpty(unapplied)).to.equal(true)
+		expect(steps > 4).to.equal(true)
+		expect(retained.Parent).to.equal(root)
+		expect(reference.Value).to.equal(retained)
+		expect(instanceMap.fromIds.RETAINED).to.equal(retained)
+		expect(instanceMap.fromIds.REMOVED).to.equal(nil)
+		expect(removed.Parent).to.equal(nil)
+		instanceMap:stop()
+		removed:Destroy()
+		root:Destroy()
+	end)
+
+	it("should propagate removal hierarchy failures before detachment or deferred references", function()
+		local instanceMap = InstanceMap.new()
+		local outer = Instance.new("Folder")
+		local root = Instance.new("Folder")
+		local child = Instance.new("Folder")
+		local incoming = Instance.new("Folder")
+		local reference = Instance.new("ObjectValue")
+		root.Parent = outer
+		child.Parent = root
+		incoming.Parent = outer
+		reference.Parent = outer
+		instanceMap:insert("ROOT", root)
+		instanceMap:insert("CHILD", child)
+		instanceMap:insert("INCOMING", incoming)
+		instanceMap:insert("REFERENCE", reference)
+		local patch = PatchSet.newEmpty()
+		patch.removed = { "ROOT" }
+		patch.updated = { { id = "REFERENCE", changedProperties = { Value = { Ref = "INCOMING" } } } }
+		local success, problem = pcall(applyPatch, instanceMap, patch, function()
+			if instanceMap.fromIds.CHILD == nil then
+				incoming.Parent = root
+			end
+		end)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("removal hierarchy changed", 1, true) ~= nil).to.equal(true)
+		expect(root.Parent).to.equal(outer)
+		expect(instanceMap.fromIds.ROOT).to.equal(root)
+		expect(instanceMap.fromIds.INCOMING).to.equal(incoming)
+		expect(instanceMap.instancesToSignal[child]).to.equal(nil)
+		expect(reference.Value).to.equal(nil)
+		expect(next(instanceMap.pausedUpdateInstances)).to.equal(nil)
+		instanceMap:stop()
+		outer:Destroy()
+	end)
+
+	it("should refuse an excluded intermediate class replacement despite a legal final move", function()
+		for _, cooperative in { false, true } do
+			local instanceMap = InstanceMap.new()
+			local root = Instance.new("Folder")
+			local storage = Instance.new("Folder")
+			storage.Name = "ServerStorage"
+			storage.Parent = root
+			local previous = Instance.new("Folder")
+			previous.Name = "Public"
+			previous.Parent = storage
+			local destination = Instance.new("Folder")
+			destination.Parent = storage
+			instanceMap:insert("ROOT", root)
+			instanceMap:insert("STORAGE", storage)
+			instanceMap:insert("REPLACED", previous)
+			instanceMap:insert("DESTINATION", destination)
+			instanceMap.forwardSyncPolicy = {
+				Root = root,
+				Services = { ServerStorage = { Private = true } },
+				ExcludedRoots = {},
+			}
+			local observations = 0
+			instanceMap.__connectSignals = function()
+				observations += 1
+			end
+			local patch = PatchSet.newEmpty()
+			patch.updated = {
+				{
+					id = "REPLACED",
+					changedClassName = "Model",
+					changedName = "Private",
+					changedParent = "DESTINATION",
+					changedProperties = {},
+				},
+			}
+			-- Combined validation accepts the final path. Reify must reject the actual
+			-- ServerStorage/Private publication before replacing maps or observers.
+			ForwardSyncPolicy.validatePatch(instanceMap.forwardSyncPolicy, patch, instanceMap)
+			local success, problem = pcall(applyPatch, instanceMap, patch, if cooperative then function() end else nil)
+			expect(success).to.equal(false)
+			expect(tostring(problem):find("protected", 1, true) ~= nil).to.equal(true)
+			expect(#storage:GetChildren()).to.equal(2)
+			expect(#destination:GetChildren()).to.equal(0)
+			expect(previous.Parent).to.equal(storage)
+			expect(previous.Name).to.equal("Public")
+			expect(instanceMap.fromIds.REPLACED).to.equal(previous)
+			expect(instanceMap.fromInstances[previous]).to.equal("REPLACED")
+			expect(instanceMap.instancesToSignal[previous] ~= nil).to.equal(true)
+			expect(observations).to.equal(0)
+			expect(next(instanceMap.pausedUpdateInstances)).to.equal(nil)
+			expect(next(instanceMap.forwardSyncPolicy.ExcludedRoots)).to.equal(nil)
+			instanceMap:stop()
+			root:Destroy()
+		end
+	end)
+
+	it("should refuse scalar work after a step moves its target into a protected subtree", function()
+		-- Check both preparation and the final assignment, without relying on observers
+		-- or an actual scheduler yield to notice the ancestry change.
+		for _, boundary in { 3, 4 } do
+			local root = {}
+			local private = { Name = "Private", Parent = root }
+			local accesses = 0
+			local instance = setmetatable({ Name = "Public", Parent = root }, {
+				__index = function(_, key)
+					accesses += 1
+					error(`A protected scalar target must not expose "{tostring(key)}".`, 0)
+				end,
+				__newindex = function(_, key)
+					accesses += 1
+					error(`A protected scalar target must not assign "{tostring(key)}".`, 0)
+				end,
+			})
+			local instanceMap = {
+				fromIds = { TARGET = instance },
+				forwardSyncPolicy = { Root = root, Services = {}, ExcludedRoots = { [private] = true } },
+				pauseInstance = function() end,
+				unpauseAllInstances = function() end,
+			}
+			local patch = PatchSet.newEmpty()
+			patch.updated = { { id = "TARGET", changedProperties = { Value = { String = "Forbidden" } } } }
+			local steps = 0
+			local success, problem = pcall(applyPatch, instanceMap, patch, function()
+				steps += 1
+				if steps == boundary then
+					instance.Parent = private
+				end
+			end)
+			expect(success).to.equal(false)
+			expect(tostring(problem):find("protected", 1, true) ~= nil).to.equal(true)
+			expect(steps).to.equal(boundary)
+			expect(accesses).to.equal(0)
+		end
+	end)
+
+	it("should refuse sticky roots entering a class replacement before reify, transfer or detachment", function()
+		-- With no properties, steps 3, 4 and 5 are reify entry, child transfer and
+		-- final detachment. Boundary 0 models entry before applying the patch.
+		for _, boundary in { 0, 3, 4, 5 } do
+			local instanceMap = InstanceMap.new()
+			local root = Instance.new("Folder")
+			local storage = Instance.new("Folder")
+			storage.Name = "ServerStorage"
+			storage.Parent = root
+			local previous = Instance.new("Folder")
+			previous.Parent = storage
+			local child = Instance.new("Folder")
+			child.Parent = previous
+			local private = Instance.new("Folder")
+			private.Name = "Private"
+			private.Parent = storage
+			local privateChild = Instance.new("Folder")
+			privateChild.Parent = private
+			instanceMap:insert("REPLACED", previous)
+			instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+				protocolVersion = 15,
+				syncDirection = "fs-to-studio",
+				forwardSyncPolicy = {
+					excludedChildren = { { service = "ServerStorage", child = "Private" } },
+					requireInitialConfirmation = true,
+				},
+			}, root)
+			ForwardSyncPolicy.excludesChild(instanceMap.forwardSyncPolicy, storage, private)
+			local patch = PatchSet.newEmpty()
+			patch.updated = { { id = "REPLACED", changedClassName = "Model", changedProperties = {} } }
+			if boundary == 0 then
+				private.Parent = previous
+			end
+			local steps = 0
+			local success, problem = pcall(applyPatch, instanceMap, patch, function()
+				steps += 1
+				if steps == boundary then
+					private.Parent = previous
+				end
+			end)
+			expect(success).to.equal(false)
+			expect(tostring(problem):find("protected", 1, true) ~= nil).to.equal(true)
+			expect(previous.Parent).to.equal(storage)
+			expect(private.Parent).to.equal(previous)
+			expect(privateChild.Parent).to.equal(private)
+			if boundary <= 3 then
+				expect(instanceMap.fromIds.REPLACED).to.equal(previous)
+				expect(instanceMap.instancesToSignal[previous] ~= nil).to.equal(true)
+			end
+			if boundary < 5 then
+				expect(child.Parent).to.equal(previous)
+			else
+				-- A completed public transfer remains applied after refusal.
+				expect(child.Parent).to.equal(instanceMap.fromIds.REPLACED)
+			end
+			expect(next(instanceMap.pausedUpdateInstances)).to.equal(nil)
+			instanceMap:stop()
+			root:Destroy()
+		end
+	end)
+
+	it("should refuse transfer of a snapshotted untracked child that moved into a protected root", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local previous = Instance.new("Folder")
+		previous.Parent = root
+		local child = Instance.new("Folder")
+		child.Parent = previous
+		local private = Instance.new("Folder")
+		private.Parent = root
+		instanceMap:insert("REPLACED", previous)
+		instanceMap.forwardSyncPolicy = {
+			Root = root,
+			Services = {},
+			ExcludedRoots = { [private] = true },
+		}
+		local patch = PatchSet.newEmpty()
+		patch.updated = { { id = "REPLACED", changedClassName = "Model", changedProperties = {} } }
+		local steps = 0
+		local success, problem = pcall(applyPatch, instanceMap, patch, function()
+			steps += 1
+			if steps == 4 then
+				child.Parent = private
+			end
+		end)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("protected", 1, true) ~= nil).to.equal(true)
+		expect(child.Parent).to.equal(private)
+		expect(previous.Parent).to.equal(root)
+		instanceMap:stop()
+		root:Destroy()
+	end)
+
+	it("should keep replaced identities, child order and references coherent while budgeted", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local previous = Instance.new("Folder")
+		local first = Instance.new("Folder")
+		local second = Instance.new("Folder")
+		local untracked = Instance.new("Folder")
+		local reference = Instance.new("ObjectValue")
+		previous.Parent = root
+		first.Parent = previous
+		second.Parent = previous
+		untracked.Parent = previous
+		reference.Parent = root
+		instanceMap:insert("ROOT", root)
+		instanceMap:insert("REPLACED", previous)
+		instanceMap:insert("FIRST", first)
+		instanceMap:insert("SECOND", second)
+		instanceMap:insert("REFERENCE", reference)
+		local patch = PatchSet.newEmpty()
+		patch.updated = {
+			{ id = "REPLACED", changedClassName = "Model", changedProperties = {} },
+			{ id = "REFERENCE", changedProperties = { Value = { Ref = "REPLACED" } } },
+		}
+		local unapplied = applyPatch(instanceMap, patch, function() end)
+		expect(PatchSet.isEmpty(unapplied)).to.equal(true)
+		local replacement = instanceMap.fromIds.REPLACED
+		expect(replacement.ClassName).to.equal("Model")
+		expect(replacement.Parent).to.equal(root)
+		expect(previous.Parent).to.equal(nil)
+		expect(instanceMap.fromInstances[previous]).to.equal(nil)
+		local children = replacement:GetChildren()
+		expect(children[1]).to.equal(first)
+		expect(children[2]).to.equal(second)
+		expect(children[3]).to.equal(untracked)
+		expect(instanceMap.fromInstances[untracked]).to.equal(nil)
+		expect(reference.Value).to.equal(replacement)
+		instanceMap:stop()
+		previous:Destroy()
+		root:Destroy()
+	end)
 
 	it("should retire Part observers and queued edits after class replacement and disk removal", function()
 		local createPatchSet = require(script.Parent.Parent.ChangeBatcher.createPatchSet)

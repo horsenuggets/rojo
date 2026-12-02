@@ -24,7 +24,8 @@ pub struct StudioService {
 }
 
 /// An exact direct child exclusion, never a path prefix or a normalized path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExcludedStudioChild {
     service: String,
     child: String,
@@ -52,6 +53,14 @@ impl std::str::FromStr for ExcludedStudioChild {
 }
 
 impl ExcludedStudioChild {
+    pub(crate) fn service(&self) -> &str {
+        &self.service
+    }
+
+    pub(crate) fn child(&self) -> &str {
+        &self.child
+    }
+
     /// Resolve against the immutable project mapping before starting the receiver.
     pub fn apply(&self, services: &mut [StudioService]) -> anyhow::Result<()> {
         let matches: Vec<_> = services

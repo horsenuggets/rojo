@@ -33,7 +33,7 @@ use crate::{
             ErrorResponse, Instance, MessagesPacket, OpenResponse, ReadResponse,
             ServerInfoResponse, SocketPacket, SocketPacketBody, SocketPacketType, SubscribeMessage,
             WriteAuthority, WriteError, WriteRequest, WriteResponse, DIRECTIONAL_PROTOCOL_VERSION,
-            PROTOCOL_VERSION, SERVER_VERSION,
+            FORWARD_SYNC_PROTOCOL_VERSION, PROTOCOL_VERSION, SERVER_VERSION,
         },
         origin::canonical,
         util::{deserialize_msgpack, json, msgpack, msgpack_ok, serialize_msgpack},
@@ -82,6 +82,14 @@ pub async fn call(
 
     match (request.method(), request.uri().path()) {
         (_, path) if path == "/api/export" || path.starts_with("/api/export/") => {
+            if service.serve_session.forward_sync_policy().is_some() {
+                return msgpack(
+                    ErrorResponse::bad_request(
+                        "Protected forward sync does not permit attached Studio export. Disconnect and use a scoped capture receiver with explicit exclusions",
+                    ),
+                    StatusCode::FORBIDDEN,
+                );
+            }
             super::export::route(
                 service.serve_session.export_jobs(),
                 service.serve_session.session_id(),
@@ -429,13 +437,23 @@ impl ApiService {
         let root_instance_id = tree.get_root_id();
         let sync_direction = self.serve_session.sync_direction();
 
+        if let Err(error) = self.serve_session.validate_forward_tree(&tree) {
+            return msgpack(
+                ErrorResponse::bad_request(format!("Protected forward sync refused. {error}")),
+                StatusCode::CONFLICT,
+            );
+        }
+        let forward_sync_policy = self.serve_session.forward_sync_policy().cloned();
         let info = ServerInfoResponse {
+            forward_sync_policy: forward_sync_policy.clone(),
             sync_direction,
             supported_sync_directions: SyncDirection::ALL
                 .map(|direction| direction.as_str().to_owned())
                 .to_vec(),
             server_version: SERVER_VERSION.to_owned(),
-            protocol_version: if sync_direction.is_some() {
+            protocol_version: if forward_sync_policy.is_some() {
+                FORWARD_SYNC_PROTOCOL_VERSION
+            } else if sync_direction.is_some() {
                 DIRECTIONAL_PROTOCOL_VERSION
             } else {
                 PROTOCOL_VERSION
@@ -686,6 +704,12 @@ impl ApiService {
 
         // Writers retain the tree lock until publishing the matching queue revision.
         let tree = self.serve_session.tree();
+        if let Err(error) = self.serve_session.validate_forward_tree(&tree) {
+            return msgpack(
+                ErrorResponse::bad_request(format!("Protected forward sync refused. {error}")),
+                StatusCode::CONFLICT,
+            );
+        }
         let message_cursor = self.serve_session.message_queue().cursor();
 
         let mut instances = HashMap::new();
@@ -738,6 +762,12 @@ impl ApiService {
         let mut response_dom = WeakDom::new(InstanceBuilder::new("Folder"));
 
         let tree = self.serve_session.tree();
+        if let Err(error) = self.serve_session.validate_forward_tree(&tree) {
+            return msgpack(
+                ErrorResponse::bad_request(format!("Protected forward sync refused. {error}")),
+                StatusCode::CONFLICT,
+            );
+        }
         for id in &request.ids {
             if let Some(instance) = tree.get_instance(*id) {
                 let clone = response_dom.insert(
@@ -806,6 +836,12 @@ impl ApiService {
         let mut instance_updates: HashMap<Ref, InstanceUpdate> = HashMap::new();
 
         let tree = self.serve_session.tree();
+        if let Err(error) = self.serve_session.validate_forward_tree(&tree) {
+            return msgpack(
+                ErrorResponse::bad_request(format!("Protected forward sync refused. {error}")),
+                StatusCode::CONFLICT,
+            );
+        }
         for instance in tree.descendants(tree.get_root_id()) {
             for (prop_name, prop_value) in instance.properties() {
                 let Variant::Ref(prop_value) = prop_value else {
@@ -1015,6 +1051,7 @@ async fn handle_websocket_subscription(
                         if !messages.is_empty() {
                             let msgpack_message = {
                                 let tree = tree_handle.lock().unwrap();
+                                serve_session.validate_forward_tree(&tree)?;
                                 let api_messages = messages
                                     .into_iter()
                                     .map(|patch| SubscribeMessage::from_patch_update(&tree, patch))
@@ -1233,6 +1270,95 @@ mod tests {
             .id();
         drop(tree);
         (directory, session, id)
+    }
+
+    #[tokio::test]
+    async fn protected_forward_policy_is_negotiated_and_later_overlap_is_refused() {
+        use crate::{serve_session::ForwardSyncPolicy, snapshot::InstanceSnapshot};
+        use memofs::{InMemoryFs, Vfs, VfsSnapshot};
+
+        let mut backend = InMemoryFs::new();
+        backend.load_snapshot("/project", VfsSnapshot::dir([(
+            "default.project.json",
+            VfsSnapshot::file(r#"{"name":"Protected","tree":{"$className":"DataModel","ServerStorage":{"$className":"ServerStorage"}}}"#),
+        )])).unwrap();
+        let policy = ForwardSyncPolicy {
+            excluded_children: vec!["ServerStorage/PrivateSettings".parse().unwrap()],
+            require_initial_confirmation: true,
+        };
+        let session = Arc::new(
+            ServeSession::new_with_forward_sync_policy(
+                Vfs::new(backend),
+                "/project",
+                Some(SyncDirection::FsToStudio),
+                Some(policy.clone()),
+            )
+            .unwrap(),
+        );
+        let remote = "127.0.0.1:1".parse().unwrap();
+        for accept in ["application/json", "application/msgpack"] {
+            let response = call(
+                session.clone(),
+                remote,
+                Request::builder()
+                    .uri("/api/rojo")
+                    .header(hyper::header::ACCEPT, accept)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = body::to_bytes(response.into_body()).await.unwrap();
+            let info: ServerInfoResponse = if accept == "application/json" {
+                serde_json::from_slice(&bytes).unwrap()
+            } else {
+                deserialize_msgpack(&bytes).unwrap()
+            };
+            assert_eq!(info.protocol_version, FORWARD_SYNC_PROTOCOL_VERSION);
+            assert_eq!(info.forward_sync_policy, Some(policy.clone()));
+        }
+        let root = session.tree().get_root_id();
+        let response = call(
+            session.clone(),
+            remote,
+            Request::builder()
+                .uri(format!("/api/read/{root}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = call(
+            session.clone(),
+            remote,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/export")
+                .body(Body::from("not decoded"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        {
+            let mut tree = session.tree();
+            let storage = tree.get_instance(root).unwrap().children()[0];
+            tree.insert_instance(
+                storage,
+                InstanceSnapshot::new()
+                    .name("PrivateSettings")
+                    .class_name("Folder"),
+            );
+        }
+        for uri in ["/api/rojo".to_owned(), format!("/api/read/{root}")] {
+            let response = call(
+                session.clone(),
+                remote,
+                Request::builder().uri(uri).body(Body::empty()).unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+        assert_eq!(session.forward_sync_policy(), Some(&policy));
     }
 
     #[tokio::test]

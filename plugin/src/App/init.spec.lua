@@ -6,15 +6,17 @@ return function()
 	local Promise = require(script:FindFirstAncestor("Rojo").Packages.Promise)
 	local ServeSession = require(Plugin.ServeSession)
 
-	local function confirmDraft(session)
-		local patch = PatchSet.newEmpty()
-		patch.added.NEW = { Id = "NEW", ClassName = "Folder", Name = "Unsaved", Properties = {}, Children = {} }
+	local function confirmDraft(session, serverInfo, suppliedPatch)
+		local patch = suppliedPatch or PatchSet.newEmpty()
+		if suppliedPatch == nil then
+			patch.added.NEW = { Id = "NEW", ClassName = "Folder", Name = "Unsaved", Properties = {}, Children = {} }
+		end
 		local patchTree = require(Plugin.PatchTree)
 		local oldBuild = patchTree.build
 		patchTree.build = function()
 			return {}
 		end
-		local ok, decision = pcall(session.confirm, {}, patch, { projectName = "Fixture" })
+		local ok, decision = pcall(session.confirm, {}, patch, serverInfo or { projectName = "Fixture" })
 		patchTree.build = oldBuild
 		assert(ok, tostring(decision))
 		return decision
@@ -104,6 +106,42 @@ return function()
 		ApiContext.new, ServeSession.new = oldApiNew, oldSessionNew
 		assert(ok, tostring(problem))
 	end
+
+	it("should honor forced confirmation despite settings, generated places and empty patches", function()
+		local Settings = require(Plugin.Settings)
+		local originalGet = Settings.get
+		local success, problem = pcall(function()
+			for _, behavior in { "Never", "Initial", "Large Changes", "Unlisted PlaceId" } do
+				Settings.get = function(self, key)
+					if key == "confirmationBehavior" then
+						return behavior
+					end
+					return originalGet(self, key)
+				end
+				withSessions(function(app, sessions)
+					app.isAutoConnectPlaytestServerAvailable = function()
+						return true
+					end
+					app.knownProjects.Fixture = true
+					app:startSession()
+					expect(confirmDraft(sessions[1], {
+						projectName = "Fixture",
+						expectedPlaceIds = { game.PlaceId },
+						forwardSyncPolicy = { requireInitialConfirmation = true },
+					})).to.equal("Abort")
+				end)
+			end
+			withSessions(function(app, sessions)
+				app:startSession()
+				expect(confirmDraft(sessions[1], {
+					projectName = "Fixture",
+					forwardSyncPolicy = { requireInitialConfirmation = true },
+				}, PatchSet.newEmpty())).to.equal("Abort")
+			end)
+		end)
+		Settings.get = originalGet
+		assert(success, problem)
+	end)
 
 	for _, autoConnectPlaytest in { false, true } do
 		it(`should review recovery drafts with playtest auto-connect set to {autoConnectPlaytest}`, function()

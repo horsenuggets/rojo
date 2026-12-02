@@ -7,6 +7,7 @@ local Packages = script.Parent.Parent.Parent.Packages
 local Log = require(Packages.Log)
 
 local invariant = require(script.Parent.Parent.invariant)
+local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
 local getProperty = require(script.Parent.getProperty)
 local Error = require(script.Parent.Error)
 local decodeValue = require(script.Parent.decodeValue)
@@ -33,6 +34,7 @@ local function noStep() end
 -- way. Without one, diffing never yields.
 local function diff(instanceMap, virtualInstances, rootId, step)
 	step = step or noStep
+	ForwardSyncPolicy.validateVirtual(instanceMap.forwardSyncPolicy, virtualInstances, rootId, step)
 
 	local patch = {
 		removed = {},
@@ -75,6 +77,10 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 		if instance == nil then
 			invariant("Cannot diff an instance not present in InstanceMap\nID: {}", id)
 		end
+		assert(
+			not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, instance),
+			"Diffing reached a protected Studio-only subtree."
+		)
 
 		local changedClassName = nil
 		if virtualInstance.ClassName ~= instance.ClassName then
@@ -178,6 +184,13 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 			-- Unknown children are only recorded here and never recursed into,
 			-- so a wide folder of them needs its own chances to yield.
 			step()
+			if ForwardSyncPolicy.excludesChild(instanceMap.forwardSyncPolicy, instance, childInstance) then
+				continue
+			end
+			assert(
+				not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, childInstance),
+				"Diffing encountered a child moved into a protected subtree."
+			)
 			local childId = instanceMap.fromInstances[childInstance]
 
 			if childId == nil then
@@ -245,6 +258,7 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 		return false, err
 	end
 
+	ForwardSyncPolicy.validatePatch(instanceMap.forwardSyncPolicy, patch, instanceMap, step)
 	return true, patch
 end
 

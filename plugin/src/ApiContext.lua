@@ -6,6 +6,7 @@ local Promise = require(Packages.Promise)
 
 local Config = require(script.Parent.Config)
 local DirectionPolicy = require(script.Parent.DirectionPolicy)
+local ForwardSyncPolicy = require(script.Parent.ForwardSyncPolicy)
 local Types = require(script.Parent.Types)
 local Version = require(script.Parent.Version)
 local yieldBudget = require(script.Parent.yieldBudget)
@@ -280,8 +281,10 @@ function ApiContext:connect()
 		return Promise.resolve(response)
 			:andThen(decodeInfoResponse)
 			:andThen(function(body)
-				local expectedProtocolVersion = if body.syncDirection ~= nil
-					then Config.directionalProtocolVersion
+				local expectedProtocolVersion = if body.forwardSyncPolicy ~= nil
+						or body.protocolVersion == Config.forwardSyncProtocolVersion
+					then Config.forwardSyncProtocolVersion
+					elseif body.syncDirection ~= nil then Config.directionalProtocolVersion
 					else Config.protocolVersion
 				return rejectWrongProtocolVersion(body, expectedProtocolVersion):catch(function(problem)
 					if body.syncDirection ~= nil and self:__isCurrent(generation) then
@@ -291,7 +294,10 @@ function ApiContext:connect()
 				end)
 			end)
 			:andThen(function(body)
-				local valid, problem = pcall(DirectionPolicy.validateServer, body)
+				local valid, problem = pcall(function()
+					DirectionPolicy.validateServer(body)
+					ForwardSyncPolicy.validateInfo(body)
+				end)
 				if not valid then
 					self.__directionError = "Directional sync negotiation failed. " .. tostring(problem)
 					return Promise.reject(self.__directionError)

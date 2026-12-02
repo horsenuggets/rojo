@@ -19,6 +19,263 @@ return function()
 		return len
 	end
 
+	it("should retain only mapped, parented additions when cooperative construction is cancelled", function()
+		local parent = Instance.new("Folder")
+		local instanceMap = InstanceMap.new()
+		local cancelled = {}
+		local virtualInstances = {
+			ROOT = {
+				ClassName = "Folder",
+				Name = "Root",
+				Properties = {},
+				Children = { "FIRST", "SECOND" },
+			},
+			FIRST = { ClassName = "Folder", Name = "First", Properties = {}, Children = {} },
+			SECOND = { ClassName = "Folder", Name = "Second", Properties = {}, Children = {} },
+		}
+		local success, problem = pcall(reifyInstance, {}, instanceMap, virtualInstances, "ROOT", parent, function()
+			if instanceMap.fromIds.FIRST then
+				error(cancelled, 0)
+			end
+		end)
+		expect(success).to.equal(false)
+		expect(problem).to.equal(cancelled)
+		expect(instanceMap.fromIds.ROOT.Parent).to.equal(parent)
+		expect(instanceMap.fromIds.FIRST.Parent).to.equal(instanceMap.fromIds.ROOT)
+		expect(instanceMap.fromIds.SECOND).to.equal(nil)
+		expect(#parent:GetChildren()).to.equal(1)
+		expect(#instanceMap.fromIds.ROOT:GetChildren()).to.equal(1)
+		for id, instance in instanceMap.fromIds do
+			expect(instanceMap.fromInstances[instance]).to.equal(id)
+		end
+		instanceMap:stop()
+		parent:Destroy()
+	end)
+
+	it("should preserve child order and deferred references across cooperative yields", function()
+		local parent = Instance.new("Folder")
+		local instanceMap = InstanceMap.new()
+		local deferredRefs = {}
+		local virtualInstances = {
+			ROOT = {
+				ClassName = "Folder",
+				Name = "Root",
+				Properties = {},
+				Children = { "FIRST", "SECOND", "THIRD" },
+			},
+			FIRST = { ClassName = "Folder", Name = "Same", Properties = {}, Children = {} },
+			SECOND = {
+				ClassName = "ObjectValue",
+				Name = "Same",
+				Properties = { Value = { Ref = "THIRD" } },
+				Children = {},
+			},
+			THIRD = { ClassName = "Folder", Name = "Same", Properties = {}, Children = {} },
+		}
+		local worker = coroutine.create(function()
+			local unapplied = reifyInstance(deferredRefs, instanceMap, virtualInstances, "ROOT", parent, function()
+				coroutine.yield()
+			end)
+			applyDeferredRefs(instanceMap, deferredRefs, unapplied, function()
+				coroutine.yield()
+			end)
+			return unapplied
+		end)
+		local yields = 0
+		local unapplied
+		repeat
+			local success, result = coroutine.resume(worker)
+			assert(success, result)
+			unapplied = result
+			yields += 1
+		until coroutine.status(worker) == "dead"
+		expect(yields > 4).to.equal(true)
+		expect(PatchSet.isEmpty(unapplied)).to.equal(true)
+		local children = instanceMap.fromIds.ROOT:GetChildren()
+		expect(children[1]).to.equal(instanceMap.fromIds.FIRST)
+		expect(children[2]).to.equal(instanceMap.fromIds.SECOND)
+		expect(children[3]).to.equal(instanceMap.fromIds.THIRD)
+		expect(instanceMap.fromIds.SECOND.Value).to.equal(instanceMap.fromIds.THIRD)
+		instanceMap:stop()
+		parent:Destroy()
+	end)
+
+	it("should budget deep hierarchy construction without recursive call growth", function()
+		local virtualInstances = {}
+		for index = 1, 96 do
+			virtualInstances[tostring(index)] = {
+				ClassName = "Folder",
+				Name = tostring(index),
+				Properties = {},
+				Children = if index == 96 then {} else { tostring(index + 1) },
+			}
+		end
+		local parent = Instance.new("Folder")
+		local instanceMap = InstanceMap.new()
+		local steps = 0
+		local unapplied = reifyInstance({}, instanceMap, virtualInstances, "1", parent, function()
+			steps += 1
+		end)
+		expect(PatchSet.isEmpty(unapplied)).to.equal(true)
+		expect(instanceMap:size()).to.equal(96)
+		expect(steps > 96).to.equal(true)
+		for index = 1, 96 do
+			local expectedParent = if index == 1 then parent else instanceMap.fromIds[tostring(index - 1)]
+			expect(instanceMap.fromIds[tostring(index)].Parent).to.equal(expectedParent)
+		end
+		instanceMap:stop()
+		parent:Destroy()
+	end)
+
+	it("should revalidate noncooperative publication after yielding work and discard detached objects", function()
+		local root = Instance.new("Folder")
+		local storage = Instance.new("Folder")
+		storage.Name = "PublicStorage"
+		storage.Parent = root
+		local instanceMap = InstanceMap.new()
+		instanceMap.forwardSyncPolicy = {
+			Root = root,
+			Services = { ServerStorage = { Private = true } },
+			ExcludedRoots = {},
+		}
+		local detached
+		local child
+		local insert = instanceMap.insert
+		instanceMap.insert = function(self, id, instance)
+			insert(self, id, instance)
+			if id == "CHILD" then
+				child = instance
+				detached = instance.Parent
+				coroutine.yield()
+			end
+		end
+		local virtualInstances = {
+			ROOT = {
+				ClassName = "Folder",
+				Name = "Private",
+				Properties = {},
+				Children = { "CHILD" },
+			},
+			CHILD = { ClassName = "Folder", Name = "Child", Properties = {}, Children = {} },
+		}
+		local worker = coroutine.create(function()
+			return reifyInstance({}, instanceMap, virtualInstances, "ROOT", storage)
+		end)
+		local started, startProblem = coroutine.resume(worker)
+		assert(started, startProblem)
+		expect(coroutine.status(worker)).to.equal("suspended")
+		storage.Name = "ServerStorage"
+		local success, problem = coroutine.resume(worker)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("protected", 1, true) ~= nil).to.equal(true)
+		expect(#storage:GetChildren()).to.equal(0)
+		expect(instanceMap:size()).to.equal(0)
+		expect(detached ~= nil).to.equal(true)
+		expect(instanceMap.instancesToSignal[child]).to.equal(nil)
+		expect(instanceMap.fromInstances[child]).to.equal(nil)
+		-- Destroy locks Parent. Refusal must not leave an unparented ghost subtree.
+		expect(pcall(function()
+			detached.Parent = storage
+		end)).to.equal(false)
+		expect(next(instanceMap.forwardSyncPolicy.ExcludedRoots)).to.equal(nil)
+		instanceMap:stop()
+		root:Destroy()
+	end)
+
+	it("should refuse reify scalar assignment after its published target becomes protected", function()
+		local parent = Instance.new("Folder")
+		local private = Instance.new("Folder")
+		private.Parent = parent
+		local instanceMap = InstanceMap.new()
+		instanceMap.forwardSyncPolicy = { Root = parent, Services = {}, ExcludedRoots = { [private] = true } }
+		local virtualInstances = {
+			ROOT = {
+				ClassName = "StringValue",
+				Name = "Public",
+				Properties = { Value = { String = "Forbidden" } },
+				Children = {},
+			},
+		}
+		local steps = 0
+		local success, problem = pcall(reifyInstance, {}, instanceMap, virtualInstances, "ROOT", parent, function()
+			steps += 1
+			if steps == 3 then
+				instanceMap.fromIds.ROOT.Parent = private
+			end
+		end)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("protected", 1, true) ~= nil).to.equal(true)
+		expect(steps).to.equal(3)
+		-- The earlier public publication stays mapped under the partial-work contract.
+		expect(instanceMap.fromIds.ROOT.Parent).to.equal(private)
+		expect(instanceMap.fromIds.ROOT.Value).to.equal("")
+		instanceMap:stop()
+		parent:Destroy()
+	end)
+
+	it("should refuse deferred references moved into protected subtrees before property access", function()
+		for _, moved in { "recipient", "referent" } do
+			local root = {}
+			local private = { Name = "Private", Parent = root }
+			local accesses = 0
+			local recipient = setmetatable({ Name = "Public", Parent = root }, {
+				__index = function(_, key)
+					accesses += 1
+					error(`A refused reference must not expose "{tostring(key)}".`, 0)
+				end,
+				__newindex = function(_, key)
+					accesses += 1
+					error(`A refused reference must not assign "{tostring(key)}".`, 0)
+				end,
+			})
+			local referent = { Name = "Other", Parent = root }
+			local instanceMap = {
+				fromIds = { OTHER = referent },
+				forwardSyncPolicy = { Root = root, Services = {}, ExcludedRoots = { [private] = true } },
+				pauseInstance = function() end,
+			}
+			local references = {
+				{ id = "PUBLIC", instance = recipient, propertyName = "Value", virtualValue = { Ref = "OTHER" } },
+			}
+			local success, problem = pcall(applyDeferredRefs, instanceMap, references, PatchSet.newEmpty(), function()
+				if moved == "recipient" then
+					recipient.Parent = private
+				else
+					referent.Parent = private
+				end
+			end)
+			expect(success).to.equal(false)
+			expect(tostring(problem):find("protected", 1, true) ~= nil).to.equal(true)
+			expect(accesses).to.equal(0)
+		end
+	end)
+
+	it("should stop before later deferred references after cancellation", function()
+		local parent = Instance.new("Folder")
+		local first = Instance.new("ObjectValue")
+		local second = Instance.new("ObjectValue")
+		first.Parent = parent
+		second.Parent = parent
+		local instanceMap = InstanceMap.new()
+		instanceMap:insert("TARGET", parent)
+		local cancelled = {}
+		local references = {
+			{ id = "FIRST", instance = first, propertyName = "Value", virtualValue = { Ref = "TARGET" } },
+			{ id = "SECOND", instance = second, propertyName = "Value", virtualValue = { Ref = "TARGET" } },
+		}
+		local success, problem = pcall(applyDeferredRefs, instanceMap, references, PatchSet.newEmpty(), function()
+			if first.Value == parent then
+				error(cancelled, 0)
+			end
+		end)
+		expect(success).to.equal(false)
+		expect(problem).to.equal(cancelled)
+		expect(first.Value).to.equal(parent)
+		expect(second.Value).to.equal(nil)
+		instanceMap:stop()
+		parent:Destroy()
+	end)
+
 	it("should throw when given a bogus ID", function()
 		expect(function()
 			local deferredRefs = {}

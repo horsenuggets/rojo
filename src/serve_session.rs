@@ -21,6 +21,7 @@ use crate::{
         RojoTree,
     },
     snapshot_middleware::snapshot_from_vfs,
+    syncback::from_studio::ExcludedStudioChild,
 };
 
 /// Immutable live-sync policy, separate from per-write conflict authority.
@@ -44,6 +45,65 @@ impl SyncDirection {
             Self::StudioToFs => "studio-to-fs",
             Self::Bidirectional => "bidirectional",
         }
+    }
+}
+
+/// Forward-only boundaries must be negotiated, never inferred from capture rules.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForwardSyncPolicy {
+    pub excluded_children: Vec<ExcludedStudioChild>,
+    pub require_initial_confirmation: bool,
+}
+
+impl ForwardSyncPolicy {
+    /// Check only public virtual structure. Protected Studio children are never read.
+    pub(crate) fn validate_tree(&self, tree: &RojoTree) -> anyhow::Result<()> {
+        if self.excluded_children.is_empty() {
+            return Ok(());
+        }
+        let root = tree.get_instance(tree.get_root_id()).unwrap();
+        anyhow::ensure!(
+            root.class_name() == "DataModel",
+            "Protected forward sync requires a DataModel project root"
+        );
+        for exclusion in &self.excluded_children {
+            let parsed: ExcludedStudioChild =
+                format!("{}/{}", exclusion.service(), exclusion.child()).parse()?;
+            anyhow::ensure!(parsed == *exclusion, "Malformed forward child exclusion");
+            let database = rbx_reflection_database::get()?;
+            anyhow::ensure!(
+                database
+                    .classes
+                    .get(exclusion.service())
+                    .is_some_and(|class| {
+                        class.tags.contains(&rbx_reflection::ClassTag::Service)
+                    }),
+                "A forward child exclusion must name a reflected Roblox service"
+            );
+            let mut matches = root.children().iter().filter_map(|id| {
+                let child = tree.get_instance(*id).unwrap();
+                (child.name() == exclusion.service()).then_some(child)
+            });
+            let service = matches.next().ok_or_else(|| {
+                anyhow::anyhow!("A protected child service has no project mapping")
+            })?;
+            anyhow::ensure!(
+                matches.next().is_none(),
+                "A protected child service has ambiguous project mappings"
+            );
+            anyhow::ensure!(
+                service.class_name() == exclusion.service(),
+                "A protected child service must use its exact service class and name"
+            );
+            anyhow::ensure!(
+                !service.children().iter().any(|id| {
+                    tree.get_instance(*id).unwrap().name() == exclusion.child()
+                }),
+                "Filesystem content overlaps a protected Studio child. Stop and resolve the project mapping before reconnecting"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -275,6 +335,48 @@ impl ServeSession {
         self.sync_direction
     }
 
+    pub fn new_with_forward_sync_policy<P: AsRef<Path>>(
+        vfs: Vfs,
+        start_path: P,
+        sync_direction: Option<SyncDirection>,
+        policy: Option<ForwardSyncPolicy>,
+    ) -> Result<Self, ServeSessionError> {
+        if policy.is_some() && sync_direction != Some(SyncDirection::FsToStudio) {
+            return Err(anyhow::anyhow!(
+                "Protected forward sync requires an explicit fs-to-studio direction"
+            )
+            .into());
+        }
+        if policy.as_ref().is_some_and(|policy| {
+            !policy.excluded_children.is_empty() && !policy.require_initial_confirmation
+        }) {
+            return Err(anyhow::anyhow!(
+                "Protected Studio children require explicit initial confirmation"
+            )
+            .into());
+        }
+        if policy.is_none() {
+            return Self::new_with_sync_direction(vfs, start_path, sync_direction);
+        }
+        Self::new_with_options(
+            vfs,
+            start_path,
+            None,
+            sync_direction,
+            false,
+            StartupRecovery::Recover,
+            policy,
+        )
+    }
+
+    pub fn forward_sync_policy(&self) -> Option<&ForwardSyncPolicy> {
+        self.message_queue.forward_sync_policy()
+    }
+
+    pub(crate) fn validate_forward_tree(&self, tree: &RojoTree) -> anyhow::Result<()> {
+        self.message_queue.validate_forward_tree(tree)
+    }
+
     pub(crate) fn new_with_pool<P: AsRef<Path>>(
         vfs: Vfs,
         start_path: P,
@@ -287,7 +389,15 @@ impl ServeSession {
         vfs: Vfs,
         start_path: P,
     ) -> Result<Self, ServeSessionError> {
-        Self::new_with_options(vfs, start_path, None, None, true, StartupRecovery::Recover)
+        Self::new_with_options(
+            vfs,
+            start_path,
+            None,
+            None,
+            true,
+            StartupRecovery::Recover,
+            None,
+        )
     }
 
     /// Like [`Self::new_for_document`], but refuses to start while recovery is pending
@@ -303,6 +413,7 @@ impl ServeSession {
             None,
             true,
             StartupRecovery::RefusePending,
+            None,
         )
     }
 
@@ -325,6 +436,7 @@ impl ServeSession {
             sync_direction,
             false,
             StartupRecovery::Recover,
+            None,
         )
     }
 
@@ -335,6 +447,7 @@ impl ServeSession {
         sync_direction: Option<SyncDirection>,
         observe_document: bool,
         recovery: StartupRecovery,
+        forward_sync_policy: Option<ForwardSyncPolicy>,
     ) -> Result<Self, ServeSessionError> {
         let start_time = Instant::now();
         let requested_path = start_path.as_ref();
@@ -479,13 +592,18 @@ impl ServeSession {
         log::trace!("Applying initial patch set");
         apply_patch_set(&mut tree, patch_set);
 
+        if let Some(policy) = &forward_sync_policy {
+            policy.validate_tree(&tree)?;
+        }
         let session_id = SessionId::new();
-        let message_queue = if sync_direction == Some(SyncDirection::FsToStudio) {
+        let mut message_queue = if sync_direction == Some(SyncDirection::FsToStudio) {
             MessageQueue::filesystem_to_studio()
         } else {
             MessageQueue::new()
         };
 
+        // Install the guard before the watcher can publish even its first revision.
+        message_queue.set_forward_sync_policy(forward_sync_policy);
         let tree = Arc::new(Mutex::new(tree));
         let message_queue = Arc::new(message_queue);
         let vfs = Arc::new(vfs);
@@ -770,6 +888,144 @@ mod test {
     use super::*;
 
     use memofs::StdBackend;
+
+    fn forward_policy() -> ForwardSyncPolicy {
+        ForwardSyncPolicy {
+            excluded_children: vec!["ServerStorage/PrivateSettings".parse().unwrap()],
+            require_initial_confirmation: true,
+        }
+    }
+
+    #[test]
+    fn forward_policy_preserves_only_exact_direct_children() {
+        let nested = InstanceSnapshot::new()
+            .name("Public")
+            .class_name("Folder")
+            .children(vec![InstanceSnapshot::new()
+                .name("PrivateSettings")
+                .class_name("Folder")]);
+        let storage = InstanceSnapshot::new()
+            .name("ServerStorage")
+            .class_name("ServerStorage")
+            .children(vec![nested]);
+        let public = RojoTree::new(
+            InstanceSnapshot::new()
+                .class_name("DataModel")
+                .children(vec![storage.clone()]),
+        );
+        forward_policy().validate_tree(&public).unwrap();
+
+        let overlap = RojoTree::new(InstanceSnapshot::new().class_name("DataModel").children(
+            vec![storage.clone().children(vec![InstanceSnapshot::new()
+                    .name("PrivateSettings")
+                    .class_name("Folder")])],
+        ));
+        assert!(forward_policy().validate_tree(&overlap).is_err());
+        let ambiguous = RojoTree::new(
+            InstanceSnapshot::new()
+                .class_name("DataModel")
+                .children(vec![storage.clone(), storage]),
+        );
+        assert!(forward_policy().validate_tree(&ambiguous).is_err());
+        let missing = RojoTree::new(InstanceSnapshot::new().class_name("DataModel"));
+        assert!(forward_policy().validate_tree(&missing).is_err());
+        let spoofed = RojoTree::new(InstanceSnapshot::new().class_name("DataModel").children(
+            vec![InstanceSnapshot::new()
+                    .name("ServerStorage")
+                    .class_name("Folder")],
+        ));
+        assert!(forward_policy().validate_tree(&spoofed).is_err());
+    }
+
+    #[tokio::test]
+    async fn forward_policy_rejects_repaired_history_before_a_lagging_subscriber_reads_it() {
+        use memofs::{InMemoryFs, VfsEvent, VfsSnapshot};
+        let mut backend = InMemoryFs::new();
+        let project = |class: &str| {
+            VfsSnapshot::file(
+                serde_json::json!({
+                    "name": "Protected",
+                    "tree": {
+                        "$className": class,
+                        "ServerStorage": { "$className": "ServerStorage" }
+                    }
+                })
+                .to_string(),
+            )
+        };
+        backend
+            .load_snapshot("/root/serve.project.json", project("DataModel"))
+            .unwrap();
+        let session = ServeSession::new_with_forward_sync_policy(
+            Vfs::new(backend.clone()),
+            "/root/serve.project.json",
+            Some(SyncDirection::FsToStudio),
+            Some(forward_policy()),
+        )
+        .unwrap();
+        let first_cursor = session.message_queue().cursor();
+        for class in ["Folder", "DataModel"] {
+            let cursor = session.message_queue().cursor();
+            backend
+                .load_snapshot("/root/serve.project.json", project(class))
+                .unwrap();
+            backend.raise_event(VfsEvent::Write("/root/serve.project.json".into()));
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                session.message_queue().subscribe(cursor),
+            )
+            .await
+            .expect("Filesystem revision was not published")
+            .unwrap();
+        }
+        assert!(session.message_queue().cursor() > first_cursor);
+        let tree = session.tree();
+        forward_policy().validate_tree(&tree).unwrap();
+        assert!(session.validate_forward_tree(&tree).is_err());
+    }
+
+    #[test]
+    fn forward_confirmation_without_exclusions_accepts_model_projects() {
+        let tree = RojoTree::new(InstanceSnapshot::new().class_name("Folder"));
+        ForwardSyncPolicy {
+            excluded_children: Vec::new(),
+            require_initial_confirmation: true,
+        }
+        .validate_tree(&tree)
+        .unwrap();
+    }
+
+    #[test]
+    fn forward_policy_requires_fixed_direction_before_project_access() {
+        for direction in [
+            None,
+            Some(SyncDirection::StudioToFs),
+            Some(SyncDirection::Bidirectional),
+        ] {
+            let failure = ServeSession::new_with_forward_sync_policy(
+                Vfs::new(memofs::InMemoryFs::new()),
+                "/missing.project.json",
+                direction,
+                Some(forward_policy()),
+            )
+            .err()
+            .expect("Unsafe direction must be refused");
+            assert!(failure.to_string().contains("explicit fs-to-studio"));
+        }
+        let mut policy = forward_policy();
+        policy.require_initial_confirmation = false;
+        let failure = ServeSession::new_with_forward_sync_policy(
+            Vfs::new(memofs::InMemoryFs::new()),
+            "/missing.project.json",
+            Some(SyncDirection::FsToStudio),
+            Some(policy),
+        )
+        .err()
+        .expect("Unconfirmed private boundary must be refused");
+        assert!(failure
+            .to_string()
+            .contains("explicit initial confirmation"));
+    }
 
     #[test]
     fn sync_direction_is_fixed_while_independent_filesystem_changes_reconcile() {

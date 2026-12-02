@@ -869,7 +869,9 @@ function App:startSession(reconnectInfo)
 				table.insert(messages, `{err.property or "Instance"}: {err.message}`)
 			end
 			self:addNotification({
-				text = "Could not save Studio changes:\n" .. table.concat(messages, "\n"),
+				text = (if result.direction == "fs-to-studio"
+					then "Filesystem changes were not completely applied in Studio:\n"
+					else "Could not save Studio changes:\n") .. table.concat(messages, "\n"),
 				timeout = 8,
 			})
 		elseif status == "Saved" and result.notices ~= nil then
@@ -1052,27 +1054,31 @@ function App:startSession(reconnectInfo)
 		if not isCurrent() then
 			return "Abort"
 		end
-		if PatchSet.isEmpty(patch) then
+		local forceConfirmation = serverInfo.forwardSyncPolicy ~= nil
+			and serverInfo.forwardSyncPolicy.requireInitialConfirmation
+		if not forceConfirmation and PatchSet.isEmpty(patch) then
 			Log.trace("Accepting patch without confirmation because it is empty")
 			return "Accept"
 		end
 
 		-- Play solo auto-connect skips initial confirmation, not recovery review.
-		if not recovering and self:isAutoConnectPlaytestServerAvailable() then
+		if not forceConfirmation and not recovering and self:isAutoConnectPlaytestServerAvailable() then
 			Log.trace("Accepting patch without confirmation because play solo auto-connect is enabled")
 			return "Accept"
 		end
 
 		-- A live edit place was built from the same tree the server sends, so
 		-- its initial patch only lines the two up.
-		if liveEdit and not recovering then
+		if not forceConfirmation and liveEdit and not recovering then
 			Log.trace("Accepting patch without confirmation because this is a live edit place")
 			return "Accept"
 		end
 
 		-- A restart can leave Studio edits that never reached disk. Reconnect
 		-- automatically only for an empty diff; review divergent drafts first.
-		local confirmationBehavior = if recovering then "Always" else Settings:get("confirmationBehavior")
+		local confirmationBehavior = if forceConfirmation or recovering
+			then "Always"
+			else Settings:get("confirmationBehavior")
 		if confirmationBehavior == "Initial" then
 			-- Only confirm if we haven't synced this project yet this session
 			if self.knownProjects[serverInfo.projectName] then
@@ -1108,7 +1114,8 @@ function App:startSession(reconnectInfo)
 		-- The datamodel name gets overwritten by Studio, making confirmation of it intrusive
 		-- and unnecessary. This special case allows it to be accepted without confirmation.
 		if
-			PatchSet.hasAdditions(patch) == false
+			not forceConfirmation
+			and PatchSet.hasAdditions(patch) == false
 			and PatchSet.hasRemoves(patch) == false
 			and PatchSet.containsOnlyInstance(patch, instanceMap, game)
 		then

@@ -611,6 +611,9 @@ impl JobThreadContext {
                         self.capture_source_baselines_before_patch(tree, &patch.patch);
                     }
                     let patch = patch.apply_with(tree, apply_patch_with_served_projects);
+                    // Poison before combining revisions, even if a later patch repairs
+                    // the tree. Publication still wakes subscribers, which fail closed.
+                    let _ = self.message_queue.validate_forward_tree(tree);
                     if !patch.is_empty() {
                         applied.push(patch);
                     }
@@ -623,7 +626,9 @@ impl JobThreadContext {
                         if capture_before {
                             self.capture_source_baselines_before_patch(tree, &patch.patch);
                         }
-                        patch.apply_with(tree, apply_patch_with_served_projects)
+                        let applied = patch.apply_with(tree, apply_patch_with_served_projects);
+                        let _ = self.message_queue.validate_forward_tree(tree);
+                        applied
                     })
                     .filter(|patch| !patch.is_empty())
                     .collect::<Vec<_>>()
@@ -665,6 +670,7 @@ impl JobThreadContext {
         } else {
             apply(tree, true)
         };
+        let _ = self.message_queue.validate_forward_tree(tree);
         before_publication(tree, &applied);
         // Readers must not observe the changed DOM before its revision is published.
         {

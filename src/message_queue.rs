@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{Mutex, RwLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, RwLock,
+    },
 };
 
 use futures::channel::oneshot;
@@ -136,6 +139,8 @@ pub struct MessageQueue {
     history: RwLock<History>,
     message_listeners: Mutex<Vec<Listener>>,
     track_writes: bool,
+    forward_sync_policy: Option<crate::serve_session::ForwardSyncPolicy>,
+    forward_sync_rejected: AtomicBool,
 }
 
 impl Default for MessageQueue {
@@ -144,6 +149,8 @@ impl Default for MessageQueue {
             history: RwLock::default(),
             message_listeners: Mutex::default(),
             track_writes: true,
+            forward_sync_policy: None,
+            forward_sync_rejected: AtomicBool::new(false),
         }
     }
 }
@@ -281,6 +288,34 @@ impl MessageQueue {
 
     pub(crate) fn tracks_writes(&self) -> bool {
         self.track_writes
+    }
+
+    pub(crate) fn forward_sync_policy(&self) -> Option<&crate::serve_session::ForwardSyncPolicy> {
+        self.forward_sync_policy.as_ref()
+    }
+
+    pub(crate) fn set_forward_sync_policy(
+        &mut self,
+        policy: Option<crate::serve_session::ForwardSyncPolicy>,
+    ) {
+        self.forward_sync_policy = policy;
+    }
+
+    /// A rejected intermediate revision invalidates this session even if disk is later
+    /// repaired. Otherwise a lagging subscriber could consume its unsafe queued patches.
+    pub(crate) fn validate_forward_tree(&self, tree: &RojoTree) -> anyhow::Result<()> {
+        let Some(policy) = &self.forward_sync_policy else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            !self.forward_sync_rejected.load(Ordering::Acquire),
+            "Protected forward sync observed a conflicting filesystem revision. Stop this server and review a fresh session"
+        );
+        if let Err(error) = policy.validate_tree(tree) {
+            self.forward_sync_rejected.store(true, Ordering::Release);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn push_messages(&self, new_messages: &[AppliedPatchSet]) {

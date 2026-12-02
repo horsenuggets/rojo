@@ -8,6 +8,7 @@
 local Packages = script.Parent.Parent.Parent.Packages
 local Log = require(Packages.Log)
 
+local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
 local PatchSet = require(script.Parent.Parent.PatchSet)
 local Types = require(script.Parent.Parent.Types)
 local invariant = require(script.Parent.Parent.invariant)
@@ -19,7 +20,21 @@ local services = require(script.Parent.services)
 local setProperty = require(script.Parent.setProperty)
 local unmanagedAttributes = require(script.Parent.unmanagedAttributes)
 
-local function applyPatch(instanceMap, patch)
+local function noStep() end
+
+local function applyPatchInner(instanceMap, patch, step)
+	local workStep = step or noStep
+	workStep()
+	-- Cooperative callbacks can throw to cancel. Do not convert their errors
+	-- into ordinary removal failures and then continue mutating the place.
+	local function tryRemove(callback)
+		if step then
+			callback()
+			return true
+		end
+		return pcall(callback)
+	end
+
 	-- Tracks any portions of the patch that could not be applied to the DOM.
 	local unappliedPatch = PatchSet.newEmpty()
 	local sourceOperations = {}
@@ -34,17 +49,17 @@ local function applyPatch(instanceMap, patch)
 			then instanceMap.fromIds[removedIdOrInstance]
 			else removedIdOrInstance
 
+		if instance ~= nil then
+			ForwardSyncPolicy.validateRemoval(instanceMap.forwardSyncPolicy, instance)
+		end
 		-- Engine-owned instances and the camera are only untracked, not removed.
 		if instance ~= nil and services.isProtected(instance) then
 			Log.debug("Not removing protected instance {}", instance:GetFullName())
-			instanceMap:removeInstance(instance)
-			for _, descendant in instance:GetDescendants() do
-				instanceMap:removeInstance(descendant)
-			end
+			instanceMap:removeSubtree(instance, step)
 		elseif Types.RbxId(removedIdOrInstance) then
-			instanceMap:destroyId(removedIdOrInstance)
+			instanceMap:destroyId(removedIdOrInstance, step)
 		else
-			instanceMap:destroyInstance(removedIdOrInstance)
+			instanceMap:destroyInstance(removedIdOrInstance, step)
 		end
 	end
 
@@ -53,15 +68,19 @@ local function applyPatch(instanceMap, patch)
 	-- not be removed again by the deferred ancestor-removal pass.
 	local replacedIds = {}
 	for _, removedId in patch.removed do
+		workStep()
 		if Types.RbxId(removedId) and patch.added[removedId] ~= nil then
 			replacedIds[removedId] = true
-			if not pcall(removeInstance, removedId) then
+			if not tryRemove(function()
+				removeInstance(removedId)
+			end) then
 				table.insert(unappliedPatch.removed, removedId)
 			end
 		end
 	end
 
 	for id, virtualInstance in pairs(patch.added) do
+		workStep()
 		if instanceMap.fromIds[id] ~= nil then
 			-- This instance already exists. We might've already added it in a
 			-- previous iteration of this loop, or maybe this patch was not
@@ -79,6 +98,7 @@ local function applyPatch(instanceMap, patch)
 		-- created and the server is now announcing, is where this stops, or the
 		-- whole subtree would be created a second time.
 		while patch.added[virtualInstance.Parent] ~= nil and instanceMap.fromIds[virtualInstance.Parent] == nil do
+			workStep()
 			id = virtualInstance.Parent
 			virtualInstance = patch.added[id]
 		end
@@ -96,15 +116,11 @@ local function applyPatch(instanceMap, patch)
 			)
 		end
 
-		local failedToReify = reifyInstance(deferredRefs, instanceMap, patch.added, id, parentInstance)
-
-		if not PatchSet.isEmpty(failedToReify) then
-			Log.debug("Failed to reify as part of applying a patch: {:#?}", failedToReify)
-			PatchSet.assign(unappliedPatch, failedToReify)
-		end
+		reifyInstance(deferredRefs, instanceMap, patch.added, id, parentInstance, step, unappliedPatch)
 	end
 
 	for _, update in ipairs(patch.updated) do
+		workStep()
 		local instance = instanceMap.fromIds[update.id]
 
 		if instance == nil then
@@ -112,6 +128,8 @@ local function applyPatch(instanceMap, patch)
 			table.insert(unappliedPatch.updated, table.clone(update))
 			continue
 		end
+
+		ForwardSyncPolicy.validateInstance(instanceMap.forwardSyncPolicy, instance)
 
 		-- Pause updates on this instance to avoid picking up our changes when
 		-- two-way sync is enabled.
@@ -168,7 +186,29 @@ local function applyPatch(instanceMap, patch)
 				[update.id] = mockVirtualInstance,
 			}
 
-			local failedToReify = reifyInstance(deferredRefs, instanceMap, mockAdded, update.id, instance.Parent)
+			-- The old identity can acquire a sticky excluded root even after validation.
+			-- Wrap reification's yields too, before it publishes a replacement mapping.
+			local function validateReplacement()
+				ForwardSyncPolicy.validateRemoval(instanceMap.forwardSyncPolicy, instance)
+				local replacement = instanceMap.fromIds[update.id]
+				if replacement ~= nil and replacement ~= instance then
+					ForwardSyncPolicy.validateRemoval(instanceMap.forwardSyncPolicy, replacement)
+				end
+			end
+			local function replacementStep()
+				workStep()
+				validateReplacement()
+			end
+			validateReplacement()
+			local failedToReify = reifyInstance(
+				deferredRefs,
+				instanceMap,
+				mockAdded,
+				update.id,
+				instance.Parent,
+				if step then replacementStep else nil
+			)
+			validateReplacement()
 
 			local newInstance = instanceMap.fromIds[update.id]
 
@@ -180,19 +220,19 @@ local function applyPatch(instanceMap, patch)
 				continue
 			end
 
-			-- Here are the non-critical failures. We know that the instance
-			-- succeeded in creating and that assigning Name did not fail, but
-			-- other property assignments might've failed.
-			if not PatchSet.isEmpty(failedToReify) then
-				PatchSet.assign(unappliedPatch, failedToReify)
-			end
+			-- This replacement describes one instance only, not an arbitrary subtree.
+			PatchSet.assign(unappliedPatch, failedToReify)
 
 			-- Watch out, this is the scary part! Move all of the children of
 			-- instance into newInstance.
 			--
-			-- TODO: If this fails part way through, should we move everything
-			-- back? For now, we assume that moving things will not fail.
+			-- A protection check or cancellation may stop after earlier public children
+			-- moved. Completed transfers are intentionally not rolled back.
 			for _, child in ipairs(instance:GetChildren()) do
+				replacementStep()
+				-- A snapshotted public child may have moved into a protected subtree.
+				ForwardSyncPolicy.validateRemoval(instanceMap.forwardSyncPolicy, child)
+				ForwardSyncPolicy.validateAssignment(instanceMap.forwardSyncPolicy, child, "Parent", newInstance)
 				if instanceMap.fromInstances[child] ~= nil then
 					local success, err = instanceMap:applyStructuralProperty(child, "Parent", newInstance)
 					if not success then
@@ -211,6 +251,7 @@ local function applyPatch(instanceMap, patch)
 
 			-- TODO: Can this fail? Some kinds of instance may not appreciate
 			-- being reparented, like services.
+			replacementStep()
 			instance.Parent = nil
 
 			-- This completes your rebuilding a plane mid-flight safety
@@ -219,6 +260,8 @@ local function applyPatch(instanceMap, patch)
 		end
 
 		if update.changedName ~= nil then
+			workStep()
+			ForwardSyncPolicy.validateAssignment(instanceMap.forwardSyncPolicy, instance, "Name", update.changedName)
 			local setNameSuccess = instanceMap:applyStructuralProperty(instance, "Name", update.changedName)
 			if not setNameSuccess then
 				unappliedUpdate.changedName = update.changedName
@@ -233,6 +276,8 @@ local function applyPatch(instanceMap, patch)
 
 		if update.changedProperties ~= nil then
 			for propertyName, propertyValue in pairs(update.changedProperties) do
+				workStep()
+				ForwardSyncPolicy.validateInstance(instanceMap.forwardSyncPolicy, instance)
 				-- Because refs may refer to instances that we haven't constructed yet,
 				-- we defer applying any ref properties until all instances are created.
 				if next(propertyValue) == "Ref" then
@@ -252,10 +297,20 @@ local function applyPatch(instanceMap, patch)
 					continue
 				end
 
+				ForwardSyncPolicy.validateInstance(instanceMap.forwardSyncPolicy, instance)
 				if propertyName == "Attributes" and type(decodedValue) == "table" then
 					decodedValue = unmanagedAttributes.merge(decodedValue, instance:GetAttributes())
 				end
 
+				workStep()
+				ForwardSyncPolicy.validateAssignment(
+					instanceMap.forwardSyncPolicy,
+					instance,
+					propertyName,
+					decodedValue
+				)
+				-- A budget yield may cross Heartbeat and clear the previous pause.
+				instanceMap:pauseInstance(instance)
 				local setPropertySuccess, _, operation = setProperty(
 					instance,
 					propertyName,
@@ -280,8 +335,14 @@ local function applyPatch(instanceMap, patch)
 
 	-- Apply moves after additions and class changes so every destination resolves to
 	-- its final identity. Retry temporary cycles after other moves break the ancestry.
+	local unappliedById = {}
+	for _, update in unappliedPatch.updated do
+		workStep()
+		unappliedById[update.id] = unappliedById[update.id] or update
+	end
 	local pendingMoves = {}
 	for _, update in patch.updated do
+		workStep()
 		if update.changedParent ~= nil and instanceMap.fromIds[update.id] ~= nil then
 			table.insert(pendingMoves, update)
 		end
@@ -289,13 +350,16 @@ local function applyPatch(instanceMap, patch)
 	while #pendingMoves > 0 do
 		local remaining = {}
 		for _, update in pendingMoves do
+			workStep()
 			local instance = instanceMap.fromIds[update.id]
 			local parent = instanceMap.fromIds[update.changedParent]
 			local success = false
+			ForwardSyncPolicy.validateInstance(instanceMap.forwardSyncPolicy, instance)
 			if parent ~= nil and not services.isProtected(instance) then
+				ForwardSyncPolicy.validateAssignment(instanceMap.forwardSyncPolicy, instance, "Parent", parent)
 				success = instanceMap:applyStructuralProperty(instance, "Parent", parent)
 				if success then
-					local unappliedUpdate = PatchSet.getUpdateForId(unappliedPatch, update.id)
+					local unappliedUpdate = unappliedById[update.id]
 					if unappliedUpdate ~= nil then
 						unappliedUpdate.changedParent = nil
 					end
@@ -307,9 +371,11 @@ local function applyPatch(instanceMap, patch)
 		end
 		if #remaining == #pendingMoves then
 			for _, update in remaining do
-				local unappliedUpdate = PatchSet.getUpdateForId(unappliedPatch, update.id)
+				workStep()
+				local unappliedUpdate = unappliedById[update.id]
 				if unappliedUpdate == nil then
 					unappliedUpdate = { id = update.id, changedProperties = {} }
+					unappliedById[update.id] = unappliedUpdate
 					table.insert(unappliedPatch.updated, unappliedUpdate)
 				end
 				unappliedUpdate.changedParent = update.changedParent
@@ -321,15 +387,17 @@ local function applyPatch(instanceMap, patch)
 
 	-- A retained child must escape its old ancestor before that ancestor is removed.
 	for _, removedIdOrInstance in ipairs(patch.removed) do
+		workStep()
 		if replacedIds[removedIdOrInstance] then
 			continue
 		end
-		local removeInstanceSuccess = pcall(function()
+		local removeInstanceSuccess = tryRemove(function()
 			local instance = if Types.RbxId(removedIdOrInstance)
 				then instanceMap.fromIds[removedIdOrInstance]
 				else removedIdOrInstance
 
 			for _, update in unappliedPatch.updated do
+				workStep()
 				local failedInstance = instanceMap.fromIds[update.id]
 				if update.changedParent ~= nil and instance ~= nil and failedInstance ~= nil then
 					if failedInstance == instance or failedInstance:IsDescendantOf(instance) then
@@ -346,10 +414,21 @@ local function applyPatch(instanceMap, patch)
 		end
 	end
 
-	applyDeferredRefs(instanceMap, deferredRefs, unappliedPatch)
+	applyDeferredRefs(instanceMap, deferredRefs, unappliedPatch, step)
 
 	-- Pending Source operations are not successes or failures yet. Consumers must use
 	-- their outcomes, not the heartbeat-scoped pause or this immediate unapplied patch.
+	return unappliedPatch, sourceOperations
+end
+
+local function applyPatch(instanceMap, patch, step)
+	local success, unappliedPatch, sourceOperations = pcall(applyPatchInner, instanceMap, patch, step)
+	if not success then
+		-- A stopped operation must not leave scalar update suppression behind.
+		-- Completed mutations remain visible; cancellation is not a rollback.
+		instanceMap:unpauseAllInstances()
+		error(unappliedPatch, 0)
+	end
 	return unappliedPatch, sourceOperations
 end
 

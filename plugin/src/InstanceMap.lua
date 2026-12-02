@@ -3,7 +3,10 @@ local RunService = game:GetService("RunService")
 local Packages = script.Parent.Parent.Packages
 local Log = require(Packages.Log)
 local Source = require(script.Parent.Reconciler.setSource)
+local ForwardSyncPolicy = require(script.Parent.ForwardSyncPolicy)
 local UnmanagedAttributes = require(script.Parent.Reconciler.unmanagedAttributes)
+
+local REMOVAL_FENCE_SECONDS = 0.1
 
 --[[
 	A bidirectional map between instance IDs and Roblox instances. It lets us
@@ -211,7 +214,75 @@ function InstanceMap:removeInstance(instance, reason)
 	end
 end
 
-function InstanceMap:destroyInstance(instance)
+function InstanceMap:removeSubtree(instance, step, keepRoot)
+	local function cleanupStep()
+		if step then
+			step()
+		end
+		ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, instance)
+	end
+	local pending = { instance }
+	while #pending > 0 do
+		cleanupStep()
+		local current = table.remove(pending)
+		ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, current)
+		for _, child in current:GetChildren() do
+			cleanupStep()
+			ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, current)
+			table.insert(pending, child)
+		end
+		if current ~= instance or not keepRoot then
+			self:removeInstance(current)
+		end
+	end
+	cleanupStep()
+	-- Deferred signals cannot prove that no managed descendant entered behind the walk.
+	-- Protection was checked after the last yield, so this native query cannot enter an
+	-- excluded subtree. Check only the target, not the entire session map. The final fence
+	-- cannot yield before detachment; refuse excessive Lua work instead of freezing Studio.
+	-- The native query itself, like other engine calls, cannot be interrupted.
+	local deadline = os.clock() + REMOVAL_FENCE_SECONDS
+	local descendants = instance:GetDescendants()
+	local function checkFenceBudget()
+		assert(os.clock() < deadline, "Removal verification exceeded its work budget. Detachment was refused.")
+	end
+	checkFenceBudget()
+	assert(
+		keepRoot or self.fromInstances[instance] == nil,
+		"The removal hierarchy changed during cleanup. Live mappings were retained; detachment was refused."
+	)
+	for index, descendant in descendants do
+		if index % 256 == 0 then
+			checkFenceBudget()
+		end
+		assert(
+			self.fromInstances[descendant] == nil,
+			"The removal hierarchy changed during cleanup. Live mappings were retained; detachment was refused."
+		)
+	end
+	checkFenceBudget()
+end
+
+function InstanceMap:destroyInstance(instance, step)
+	ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, instance)
+	if step then
+		-- Release descendant observers before the one structural removal. A
+		-- cancelled cleanup leaves the hierarchy intact, never a detached tree
+		-- with live descendant mappings. The caller must end that partial session.
+		self:removeSubtree(instance, step, true)
+		ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, instance)
+		if self.fromInstances[instance] ~= nil then
+			local success, problem = self:applyStructuralProperty(instance, "Parent", nil)
+			if not success then
+				error(problem, 0)
+			end
+		else
+			instance.Parent = nil
+		end
+		self:removeInstance(instance)
+		return
+	end
+
 	local id = self.fromInstances[instance]
 	local descendants = instance:GetDescendants()
 
@@ -239,10 +310,10 @@ function InstanceMap:destroyInstance(instance)
 	end
 end
 
-function InstanceMap:destroyId(id)
+function InstanceMap:destroyId(id, step)
 	local instance = self.fromIds[id]
 	if instance ~= nil then
-		self:destroyInstance(instance)
+		self:destroyInstance(instance, step)
 	else
 		-- There is no instance with this id, so we can just remove the id
 		-- without worrying about instance destruction

@@ -23,7 +23,7 @@ use crate::{
     },
 };
 
-pub use crate::serve_session::SyncDirection;
+pub use crate::serve_session::{ForwardSyncPolicy, SyncDirection};
 pub use crate::snapshot::PublicationOrigin;
 pub use crate::syncback::from_studio::{ManifestEntry, StudioService};
 
@@ -49,6 +49,10 @@ pub const DIRECTIONAL_PROTOCOL_VERSION: u64 = 13;
 /// Studio capture requires pre-serialization direct-child exclusion support.
 /// Older plugins reject this revision before collecting any instances.
 pub const SYNCBACK_PROTOCOL_VERSION: u64 = 14;
+
+/// Protected forward sessions require exclusion and explicit-confirmation enforcement.
+/// Older peers reject this revision before hydration or automatic acceptance.
+pub const FORWARD_SYNC_PROTOCOL_VERSION: u64 = 15;
 
 /// Message returned by Rojo API when a change has occurred.
 #[derive(Debug, Serialize, Deserialize)]
@@ -413,6 +417,8 @@ fn property_filter(value: Option<&Variant>) -> bool {
 pub struct ServerInfoResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_direction: Option<SyncDirection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_sync_policy: Option<ForwardSyncPolicy>,
     /// Plain strings with a default, so clients can read older servers and ignore
     /// directions added later.
     #[serde(default)]

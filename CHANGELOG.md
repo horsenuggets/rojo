@@ -31,6 +31,13 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Added exact direct-child preservation boundaries for explicit filesystem-to-Studio
+  sessions, with mandatory initial confirmation and protocol negotiation that rejects
+  incompatible clients. Protected sessions refuse overlapping filesystem content and
+  attached exports instead of treating capture exclusions as forward-sync protection.
+  A rejected intermediate filesystem revision invalidates its session even after repair,
+  preventing lagging subscribers from receiving its queued transitions.
+
 ## `7.7.1-horse.2.21`
 
 * Coalesced filesystem subtree deletion notifications into their containing directory

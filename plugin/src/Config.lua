@@ -24,6 +24,7 @@ return strict("Config", {
 	-- Must match the server's ordinary and explicit-direction protocol constants.
 	protocolVersion = 12,
 	directionalProtocolVersion = 13,
+	forwardSyncProtocolVersion = 15,
 	-- Capture peers must enforce exclusions before inspecting service children.
 	syncbackProtocolVersion = 14,
 	defaultHost = "localhost",

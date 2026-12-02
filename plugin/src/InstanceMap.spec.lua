@@ -443,6 +443,81 @@ return function()
 		tree.Container:Destroy()
 	end)
 
+	it("should refuse detachment when a managed instance enters behind the cleanup cursor", function()
+		for _, boundary in { "AfterEnumeration", "BeforeDetach" } do
+			const tree = createTree("Folder")
+			const map = tree.InstanceMap
+			const incoming = Instance.new("Folder")
+			incoming.Parent = tree.Other
+			map:insert("INCOMING", incoming)
+			local steps = 0
+			local moved = false
+			const success, problem = pcall(map.destroyInstance, map, tree.Ancestor, function()
+				steps += 1
+				if (boundary == "AfterEnumeration" and steps == 3) or map.fromIds.LEAF == nil then
+					incoming.Parent = tree.Ancestor
+					moved = true
+				end
+			end)
+			expect(moved).to.equal(true)
+			expect(success).to.equal(false)
+			expect(tostring(problem):find("removal hierarchy changed", 1, true) ~= nil).to.equal(true)
+			expect(tree.Ancestor.Parent).to.equal(tree.Container)
+			expect(incoming.Parent).to.equal(tree.Ancestor)
+			expect(map.fromIds.INCOMING).to.equal(incoming)
+			expect(map.fromInstances[incoming]).to.equal("INCOMING")
+			expect(map.instancesToSignal[incoming] ~= nil).to.equal(true)
+			expect(map.fromIds.LEAF).to.equal(nil)
+			expect(map.instancesToSignal[tree.Leaf]).to.equal(nil)
+			-- Completed cleanup is not rolled back. A later ordinary public deletion
+			-- succeeds once the concurrent arrival has been moved back outside.
+			incoming.Parent = tree.Other
+			map:destroyInstance(tree.Ancestor, function() end)
+			expect(tree.Ancestor.Parent).to.equal(nil)
+			expect(map.fromIds.ANCESTOR).to.equal(nil)
+			expect(map.instancesToSignal[tree.Ancestor]).to.equal(nil)
+			for mapped in map.fromInstances do
+				expect(mapped:IsDescendantOf(tree.Ancestor)).to.equal(false)
+			end
+			map:stop()
+			tree.Ancestor:Destroy()
+			tree.Container:Destroy()
+		end
+	end)
+
+	it("should refuse a slow final removal fence without scanning unrelated mappings", function()
+		const environment = getfenv(InstanceMap.removeSubtree)
+		local now = 0
+		const controlled = setmetatable({
+			os = {
+				clock = function()
+					return now
+				end,
+			},
+		}, { __index = environment })
+		const root = {
+			GetChildren = function()
+				return {}
+			end,
+			GetDescendants = function()
+				now = 1
+				return {}
+			end,
+		}
+		const map = {
+			fromInstances = setmetatable({}, {
+				__iter = function()
+					error("Unrelated mappings must not be scanned.")
+				end,
+			}),
+		}
+		setfenv(InstanceMap.removeSubtree, controlled)
+		const success, problem = pcall(InstanceMap.removeSubtree, map, root, function() end, true)
+		setfenv(InstanceMap.removeSubtree, environment)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("work budget", 1, true) ~= nil).to.equal(true)
+	end)
+
 	it("should retain authoritative parents until an explicit remote move replaces them", function()
 		const tree = createTree("Folder")
 		const map = tree.InstanceMap

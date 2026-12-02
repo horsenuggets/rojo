@@ -28,9 +28,10 @@ API (shown as shared.Rojo, identical under shared.RojoPlus):
 > shared.Rojo.setTwoWaySyncAuthority(authority) - Choose "Filesystem" or "Studio" to
   win when a two-way sync edit meets an unseen file change, applied from the next write
 > shared.Rojo.getTwoWaySyncAuthority() - Get the current two-way sync authority
-> shared.Rojo.getSyncResults() - Get pending, saved, conflicted, failed, and superseded
-  writes
-> shared.Rojo.getConfirmationSummary(limit?) - Describe the pending sync confirmation
+> shared.Rojo.getSyncResults() - Get write outcomes and protected forward-apply completion
+  or partial failure results
+> shared.Rojo.getConfirmationSummary(limit?, offset?) - Describe one bounded confirmation
+  page with complete counts and explicit completeness
 > shared.Rojo.getNotifications() - Get current write and connection notifications
 > shared.Rojo.clearSyncResults() - Clear recorded write outcomes
 > shared.Rojo.listSourceCheckpoints() - List durable displaced drafts
@@ -120,6 +121,9 @@ function SharedAPI.describeStatus(app)
 	const result = {
 		status = app.state.appStatus,
 		syncDirection = if app.serveSession then app.serveSession:getSyncDirection() else nil,
+		forwardSyncPolicy = if app.serveSession and app.serveSession.getForwardSyncPolicy
+			then app.serveSession:getForwardSyncPolicy()
+			else nil,
 	}
 	if result.status == "Connected" then
 		result.projectName = app.state.projectName
@@ -292,7 +296,10 @@ function SharedAPI.register(app)
 		}
 	end
 
-	function api.getConfirmationSummary(limit)
+	function api.getConfirmationSummary(limit, offset)
+		if registeredApp == nil then
+			return { success = false, error = "Rojo+ plugin is not loaded" }
+		end
 		if registeredApp.state.appStatus ~= "Confirming" then
 			return {
 				success = false,
@@ -301,7 +308,8 @@ function SharedAPI.register(app)
 		end
 
 		local confirmData = registeredApp.state.confirmData
-		local summary = summarizePatch(confirmData.patch, confirmData.instanceMap, limit or 100)
+		local summary = summarizePatch(confirmData.patch, confirmData.instanceMap, limit or 100, offset)
+		summary.forwardSyncPolicy = confirmData.serverInfo and confirmData.serverInfo.forwardSyncPolicy
 		summary.success = true
 		return summary
 	end
@@ -399,6 +407,13 @@ function SharedAPI.register(app)
 			const status = registeredApp.state.appStatus
 
 			if status == "Confirming" then
+				const info = registeredApp.state.confirmData and registeredApp.state.confirmData.serverInfo
+				if info and info.forwardSyncPolicy and info.forwardSyncPolicy.requireInitialConfirmation then
+					return {
+						success = false,
+						error = "This session requires explicit preview and acceptance. It remains paused for confirmation.",
+					}
+				end
 				registeredApp.confirmationBindable:Fire("Accept")
 			elseif status == "Connected" then
 				return {
