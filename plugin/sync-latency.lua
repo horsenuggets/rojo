@@ -13,6 +13,7 @@ const BRIDGE = "__BRIDGE_URL__"
 const TOKEN = "__TOKEN__"
 const TIMEOUT = 20
 const POLL = 0.01
+const WAIT_BATCH_SIZE = 1000
 
 const function request(route, body)
 	const response = HttpService:RequestAsync({
@@ -42,6 +43,14 @@ const function disk(path, options)
 	body.timeout = TIMEOUT
 	const result = request("wait", body)
 	assert(result.success, result.error)
+end
+
+const function diskChecks(checks)
+	for first = 1, #checks, WAIT_BATCH_SIZE do
+		const batch = table.move(checks, first, math.min(first + WAIT_BATCH_SIZE - 1, #checks), 1, {})
+		const result = request("wait", { checks = batch, timeout = TIMEOUT })
+		assert(result.success, result.error)
+	end
 end
 
 const function fs(operation, path, content, destination)
@@ -126,6 +135,13 @@ const function main()
 	settings._values.twoWaySync = true
 	settings._values.twoWaySyncAuthority = "Studio"
 	if config.scenario == "unit-tests" then
+		const boundaryChecks = {}
+		for index = 1, 10001 do
+			boundaryChecks[index] = { path = "Left/Source.luau", content = "return 0\n" }
+		end
+		diskChecks(boundaryChecks)
+		boundaryChecks[#boundaryChecks] = { path = "../outside" }
+		assert(not pcall(diskChecks, boundaryChecks), "A failed trailing batch must not be skipped.")
 		const original = Instance.new("Folder")
 		const source = Instance.new("ModuleScript")
 		source.Name = "Expected"
@@ -177,9 +193,10 @@ const function main()
 	const App = require(Rojo.Plugin.App)
 	const SharedAPI = require(Rojo.Plugin.SharedAPI)
 	const claimGlobals = SharedAPI.claimGlobals
-	SharedAPI.claimGlobals = function(globals, embeddedApi)
+	const privateGlobals: { [string]: any } = {}
+	SharedAPI.claimGlobals = function(_globals, embeddedApi)
 		api = embeddedApi
-		claimGlobals(globals, embeddedApi)
+		claimGlobals(privateGlobals, embeddedApi)
 	end
 	local registeredApp
 	const register = SharedAPI.register
@@ -190,7 +207,7 @@ const function main()
 	mounted = Roact.mount(Roact.createElement(App, { plugin = plugin }), game:GetService("CoreGui"), "SyncLatencyLab")
 	SharedAPI.register = register
 	SharedAPI.claimGlobals = claimGlobals
-	assert(api, "The embedded plugin did not register its API.")
+	assert(api and privateGlobals.RojoPlus == api, "The embedded plugin did not register its private API.")
 	assert(api.getTwoWaySyncAuthority().authority == "Studio", "The benchmark captured a different plugin build.")
 
 	local sequence = 0
@@ -544,8 +561,15 @@ const function main()
 		measure("duplicate-subtree", "studio-to-filesystem", function()
 			copy = move:Clone()
 			copy.Name = duplicated
+			const checks = {}
+			for _, copiedScript in copy:GetChildren() do
+				table.insert(checks, {
+					path = `Right/{duplicated}/{copiedScript.Name}.luau`,
+					content = copiedScript.Source,
+				})
+			end
 			copy.Parent = right
-			disk(`Right/{duplicated}/Item00001.luau`)
+			diskChecks(checks)
 		end)
 		if copy then
 			measure("delete-subtree", "studio-to-filesystem", function()
@@ -565,8 +589,7 @@ const function main()
 					content = `return {sample * 10000 + index}\n`,
 				})
 			end
-			const result = request("wait", { checks = checks, timeout = TIMEOUT })
-			assert(result.success, result.error)
+			diskChecks(checks)
 		end)
 		const nativeName = `Native{sample}`
 		const prototype = Instance.new("Model")
