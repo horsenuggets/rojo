@@ -13,6 +13,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import queue
 import re
 import secrets
@@ -26,11 +27,13 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
+from unittest import mock
 
 
 def bounded_path(root, relative):
     """Reject ambiguous paths and all symlinks, including dangling symlinks."""
-    if not isinstance(relative, str) or not relative or "\\" in relative or "\0" in relative:
+    if (not isinstance(relative, str) or not relative or "\\" in relative
+            or "\0" in relative or ":" in relative):
         raise ValueError("Expected a nonempty relative POSIX path.")
     parts = relative.split("/")
     if PurePosixPath(relative).is_absolute() or any(p in ("", ".", "..") for p in parts):
@@ -306,6 +309,10 @@ def terminate(process, force=False):
         process.stdin.close()
 
 
+def resolve_executable(value):
+    return shutil.which(os.path.expanduser(value))
+
+
 def execute(args, report):
     repo = Path(__file__).resolve().parents[1]
     deadline = time.monotonic() + args.timeout
@@ -318,8 +325,8 @@ def execute(args, report):
             revision = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
                                       capture_output=True, text=True, timeout=10, check=True)
             report["revision"] = revision.stdout.strip()
-            rojo = shutil.which(str(Path(args.rojo).expanduser()))
-            studio = shutil.which(str(Path(args.studio).expanduser()))
+            rojo = resolve_executable(args.rojo)
+            studio = resolve_executable(args.studio)
             if not rojo or not studio:
                 raise RuntimeError("Both supplied Rojo and Studio executables must exist.")
             if not args.plugins.is_dir():
@@ -426,15 +433,39 @@ def self_test():
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
                 self.assertEqual(bounded_path(root, "Left/file"), root / "Left/file")
-                for path in ("", ".", "..", "../escape", "/tmp/escape", "Left/../x", "a\\b", "a//b"):
+                for path in ("", ".", "..", "../escape", "/tmp/escape", "Left/../x", "a\\b", "a//b",
+                             "C:", "C:.", "C:relative", "C:/escape", "Left/C:", "file:stream"):
                     with self.assertRaises(ValueError):
-                        bounded_path(root, path)
+                        mutate(root, {"operation": "remove", "path": path})
+                    self.assertTrue(root.is_dir())
                 (root / "link").symlink_to(root / "missing")
                 with self.assertRaises(ValueError):
                     bounded_path(root, "link/file")
                 (root / "outside").symlink_to(root.parent, target_is_directory=True)
                 with self.assertRaises(ValueError):
                     bounded_path(root, "outside/escape")
+
+        def test_executable_resolution(self):
+            previous = Path.cwd()
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                local = root / "tool.exe"
+                other = root / "other"
+                other.mkdir()
+                installed = other / "tool.exe"
+                for executable in (local, installed):
+                    executable.write_text("test executable", encoding="utf-8")
+                    executable.chmod(0o700)
+                try:
+                    os.chdir(root)
+                    with mock.patch.dict(os.environ, {"PATH": str(other)}):
+                        self.assertEqual(Path(resolve_executable("./tool.exe")).resolve(), local)
+                        self.assertEqual(Path(resolve_executable(str(local))).resolve(), local)
+                        local.unlink()
+                        self.assertEqual(Path(resolve_executable("tool.exe")).resolve(), installed)
+                        self.assertIsNone(resolve_executable("./tool.exe"))
+                finally:
+                    os.chdir(previous)
 
         def test_script_asset_rename(self):
             with tempfile.TemporaryDirectory() as directory:
