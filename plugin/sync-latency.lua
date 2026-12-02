@@ -29,7 +29,11 @@ end
 const function waitFor(predicate)
 	const deadline = os.clock() + TIMEOUT
 	repeat
-		if predicate() then
+		const matched = predicate()
+		if os.clock() >= deadline then
+			break
+		end
+		if matched then
 			return
 		end
 		task.wait(POLL)
@@ -256,6 +260,7 @@ const function main()
 			error = if not ok then tostring(err) elseif not stable then tostring(stableError) else nil,
 			sequence = sequence,
 			size = config.size,
+			stages = if ok and type(err) == "table" then err else nil,
 			outcomes = api.getSyncResults(),
 			incoming = incoming,
 		})
@@ -303,10 +308,13 @@ const function main()
 		for sample = 1, config.samples do
 			const name = `DiskCopy{sample}`
 			measure("duplicate-subtree", "filesystem-to-studio", function()
+				const started = os.clock()
 				fs("copy", "Left/Move", nil, `Right/{name}`)
+				const copied = os.clock()
 				waitFor(function()
 					return sameScriptChildren(move, right:FindFirstChild(name))
 				end)
+				return { filesystemMs = (copied - started) * 1000, studioMs = (os.clock() - copied) * 1000 }
 			end)
 			measure("delete-subtree", "filesystem-to-studio", function()
 				fs("remove", `Right/{name}`)
@@ -364,12 +372,30 @@ const function main()
 		const closed, closeError = document:CloseAsync()
 		assert(closed, closeError)
 
+		const beforeDiskValue = value.Value
 		const marker = `value_{sample}`
 		measure("value", "filesystem-to-studio", function()
 			fs("write", "Left/Value.model.json", model("StringValue", { Value = marker }))
 			waitFor(function()
 				return value.Value == marker
 			end)
+		end)
+		measure("undo-filesystem-value", "studio-to-filesystem", function()
+			const canUndo, action = ChangeHistoryService:GetCanUndo()
+			const prefix = registeredApp.serveSession.PATCH_RECORDING_PREFIX
+			assert(
+				canUndo and string.sub(action, 1, #prefix) == prefix,
+				`Unexpected filesystem undo action "{tostring(action)}".`
+			)
+			ChangeHistoryService:Undo()
+			assert(value.Value == beforeDiskValue, "Undo did not restore the filesystem value.")
+			disk("Left/Value.model.json", { contains = beforeDiskValue })
+		end)
+		measure("redo-filesystem-value", "studio-to-filesystem", function()
+			assert(ChangeHistoryService:GetCanRedo(), "The filesystem patch lost redo after its synced undo.")
+			ChangeHistoryService:Redo()
+			assert(value.Value == marker, "Redo did not restore the filesystem value.")
+			disk("Left/Value.model.json", { contains = marker })
 		end)
 		const studioMarker = `studio_{sample}`
 		measure("value", "studio-to-filesystem", function()
@@ -652,6 +678,29 @@ const function main()
 		end)
 		prototype:Destroy()
 
+		const beforeFloatUndo = part.Transparency
+		const floatName = `SyncLatencyFloat{sample}`
+		const floatRecording = assert(ChangeHistoryService:TryBeginRecording(floatName))
+		part.Transparency = 0.1
+		const afterFloatUndo = part.Transparency
+		ChangeHistoryService:FinishRecording(floatRecording, Enum.FinishRecordingOperation.Commit)
+		disk("Left/Part.model.json", { contains = "0.1" })
+		task.wait(0.3)
+		measure("undo-float-property", "studio-to-filesystem", function()
+			const canUndo, action = ChangeHistoryService:GetCanUndo()
+			assert(canUndo and action == floatName, `Unexpected float undo action "{tostring(action)}".`)
+			ChangeHistoryService:Undo()
+			assert(part.Transparency == beforeFloatUndo, "Undo did not restore the float property.")
+			disk("Left/Part.model.json", { contains = tostring(beforeFloatUndo) })
+		end)
+		measure("redo-float-property", "studio-to-filesystem", function()
+			const canRedo, action = ChangeHistoryService:GetCanRedo()
+			assert(canRedo and action == floatName, `Unexpected float redo action "{tostring(action)}".`)
+			ChangeHistoryService:Redo()
+			assert(part.Transparency == afterFloatUndo, "Redo did not restore the float property.")
+			disk("Left/Part.model.json", { contains = "0.1" })
+		end)
+
 		const beforeUndo = value.Value
 		const afterUndo = `undo_{sample}`
 		const recording = ChangeHistoryService:TryBeginRecording(`SyncLatencyUser{sample}`)
@@ -674,6 +723,46 @@ const function main()
 			assert(value.Value == afterUndo, "Redo did not restore the user edit.")
 			disk("Left/Value.model.json", { contains = afterUndo })
 		end, nil, true)
+
+		const creationName = `SyncLatencyCreation{sample}`
+		const creationSource = `return {sample}\n`
+		const createdForHistory = Instance.new("ModuleScript")
+		createdForHistory.Name = creationName
+		createdForHistory.Source = creationSource
+		const creationRecording = assert(ChangeHistoryService:TryBeginRecording(creationName))
+		createdForHistory.Parent = left
+		ChangeHistoryService:FinishRecording(creationRecording, Enum.FinishRecordingOperation.Commit)
+		const creationPath = `Left/{creationName}.luau`
+		disk(creationPath, { content = creationSource })
+		task.wait(0.3)
+		measure("undo-creation", "studio-to-filesystem", function()
+			const canUndo, action = ChangeHistoryService:GetCanUndo()
+			assert(canUndo and action == creationName, `Unexpected creation undo action "{tostring(action)}".`)
+			ChangeHistoryService:Undo()
+			assert(createdForHistory.Parent == nil, "Undo did not detach the created instance.")
+			disk(creationPath, { exists = false })
+		end, function()
+			const canRedo, action = ChangeHistoryService:GetCanRedo()
+			assert(canRedo and action == creationName, "The deletion acknowledgement erased creation redo.")
+		end)
+		measure("redo-creation", "studio-to-filesystem", function()
+			const canRedo, action = ChangeHistoryService:GetCanRedo()
+			assert(canRedo and action == creationName, `Unexpected creation redo action "{tostring(action)}".`)
+			ChangeHistoryService:Redo()
+			assert(
+				left:FindFirstChild(creationName) == createdForHistory,
+				"Redo did not restore the original created instance."
+			)
+			disk(creationPath, { content = creationSource })
+		end, function()
+			assert(createdForHistory.Source == creationSource, "Creation redo changed stored Source.")
+			assert(
+				ScriptEditorService:GetEditorSource(createdForHistory) == creationSource,
+				"Creation redo changed editor Source."
+			)
+		end)
+		createdForHistory:Destroy()
+		disk(creationPath, { exists = false })
 	end
 
 	measure("reconnect", "connection", function()

@@ -178,6 +178,12 @@ pub trait VfsBackend: sealed::Sealed + Send + Sync + 'static {
 
     fn event_receiver(&self) -> crossbeam_channel::Receiver<VfsEvent>;
     fn watch(&mut self, path: &Path) -> io::Result<()>;
+
+    /// Restore coverage after a replacement or move, even when an ancestor is watched.
+    fn refresh_watch(&mut self, path: &Path) -> io::Result<()> {
+        self.watch(path)
+    }
+
     fn unwatch(&mut self, path: &Path) -> io::Result<()>;
 }
 
@@ -339,8 +345,19 @@ impl VfsInner {
 
     fn commit_event(&mut self, event: &VfsEvent) -> io::Result<()> {
         match event {
-            VfsEvent::Remove(path) | VfsEvent::Rename { from: path, .. } => {
+            VfsEvent::Create(path) => {
+                // Atomic replacements invalidate direct file watches. A containing
+                // directory creation can also follow a rename that already rearmed
+                // its children, so restore its subtree coverage after retiring them.
                 let _ = self.backend.unwatch(path);
+                let _ = self.backend.refresh_watch(path);
+            }
+            VfsEvent::Remove(path) => {
+                let _ = self.backend.unwatch(path);
+            }
+            VfsEvent::Rename { from, to, .. } => {
+                let _ = self.backend.unwatch(from);
+                let _ = self.backend.refresh_watch(to);
             }
             VfsEvent::Batch(events) => {
                 for event in events {
@@ -1145,7 +1162,7 @@ mod test {
     }
 
     #[test]
-    fn committing_a_batch_unwatches_every_removed_path() {
+    fn committing_a_batch_rearms_created_and_moved_paths_and_retires_removals() {
         let backend = ReadProbe::new();
         let calls = Arc::clone(&backend.calls);
         let vfs = Vfs::new(backend);
@@ -1156,9 +1173,17 @@ mod test {
                 VfsEvent::Write(PathBuf::from("written")),
                 VfsEvent::Remove(PathBuf::from("second")),
             ]),
+            VfsEvent::Rename {
+                from: PathBuf::from("old"),
+                to: PathBuf::from("new"),
+                identity: None,
+            },
         ]))
         .unwrap();
-        assert_eq!(*calls.lock().unwrap(), ["unwatch", "unwatch"]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["unwatch", "watch", "unwatch", "unwatch", "unwatch", "watch"]
+        );
     }
 
     #[test]
