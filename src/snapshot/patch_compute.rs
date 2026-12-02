@@ -37,6 +37,16 @@ impl PreparedPatchSet {
         self.patch == PatchSet::new() && self.native_refreshes.is_empty()
     }
 
+    pub(crate) fn append_additions(&mut self, mut other: Self) {
+        assert!(
+            other.patch.removed_instances.is_empty() && other.patch.updated_instances.is_empty()
+        );
+        self.patch
+            .added_instances
+            .append(&mut other.patch.added_instances);
+        self.native_refreshes.append(&mut other.native_refreshes);
+    }
+
     pub(crate) fn with_native_observation(
         mut self,
         tree: &RojoTree,

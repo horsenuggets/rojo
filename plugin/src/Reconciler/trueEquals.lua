@@ -4,53 +4,13 @@
 	a property changed) and `hydrate` (to score candidate instances).
 ]]
 
+local components = require("./valueComponents")
+
 -- Compares numbers with an epsilon of 0.0001 to avoid floating point inequality.
 -- NaN equals NaN, since the filesystem stores it like any other value, and
 -- infinity only equals itself.
 local function numberEq(a: number, b: number): boolean
 	return a == b or (a ~= a and b ~= b) or math.abs(a - b) < 0.0001
-end
-
--- The numbers that make up a composite value, in a fixed order, or nil for
--- types that aren't compared component by component.
-local function components(value): { number }?
-	local valueType = typeof(value)
-	if valueType == "Vector2" then
-		return { value.X, value.Y }
-	elseif valueType == "Vector3" then
-		return { value.X, value.Y, value.Z }
-	elseif valueType == "CFrame" then
-		return { value:GetComponents() }
-	elseif valueType == "NumberRange" then
-		return { value.Min, value.Max }
-	elseif valueType == "UDim" then
-		return { value.Scale, value.Offset }
-	elseif valueType == "UDim2" then
-		return { value.X.Scale, value.X.Offset, value.Y.Scale, value.Y.Offset }
-	elseif valueType == "Rect" then
-		return { value.Min.X, value.Min.Y, value.Max.X, value.Max.Y }
-	elseif valueType == "Ray" then
-		local origin, direction = value.Origin, value.Direction
-		return { origin.X, origin.Y, origin.Z, direction.X, direction.Y, direction.Z }
-	elseif valueType == "NumberSequence" then
-		local numbers = {}
-		for _, keypoint in value.Keypoints do
-			table.insert(numbers, keypoint.Time)
-			table.insert(numbers, keypoint.Value)
-			table.insert(numbers, keypoint.Envelope)
-		end
-		return numbers
-	elseif valueType == "ColorSequence" then
-		local numbers = {}
-		for _, keypoint in value.Keypoints do
-			table.insert(numbers, keypoint.Time)
-			table.insert(numbers, keypoint.Value.R)
-			table.insert(numbers, keypoint.Value.G)
-			table.insert(numbers, keypoint.Value.B)
-		end
-		return numbers
-	end
-	return nil
 end
 
 local function colorChannelEq(a: number, b: number): boolean
