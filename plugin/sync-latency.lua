@@ -177,9 +177,10 @@ const function main()
 	const App = require(Rojo.Plugin.App)
 	const SharedAPI = require(Rojo.Plugin.SharedAPI)
 	const claimGlobals = SharedAPI.claimGlobals
-	SharedAPI.claimGlobals = function(globals, embeddedApi)
+	const privateGlobals: { [string]: any } = {}
+	SharedAPI.claimGlobals = function(_globals, embeddedApi)
 		api = embeddedApi
-		claimGlobals(globals, embeddedApi)
+		claimGlobals(privateGlobals, embeddedApi)
 	end
 	local registeredApp
 	const register = SharedAPI.register
@@ -190,7 +191,7 @@ const function main()
 	mounted = Roact.mount(Roact.createElement(App, { plugin = plugin }), game:GetService("CoreGui"), "SyncLatencyLab")
 	SharedAPI.register = register
 	SharedAPI.claimGlobals = claimGlobals
-	assert(api, "The embedded plugin did not register its API.")
+	assert(api and privateGlobals.RojoPlus == api, "The embedded plugin did not register its private API.")
 	assert(api.getTwoWaySyncAuthority().authority == "Studio", "The benchmark captured a different plugin build.")
 
 	local sequence = 0
@@ -544,8 +545,16 @@ const function main()
 		measure("duplicate-subtree", "studio-to-filesystem", function()
 			copy = move:Clone()
 			copy.Name = duplicated
+			const checks = {}
+			for _, copiedScript in copy:GetChildren() do
+				table.insert(checks, {
+					path = `Right/{duplicated}/{copiedScript.Name}.luau`,
+					content = copiedScript.Source,
+				})
+			end
 			copy.Parent = right
-			disk(`Right/{duplicated}/Item00001.luau`)
+			const result = request("wait", { checks = checks, timeout = TIMEOUT })
+			assert(result.success, result.error)
 		end)
 		if copy then
 			measure("delete-subtree", "studio-to-filesystem", function()
