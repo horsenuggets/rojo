@@ -437,6 +437,11 @@ function InstanceMap:__maybeFireInstanceChanged(instance, propertyName, observat
 	if self.fromInstances[instance] == nil then
 		return
 	end
+	-- A tracked public identity can move behind the session's sticky boundary.
+	-- Reject it before logging or structural observation can read protected payloads.
+	if ForwardSyncPolicy.excludesInstance(self.forwardSyncPolicy, instance) then
+		return
+	end
 	-- Source has one revision boundary for both the editor buffer and closed scripts.
 	-- Instance.Changed is a duplicate and must never hide an open editor draft.
 	if propertyName == "Source" and observation == nil then
@@ -478,6 +483,13 @@ end
 ]]
 function InstanceMap:__maybeFireChildAdded(parent, child)
 	if self.onChildAdded == nil or self.fromInstances[child] ~= nil then
+		return
+	end
+
+	if
+		ForwardSyncPolicy.excludesInstance(self.forwardSyncPolicy, parent)
+		or ForwardSyncPolicy.excludesInstance(self.forwardSyncPolicy, child)
+	then
 		return
 	end
 

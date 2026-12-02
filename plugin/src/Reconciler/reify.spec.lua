@@ -108,6 +108,24 @@ return function()
 		expect(fixture.Queries()).to.equal(0)
 	end)
 
+	it("should refuse recursive Model scaling only in protected sessions", function()
+		local model = Instance.new("Model")
+		local sentinel = Instance.new("Part")
+		sentinel.Parent = model
+		local size = sentinel.Size
+		local map = { forwardSyncPolicy = { Root = model, Services = {}, ExcludedRoots = { [sentinel] = true } } }
+		local success, problem = setProperty(model, "Scale", 2, map)
+		expect(success).to.equal(false)
+		expect(problem.details.message:find("Recursive Model scaling", 1, true) ~= nil).to.equal(true)
+		expect(model:GetScale()).to.equal(1)
+		expect(sentinel.Size).to.equal(size)
+		map.forwardSyncPolicy = nil
+		expect(setProperty(model, "Scale", 2, map)).to.equal(true)
+		expect(model:GetScale()).to.equal(2)
+		expect(sentinel.Size).to.equal(size * 2)
+		model:Destroy()
+	end)
+
 	it("should refuse joint writes with unknown or protected current endpoints before endpoint access", function()
 		for _, className in { "Motor6D", "WeldConstraint" } do
 			local fixture = physicalFixture(className)

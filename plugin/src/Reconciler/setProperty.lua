@@ -26,6 +26,11 @@ local function validatePhysicalWrite(instance, propertyName, value, instanceMap,
 		return "A physical assignment targets a protected Studio-only subtree. Assignment was refused."
 	end
 	local property = string.lower(propertyName)
+	-- ScaleTo mutates descendants and may move joined parts outside the model.
+	-- Do not inspect protected payloads or issue an unverified recursive mutation.
+	if instance:IsA("Model") and property == "scale" then
+		return "Recursive Model scaling is unsupported in protected sessions. Assignment was refused."
+	end
 	local transform = property == "cframe"
 		or property == "position"
 		or property == "orientation"

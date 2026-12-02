@@ -164,6 +164,108 @@ return function()
 		end)
 	end
 
+	it("should guard mapped notifications before reading payloads behind a sticky boundary", function()
+		const Policy = require("./ForwardSyncPolicy")
+		const root = Instance.new("Folder")
+		const storage = Instance.new("Folder")
+		storage.Name = "ServerStorage"
+		storage.Parent = root
+		const private = Instance.new("Folder")
+		private.Name = "Private"
+		private.Parent = storage
+		const backing = Instance.new("Folder")
+		backing.Name = "Public"
+		backing.Parent = storage
+		local privateReads = 0
+		-- Forward native ancestry checks, but refuse every protected payload access,
+		-- including GetFullName, Name and Parent. No private descendants are inspected.
+		const instance = setmetatable({}, {
+			__index = function(_, key)
+				if key == "IsDescendantOf" then
+					return function(_, ancestor)
+						return backing:IsDescendantOf(ancestor)
+					end
+				end
+				if backing:IsDescendantOf(private) then
+					privateReads += 1
+					error(`The protected sentinel must not expose "{tostring(key)}".`, 0)
+				end
+				if key == "GetFullName" then
+					return function()
+						return backing:GetFullName()
+					end
+				end
+				return backing[key]
+			end,
+		})
+		const reports, added = {}, {}
+		const map = InstanceMap.new(function(_, property)
+			table.insert(reports, property)
+		end, function(child)
+			table.insert(added, child)
+		end)
+		map.__isGameRunning = function()
+			return false
+		end
+		-- Exercise real insertion bookkeeping without trying to connect native signals
+		-- to the payload sentinel. Notifications are delivered explicitly below.
+		map.__connectSignals = function() end
+		map.forwardSyncPolicy = Policy.new({
+			protocolVersion = 15,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = {
+				excludedChildren = { { service = "ServerStorage", child = "Private" } },
+				requireInitialConfirmation = true,
+			},
+		}, root)
+		const environment = getfenv(Policy.excludesInstance)
+		setfenv(
+			Policy.excludesInstance,
+			setmetatable({
+				typeof = function(value)
+					return if value == instance then "Instance" else typeof(value)
+				end,
+			}, { __index = environment })
+		)
+		const success, problem = pcall(function()
+			map:insert("PUBLIC", instance)
+			backing.Name = "Public edit"
+			map:__maybeFireInstanceChanged(instance, "Name")
+			map:__maybeFireChildAdded(instance, root)
+			expect(#reports).to.equal(1)
+			expect(#added).to.equal(1)
+			expect(Policy.excludesChild(map.forwardSyncPolicy, storage, private)).to.equal(true)
+			-- Renaming and moving the protected root cannot release its sticky identity.
+			private.Name = "Moved"
+			private.Parent = root
+			backing.Parent = private
+			map:captureStructuralChanges(instance)
+			for _, property in { "Name", "Parent", "Value", "Attributes", "Source" } do
+				map:__maybeFireInstanceChanged(instance, property, if property == "Source" then {} else nil)
+			end
+			const unreadableChild = setmetatable({}, {
+				__index = function()
+					error("An excluded parent's child must not be inspected.", 0)
+				end,
+			})
+			map:__maybeFireChildAdded(instance, unreadableChild)
+			expect(map.fromIds.PUBLIC).to.equal(instance)
+			expect(map.fromInstances[instance]).to.equal("PUBLIC")
+			expect(map.knownParents[instance]).to.equal(storage)
+			expect(map.observedNames[instance]).to.equal("Public edit")
+			expect(map.observedParents[instance]).to.equal(storage)
+			map:removeInstance(instance)
+			map:__maybeFireChildAdded(storage, instance)
+			expect(privateReads).to.equal(0)
+			expect(#reports).to.equal(1)
+			expect(#added).to.equal(1)
+		end)
+		setfenv(Policy.excludesInstance, environment)
+		map:stop()
+		root:Destroy()
+		assert(success, problem)
+	end)
+
 	it("should capture undelivered structural changes once without advancing authority", function()
 		for _, className in CLASS_NAMES do
 			const tree = createTree(className)
