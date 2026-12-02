@@ -1373,6 +1373,43 @@ mod tests {
     }
 
     #[test]
+    fn successive_atomic_replacements_keep_a_direct_file_watch_active() {
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(root.path()).unwrap();
+        let path = root.join("project.json");
+        std::fs::write(&path, "initial").unwrap();
+        let vfs = crate::Vfs::new(StdBackend::new().unwrap());
+        let receiver = vfs.event_receiver();
+        assert_eq!(vfs.read_to_string(&path).unwrap().as_str(), "initial");
+        thread::sleep(Duration::from_millis(500));
+
+        for contents in ["first", "second", "third"] {
+            let mut staged = tempfile::NamedTempFile::new_in(&root).unwrap();
+            staged.write_all(contents.as_bytes()).unwrap();
+            staged.persist(&path).unwrap();
+            let changed = |events: &[VfsEvent]| {
+                events.iter().any(|event| match event {
+                    VfsEvent::Create(changed) | VfsEvent::Write(changed) => changed == &path,
+                    VfsEvent::Rename { to, .. } => to == &path,
+                    _ => false,
+                })
+            };
+            let events = collect_until(&receiver, changed);
+            assert!(
+                changed(&events),
+                "The replacement \"{}\" was not observed.",
+                contents
+            );
+            for event in &events {
+                vfs.commit_event(event).unwrap();
+            }
+            assert_eq!(vfs.read_to_string(&path).unwrap().as_str(), contents);
+        }
+    }
+
+    #[test]
     fn unwatching_unregistered_descendants_keeps_recursive_watching_active() {
         let root = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(root.path()).unwrap();

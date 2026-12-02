@@ -38,6 +38,8 @@ Making a new release? Simply add the new header with the version and date undern
 * Batched sibling script additions during large filesystem copies and checked for empty
   `.gitkeep` markers before enumerating directories, preserving alias refreshes and markers
   that are still needed.
+* Rearmed direct filesystem watches after atomic replacements so repeated project-file
+  saves remain observable without incidental parent-directory scans.
 * Verified undo/redo of real filesystem patches in the live latency runner and rejected
   destination checks that finish after their observation deadline.
 

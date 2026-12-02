@@ -339,7 +339,11 @@ impl VfsInner {
 
     fn commit_event(&mut self, event: &VfsEvent) -> io::Result<()> {
         match event {
-            VfsEvent::Remove(path) | VfsEvent::Rename { from: path, .. } => {
+            VfsEvent::Create(path)
+            | VfsEvent::Remove(path)
+            | VfsEvent::Rename { from: path, .. } => {
+                // An atomic replacement can settle as Create after the old inode's
+                // native watch disappears. Let the next read register the new file.
                 let _ = self.backend.unwatch(path);
             }
             VfsEvent::Batch(events) => {
@@ -1145,7 +1149,7 @@ mod test {
     }
 
     #[test]
-    fn committing_a_batch_unwatches_every_removed_path() {
+    fn committing_a_batch_invalidates_created_and_removed_watches() {
         let backend = ReadProbe::new();
         let calls = Arc::clone(&backend.calls);
         let vfs = Vfs::new(backend);
@@ -1158,7 +1162,7 @@ mod test {
             ]),
         ]))
         .unwrap();
-        assert_eq!(*calls.lock().unwrap(), ["unwatch", "unwatch"]);
+        assert_eq!(*calls.lock().unwrap(), ["unwatch", "unwatch", "unwatch"]);
     }
 
     #[test]
