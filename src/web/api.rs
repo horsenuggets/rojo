@@ -2569,7 +2569,13 @@ mod tests {
 
     #[tokio::test]
     async fn checkpoint_retired_descendant_keeps_trusted_baseline_without_recreating_files() {
-        let (directory, session, id) = recovery_session();
+        let (directory, session, id) =
+            recovery_session_with_vfs_factory(serde_json::json!({}), None, || {
+                let vfs = memofs::Vfs::new_default().unwrap();
+                // This test retires the tree explicitly, without native removal patches.
+                vfs.set_watch_enabled(false);
+                vfs
+            });
         let source_path = directory.path().join("src/Editor.luau");
         fs::remove_file(&source_path).unwrap();
         {
