@@ -723,6 +723,46 @@ const function main()
 			assert(value.Value == afterUndo, "Redo did not restore the user edit.")
 			disk("Left/Value.model.json", { contains = afterUndo })
 		end, nil, true)
+
+		const creationName = `SyncLatencyCreation{sample}`
+		const creationSource = `return {sample}\n`
+		const createdForHistory = Instance.new("ModuleScript")
+		createdForHistory.Name = creationName
+		createdForHistory.Source = creationSource
+		const creationRecording = assert(ChangeHistoryService:TryBeginRecording(creationName))
+		createdForHistory.Parent = left
+		ChangeHistoryService:FinishRecording(creationRecording, Enum.FinishRecordingOperation.Commit)
+		const creationPath = `Left/{creationName}.luau`
+		disk(creationPath, { content = creationSource })
+		task.wait(0.3)
+		measure("undo-creation", "studio-to-filesystem", function()
+			const canUndo, action = ChangeHistoryService:GetCanUndo()
+			assert(canUndo and action == creationName, `Unexpected creation undo action "{tostring(action)}".`)
+			ChangeHistoryService:Undo()
+			assert(createdForHistory.Parent == nil, "Undo did not detach the created instance.")
+			disk(creationPath, { exists = false })
+		end, function()
+			const canRedo, action = ChangeHistoryService:GetCanRedo()
+			assert(canRedo and action == creationName, "The deletion acknowledgement erased creation redo.")
+		end)
+		measure("redo-creation", "studio-to-filesystem", function()
+			const canRedo, action = ChangeHistoryService:GetCanRedo()
+			assert(canRedo and action == creationName, `Unexpected creation redo action "{tostring(action)}".`)
+			ChangeHistoryService:Redo()
+			assert(
+				left:FindFirstChild(creationName) == createdForHistory,
+				"Redo did not restore the original created instance."
+			)
+			disk(creationPath, { content = creationSource })
+		end, function()
+			assert(createdForHistory.Source == creationSource, "Creation redo changed stored Source.")
+			assert(
+				ScriptEditorService:GetEditorSource(createdForHistory) == creationSource,
+				"Creation redo changed editor Source."
+			)
+		end)
+		createdForHistory:Destroy()
+		disk(creationPath, { exists = false })
 	end
 
 	measure("reconnect", "connection", function()
