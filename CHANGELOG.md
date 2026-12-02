@@ -31,6 +31,16 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.22`
+
+* Preserved Studio redo after synced undo by avoiding empty history recordings for
+  metadata and unchanged acknowledgements, without skipping Source-context updates.
+* Batched sibling script additions during large filesystem copies and checked for empty
+  `.gitkeep` markers before enumerating directories, preserving alias refreshes and markers
+  that are still needed.
+* Verified undo/redo of real filesystem patches in the live latency runner and rejected
+  destination checks that finish after their observation deadline.
+
 ## `7.7.1-horse.2.21`
 
 * Coalesced filesystem subtree deletion notifications into their containing directory
