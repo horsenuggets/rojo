@@ -8,6 +8,7 @@ Checks that no-op patches preserve redo without hiding real changes or uncertain
 
 return function()
 	const InstanceMap = require("../InstanceMap")
+	const MessagePack = require("../../Packages/msgpack")
 	const PatchSet = require("../PatchSet")
 	const hasDataModelChanges = require("./hasDataModelChanges")
 
@@ -35,6 +36,7 @@ return function()
 	end)
 
 	afterEach(function()
+		value:Destroy()
 		parent:Destroy()
 	end)
 
@@ -74,6 +76,43 @@ return function()
 		table.insert(patch.updated, { id = "PART", changedProperties = properties })
 		expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(false)
 		properties.Transparency.Float32 = 0.100001
+		expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(true)
+	end)
+
+	it("compares matching NaNs after transport without hiding finite changes", function()
+		const nan = 0 / 0
+		value.Value = nan
+		for _, encoded in { { Float64 = nan }, { Float32 = nan } } do
+			const patch = MessagePack.decode(MessagePack.encode(propertyPatch({ Value = encoded })))
+			expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(false)
+		end
+		expect(hasDataModelChanges(instanceMap, propertyPatch({ Value = { Float64 = 1 } }), readSource)).to.equal(true)
+		value:SetAttribute("Position", Vector3.new(nan, 1, 2))
+		const attributes = { Position = { Vector3 = { nan, 1, 2 } } }
+		const patch =
+			MessagePack.decode(MessagePack.encode(propertyPatch({ Attributes = { Attributes = attributes } })))
+		expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(false)
+		patch.updated[1].changedProperties.Attributes.Attributes.Position.Vector3[2] = 1.000001
+		expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(true)
+	end)
+
+	it("compares tag membership without depending on order or duplicate entries", function()
+		const collectionService = game:GetService("CollectionService")
+		collectionService:AddTag(value, "A")
+		collectionService:AddTag(value, "B")
+		const current = collectionService:GetTags(value)
+		const tags = table.freeze({ current[2], current[1], current[2] })
+		const patch = propertyPatch({ Tags = { Tags = tags } })
+		expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(false)
+		expect(tags[1]).to.equal(current[2])
+		patch.updated[1].changedProperties.Tags.Tags = { current[1] }
+		expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(true)
+		patch.updated[1].changedProperties.Tags.Tags = { current[1], current[2], "C" }
+		expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(true)
+	end)
+
+	it("records read-only writes that can trigger replacement fallback", function()
+		const patch = propertyPatch({ ClassName = { String = value.ClassName } })
 		expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(true)
 	end)
 
@@ -206,7 +245,7 @@ return function()
 	end)
 
 	it("counts removals and class replacements even when the class name matches", function()
-		for _, removed in { "VALUE", value, "MISSING" } do
+		for _, removed in { "VALUE", value } do
 			const patch = PatchSet.newEmpty()
 			table.insert(patch.removed, removed)
 			expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(true)
@@ -218,11 +257,42 @@ return function()
 		expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(true)
 	end)
 
-	it("counts missing update targets and unknown or undecodable properties conservatively", function()
+	it("ignores already-applied removals while retaining remove-and-add replacements", function()
+		value.Parent = nil
+		for _, removed in { "VALUE", value, "MISSING" } do
+			const patch = PatchSet.newEmpty()
+			table.insert(patch.removed, removed)
+			expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(false)
+		end
+		const patch = PatchSet.newEmpty()
+		table.insert(patch.removed, "VALUE")
+		patch.added.VALUE = {
+			Id = "VALUE",
+			Name = "Restored",
+			ClassName = "NumberValue",
+			Parent = "PARENT",
+			Properties = {},
+			Children = {},
+		}
+		expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(true)
+		value.Parent = parent
+	end)
+
+	it("does not record protected removals that only retire mappings", function()
+		instanceMap.fromIds.WORKSPACE = game:GetService("Workspace")
+		const patch = PatchSet.newEmpty()
+		table.insert(patch.removed, "WORKSPACE")
+		expect(hasDataModelChanges(instanceMap, patch, readSource)).to.equal(false)
+	end)
+
+	it("skips decoded unknown properties but counts missing targets and undecodable values", function()
 		const missing = propertyPatch({})
 		missing.updated[1].id = "MISSING"
 		expect(hasDataModelChanges(instanceMap, missing, readSource)).to.equal(true)
 		expect(hasDataModelChanges(instanceMap, propertyPatch({ UnknownProperty = { String = "x" } }), readSource)).to.equal(
+			false
+		)
+		expect(hasDataModelChanges(instanceMap, propertyPatch({ UnknownProperty = { UnknownType = 1 } }), readSource)).to.equal(
 			true
 		)
 		expect(hasDataModelChanges(instanceMap, propertyPatch({ Value = { UnknownType = 1 } }), readSource)).to.equal(

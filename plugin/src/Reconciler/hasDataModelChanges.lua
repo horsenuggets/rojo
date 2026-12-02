@@ -7,12 +7,22 @@ Metadata and exact same-value updates must not commit an empty recording and era
 
 --]]
 
+const RbxDom = require("../../Packages/RbxDom")
 const decodeValue = require("./decodeValue")
 const getProperty = require("./getProperty")
+const services = require("./services")
 const unmanagedAttributes = require("./unmanagedAttributes")
+const valueComponents = require("./valueComponents")
 
 const function exactEquals(a, b)
-	if type(a) == "table" and type(b) == "table" then
+	if a == b then
+		return true
+	end
+	const typeA, typeB = typeof(a), typeof(b)
+	if typeA == "number" and typeB == "number" then
+		return a ~= a and b ~= b
+	end
+	if typeA == "table" and typeB == "table" then
 		for key, value in a do
 			if not exactEquals(value, b[key]) then
 				return false
@@ -27,10 +37,27 @@ const function exactEquals(a, b)
 	end
 
 	-- The protocol's Enum values decode to numbers, but reflected reads return items.
-	if typeof(a) == "EnumItem" and type(b) == "number" then
+	if typeA == "EnumItem" and typeB == "number" then
 		return a.Value == b
 	end
-	return a == b
+	if typeA == typeB then
+		const aComponents, bComponents = valueComponents(a), valueComponents(b)
+		if aComponents ~= nil and bComponents ~= nil then
+			return exactEquals(aComponents, bComponents)
+		end
+	end
+	return false
+end
+
+const function tagsEqual(current, target)
+	const currentSet, targetSet = {}, {}
+	for _, tag in current do
+		currentSet[tag] = true
+	end
+	for _, tag in target do
+		targetSet[tag] = true
+	end
+	return exactEquals(currentSet, targetSet)
 end
 
 return function(instanceMap, patch, readSource)
@@ -38,13 +65,21 @@ return function(instanceMap, patch, readSource)
 	assert(type(patch) == "table", "Patch must be a table.")
 	assert(type(readSource) == "function", "Source reader must be a function.")
 
-	if next(patch.removed) ~= nil then
-		return true
+	const removedIds = {}
+	for _, removed in patch.removed do
+		const instance = if typeof(removed) == "Instance" then removed else instanceMap.fromIds[removed]
+		if type(removed) == "string" then
+			removedIds[removed] = true
+		end
+		-- An undone creation is already unparented. Its deletion acknowledgement
+		-- only retires mappings, just like a missing or protected removal target.
+		if instance ~= nil and instance.Parent ~= nil and not services.isProtected(instance) then
+			return true
+		end
 	end
 	for id in patch.added do
-		-- applyPatch skips announcements of instances that are already mapped. Paired
-		-- removals still replace them and have already been counted above.
-		if instanceMap.fromIds[id] == nil then
+		-- Already-mapped announcements are skipped, but paired removals reify them.
+		if instanceMap.fromIds[id] == nil or removedIds[id] then
 			return true
 		end
 	end
@@ -71,6 +106,15 @@ return function(instanceMap, patch, readSource)
 				if not decoded then
 					return false
 				end
+				const descriptor = RbxDom.findCanonicalPropertyDescriptor(instance.ClassName, propertyName)
+				-- Match setProperty after decoding. Unwritable descriptors may trigger
+				-- replacement fallback, while unknown properties are skipped entirely.
+				if descriptor == nil then
+					return true
+				end
+				if descriptor.scriptability == "None" or descriptor.scriptability == "Read" then
+					return false
+				end
 
 				local current
 				if propertyName == "Source" and instance:IsA("LuaSourceContainer") then
@@ -89,9 +133,12 @@ return function(instanceMap, patch, readSource)
 				if propertyName == "Attributes" and type(target) == "table" then
 					return exactEquals(current, unmanagedAttributes.merge(target, current))
 				end
+				if propertyName == "Tags" then
+					return tagsEqual(current, target)
+				end
 				if propertyValue.Float32 ~= nil then
 					-- JSON numbers are doubles; compare the exact float the engine will store.
-					return current == string.unpack("f", string.pack("f", target))
+					return exactEquals(current, string.unpack("f", string.pack("f", target)))
 				end
 				return exactEquals(current, target)
 			end)

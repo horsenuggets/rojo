@@ -1024,6 +1024,30 @@ return function()
 			session.__sourceBaselines[instance] = { Cursor = 2, Revision = 0 }
 			session:__applyPatchNow({ added = {}, removed = {}, updated = {} }, 3)
 			session:__applyPatchNow(sourcePublication(control.text), 4)
+			local nan = 0 / 0
+			instance:SetAttribute("Special", Vector3.new(nan, 1, 2))
+			local collectionService = game:GetService("CollectionService")
+			collectionService:AddTag(instance, "A")
+			collectionService:AddTag(instance, "B")
+			local tags = collectionService:GetTags(instance)
+			local sourceOnlyApply = session.__reconciler.applyPatch
+			-- Exercise the real setters for these non-Source acknowledgements.
+			session.__reconciler.applyPatch = nil
+			session:__applyPatchNow({
+				added = {},
+				removed = {},
+				updated = {
+					{
+						id = "EDITED",
+						changedProperties = {
+							Attributes = { Attributes = { Special = { Vector3 = { nan, 1, 2 } } } },
+							Tags = { Tags = { tags[2], tags[1], tags[2] } },
+							UnknownProperty = { String = "ignored" },
+						},
+					},
+				},
+			}, 7)
+			session.__reconciler.applyPatch = sourceOnlyApply
 			session:__applyPatchNow({
 				added = {},
 				removed = {},
