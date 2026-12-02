@@ -31,6 +31,9 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Coalesced filesystem subtree deletion notifications into their containing directory
+  refresh instead of publishing each child removal separately, preserving dependency
+  refreshes and project-root handling.
 * Preserved outgoing references to unchanged objects when binary fallback replaces an
   instance, alongside incoming references to the replacement.
 * Isolated synthetic retired-source limit tests from native filesystem notifications,
