@@ -4,6 +4,199 @@ return function()
 
 	local PatchSet = require(script.Parent.Parent.PatchSet)
 	local InstanceMap = require(script.Parent.Parent.InstanceMap)
+	local setProperty = require(script.Parent.setProperty)
+
+	local function physicalFixture(className)
+		local root = {}
+		local state = { ClassName = className, Parent = root }
+		local writes, queries = 0, 0
+		local connected = {}
+		local instance = setmetatable({}, {
+			__index = function(_, key)
+				if key == "IsA" then
+					return function(_, class)
+						return class == className
+							or (class == "BasePart" and className == "Part")
+							or (class == "JointInstance" and (className == "Weld" or className == "Motor6D"))
+					end
+				elseif key == "GetConnectedParts" then
+					return function(_, recursive)
+						expect(recursive).to.equal(true)
+						queries += 1
+						return connected
+					end
+				end
+				return state[key]
+			end,
+			__newindex = function(_, key, value)
+				writes += 1
+				state[key] = value
+			end,
+		})
+		return {
+			Instance = instance,
+			State = state,
+			Connected = connected,
+			Map = {
+				fromInstances = { [instance] = "PUBLIC" },
+				forwardSyncPolicy = { Root = root, Services = {}, ExcludedRoots = {} },
+			},
+			Writes = function()
+				return writes
+			end,
+			Queries = function()
+				return queries
+			end,
+		}
+	end
+
+	local function privateIdentity()
+		return setmetatable({}, {
+			__index = function()
+				error("A protected or unknown identity must not be inspected.")
+			end,
+			__tostring = function()
+				error("A protected or unknown identity must not be printed.")
+			end,
+		})
+	end
+
+	it(
+		"should refuse joined transforms before actual setProperty assignment without inspecting connected identities",
+		function()
+			local fixture = physicalFixture("Part")
+			local private = privateIdentity()
+			fixture.Connected[1] = private
+			for _, property in { "CFrame", "Position", "Orientation", "Rotation", "cframe", "position" } do
+				local success, problem = setProperty(fixture.Instance, property, CFrame.new(), fixture.Map)
+				expect(success).to.equal(false)
+				expect(problem.details.message:find("Joined BasePart transforms", 1, true) ~= nil).to.equal(true)
+			end
+			local public = physicalFixture("Part")
+			fixture.Connected[1] = public.Instance
+			fixture.Map.fromInstances[public.Instance] = "CONNECTED_PUBLIC"
+			expect(setProperty(fixture.Instance, "CFrame", CFrame.new(), fixture.Map)).to.equal(false)
+			expect(fixture.Queries()).to.equal(7)
+			expect(fixture.Writes()).to.equal(0)
+		end
+	)
+
+	it("should guard protected setProperty targets before descriptor or connectivity access", function()
+		local private = privateIdentity()
+		local fixture = physicalFixture("Part")
+		fixture.Map.forwardSyncPolicy.ExcludedRoots[private] = true
+		local success = setProperty(private, "CFrame", CFrame.new(), fixture.Map)
+		expect(success).to.equal(false)
+		expect(fixture.Queries()).to.equal(0)
+		expect(fixture.Writes()).to.equal(0)
+	end)
+
+	it("should allow isolated transforms and leave ordinary joined assignments unchanged", function()
+		local part = Instance.new("Part")
+		local desired = CFrame.new(12, 23, 34)
+		local policy = { Root = part, Services = {}, ExcludedRoots = {} }
+		local success = setProperty(part, "CFrame", desired, { forwardSyncPolicy = policy })
+		expect(success).to.equal(true)
+		expect(part.CFrame).to.equal(desired)
+		part:Destroy()
+		local fixture = physicalFixture("Part")
+		fixture.Map.forwardSyncPolicy = nil
+		fixture.Connected[1] = privateIdentity()
+		expect(setProperty(fixture.Instance, "CFrame", desired, fixture.Map)).to.equal(true)
+		expect(fixture.State.CFrame).to.equal(desired)
+		expect(fixture.Writes()).to.equal(1)
+		expect(fixture.Queries()).to.equal(0)
+	end)
+
+	it("should refuse joint writes with unknown or protected current endpoints before endpoint access", function()
+		for _, className in { "Motor6D", "WeldConstraint" } do
+			local fixture = physicalFixture(className)
+			local private = privateIdentity()
+			fixture.State.Part1 = private
+			local properties = if className == "Motor6D"
+				then { "C0", "C1", "Transform", "Part0", "Part1", "part1", "Enabled" }
+				else { "Part0", "Part1", "Part0Internal", "Part1Internal", "Enabled" }
+			for _, mapped in { false, true } do
+				if mapped then
+					fixture.Map.fromInstances[private] = "STALE"
+					fixture.Map.forwardSyncPolicy.ExcludedRoots[private] = true
+				end
+				for _, property in properties do
+					expect(setProperty(fixture.Instance, property, nil, fixture.Map)).to.equal(false)
+				end
+			end
+			expect(fixture.Writes()).to.equal(0)
+			expect(fixture.Queries()).to.equal(0)
+		end
+	end)
+
+	it("should check desired joint endpoints and connected identities before assignment", function()
+		local joint = physicalFixture("WeldConstraint")
+		local endpoint = physicalFixture("Part")
+		local private = privateIdentity()
+		joint.State.Part0 = endpoint.Instance
+		joint.Map.fromInstances[endpoint.Instance] = "ENDPOINT"
+		for _, property in { "Part0", "Part1Internal" } do
+			expect(setProperty(joint.Instance, property, private, joint.Map)).to.equal(false)
+		end
+		expect(endpoint.Queries()).to.equal(0)
+		endpoint.Connected[1] = private
+		expect(setProperty(joint.Instance, "Enabled", true, joint.Map)).to.equal(false)
+		joint.Map.fromInstances[private] = "STALE"
+		joint.Map.forwardSyncPolicy.ExcludedRoots[private] = true
+		expect(setProperty(joint.Instance, "Enabled", true, joint.Map)).to.equal(false)
+		expect(joint.Writes()).to.equal(0)
+		local public = physicalFixture("Part")
+		endpoint.Connected[1] = public.Instance
+		joint.Map.fromInstances[public.Instance] = "OTHER_PUBLIC"
+		expect(setProperty(joint.Instance, "Enabled", true, joint.Map)).to.equal(true)
+		expect(joint.State.Enabled).to.equal(true)
+		expect(joint.Writes()).to.equal(1)
+	end)
+
+	it("should refuse unsupported and oversized physical connectivity without assignment", function()
+		local fixture = physicalFixture("Part")
+		-- A plain replacement retains actual descriptor assignment but lacks the API.
+		local unsupported = { ClassName = "Part", IsA = fixture.Instance.IsA }
+		expect(setProperty(unsupported, "CFrame", CFrame.new(), fixture.Map)).to.equal(false)
+		expect(unsupported.CFrame).to.equal(nil)
+		local joint = physicalFixture("Weld")
+		joint.State.Part0 = fixture.Instance
+		joint.Map.fromInstances[fixture.Instance] = "ENDPOINT"
+		for index = 1, 257 do
+			fixture.Connected[index] = privateIdentity()
+		end
+		expect(setProperty(joint.Instance, "C0", CFrame.new(), joint.Map)).to.equal(false)
+		expect(joint.Writes()).to.equal(0)
+	end)
+
+	it("should preserve protected joint endpoints during deferred reference assignments", function()
+		local root = Instance.new("Folder")
+		local protected = Instance.new("Folder")
+		protected.Parent = root
+		local sentinel = Instance.new("Part")
+		sentinel.Parent = protected
+		local target = Instance.new("Part")
+		target.Parent = root
+		local weld = Instance.new("WeldConstraint")
+		weld.Part1 = sentinel
+		weld.Parent = root
+		local instanceMap = InstanceMap.new()
+		instanceMap:insert("WELD", weld)
+		instanceMap:insert("TARGET", target)
+		instanceMap.forwardSyncPolicy = { Root = root, Services = {}, ExcludedRoots = { [protected] = true } }
+		for _, ref in { "TARGET", "00000000000000000000000000000000" } do
+			local unapplied = PatchSet.newEmpty()
+			applyDeferredRefs(instanceMap, {
+				{ id = "WELD", instance = weld, propertyName = "Part1", virtualValue = { Ref = ref } },
+			}, unapplied)
+			expect(weld.Part1).to.equal(sentinel)
+			expect(#unapplied.updated).to.equal(1)
+			expect(unapplied.updated[1].changedProperties.Part1.Ref).to.equal(ref)
+		end
+		instanceMap:stop()
+		root:Destroy()
+	end)
 
 	local function isEmpty(table)
 		return next(table) == nil, "Table was not empty"
@@ -18,6 +211,65 @@ return function()
 
 		return len
 	end
+
+	it("should authorize only resolved references immediately before assignment, including nil", function()
+		local reference = Instance.new("ObjectValue")
+		local target = Instance.new("Folder")
+		local instanceMap = InstanceMap.new()
+		instanceMap:insert("REFERENCE", reference)
+		instanceMap:insert("TARGET", target)
+		local unapplied = PatchSet.newEmpty()
+		local assignments, finished, steps = 0, 0, 0
+		applyDeferredRefs(
+			instanceMap,
+			{
+				{ id = "REFERENCE", instance = reference, propertyName = "Value", virtualValue = { Ref = "MISSING" } },
+				{ id = "REFERENCE", instance = reference, propertyName = "Value", virtualValue = { Ref = "TARGET" } },
+				{
+					id = "REFERENCE",
+					instance = reference,
+					propertyName = "Value",
+					virtualValue = { Ref = "00000000000000000000000000000000" },
+				},
+				{
+					id = "REFERENCE",
+					instance = reference,
+					propertyName = "ClassName",
+					virtualValue = { Ref = "REFERENCE" },
+				},
+			},
+			unapplied,
+			function()
+				steps += 1
+			end,
+			function(instance, property, value)
+				expect(finished).to.equal(assignments)
+				assignments += 1
+				expect(instance).to.equal(reference)
+				if property == "Value" then
+					expect(reference.Value).to.equal(if assignments == 1 then nil else target)
+					expect(value).to.equal(if assignments == 1 then target else nil)
+				else
+					expect(property).to.equal("ClassName")
+					expect(value).to.equal(reference)
+				end
+				return function(success)
+					finished += 1
+					expect(success).to.equal(property == "Value")
+					expect(reference[property]).to.equal(if success then value else "ObjectValue")
+				end
+			end
+		)
+		expect(assignments).to.equal(3)
+		expect(finished).to.equal(assignments)
+		expect(steps >= 3).to.equal(true)
+		expect(reference.Value).to.equal(nil)
+		expect(#unapplied.updated).to.equal(1)
+		expect(unapplied.updated[1].changedProperties.Value.Ref).to.equal("MISSING")
+		instanceMap:stop()
+		reference:Destroy()
+		target:Destroy()
+	end)
 
 	it("should retain only mapped, parented additions when cooperative construction is cancelled", function()
 		local parent = Instance.new("Folder")
@@ -180,6 +432,156 @@ return function()
 		expect(next(instanceMap.forwardSyncPolicy.ExcludedRoots)).to.equal(nil)
 		instanceMap:stop()
 		root:Destroy()
+	end)
+
+	it("should guard unmapped Source reads through detached intended ancestors", function()
+		local Source = require(script.Parent.setSource)
+		local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
+		local parent = Instance.new("Folder")
+		local private = Instance.new("Folder")
+		private.Parent = parent
+		local ancestor = Instance.new("Folder")
+		ancestor.Parent = parent
+		local policy = { Root = parent, Services = {}, ExcludedRoots = { [private] = true } }
+		local reads, mutations = 0, 0
+		local detached
+		local setter = Source({
+			ConnectChanged = function()
+				return { Disconnect = function() end }
+			end,
+			GetEditorSource = function(instance)
+				assert(not ForwardSyncPolicy.excludesInstance(policy, instance), "Protected Source must not be read.")
+				reads += 1
+				detached = instance
+				-- Yield from an ordinary helper, never an Instance/table metamethod.
+				coroutine.yield()
+				return ""
+			end,
+			Spawn = function(callback)
+				callback()
+			end,
+			UpdateSourceAsync = function()
+				mutations += 1
+			end,
+		})
+		local map = InstanceMap.new(nil, nil, setter)
+		map.forwardSyncPolicy = policy
+		local virtualInstances = {
+			ROOT = { ClassName = "Folder", Name = "Public", Properties = {}, Children = { "SCRIPT" } },
+			SCRIPT = {
+				ClassName = "ModuleScript",
+				Name = "Script",
+				Properties = { Source = { String = "forbidden" } },
+				Children = {},
+			},
+		}
+		local worker = coroutine.create(function()
+			return reifyInstance({}, map, virtualInstances, "ROOT", ancestor)
+		end)
+		local started, problem = coroutine.resume(worker)
+		assert(started, problem)
+		expect(coroutine.status(worker)).to.equal("suspended")
+		expect(map:size()).to.equal(0)
+		-- The publication ancestor moves while all new objects are still unmapped.
+		ancestor.Parent = private
+		local success, err = coroutine.resume(worker)
+		expect(success).to.equal(false)
+		expect(tostring(err):find("protected", 1, true) ~= nil).to.equal(true)
+		expect(reads).to.equal(1)
+		expect(mutations).to.equal(0)
+		expect(map:size()).to.equal(0)
+		expect(pcall(function()
+			detached.Parent = ancestor
+		end)).to.equal(false)
+		map:stop()
+		parent:Destroy()
+	end)
+
+	it("should report synchronously cancelled unmapped Source assignments as unapplied", function()
+		local Source = require(script.Parent.setSource)
+		local setter = Source({
+			ConnectChanged = function()
+				return { Disconnect = function() end }
+			end,
+			GetEditorSource = function()
+				return ""
+			end,
+			Spawn = function(callback)
+				callback()
+			end,
+			UpdateSourceAsync = function()
+				-- An invocation can return without accepting any proposal.
+			end,
+		})
+		local map = InstanceMap.new(nil, nil, setter)
+		local virtualInstances = {
+			ROOT = {
+				ClassName = "ModuleScript",
+				Name = "Script",
+				Properties = { Source = { String = "unapplied" } },
+				Children = {},
+			},
+		}
+		local unapplied = reifyInstance({}, map, virtualInstances, "ROOT")
+		expect(#unapplied.updated).to.equal(1)
+		expect(unapplied.updated[1].changedProperties.Source.String).to.equal("unapplied")
+		local instance = map.fromIds.ROOT
+		expect(instance ~= nil).to.equal(true)
+		map:stop()
+		instance:Destroy()
+	end)
+
+	it("should retain reification Source guards after mapping queued operations", function()
+		local Source = require(script.Parent.setSource)
+		local parent = Instance.new("Folder")
+		local private = Instance.new("Folder")
+		private.Parent = parent
+		local ancestor = Instance.new("Folder")
+		ancestor.Parent = parent
+		local ready = {}
+		local reads, mutations = 0, 0
+		local setter = Source({
+			ConnectChanged = function()
+				return { Disconnect = function() end }
+			end,
+			GetEditorSource = function()
+				reads += 1
+				return ""
+			end,
+			Spawn = function(callback)
+				table.insert(ready, callback)
+			end,
+			UpdateSourceAsync = function()
+				mutations += 1
+			end,
+		})
+		local map = InstanceMap.new(nil, nil, setter)
+		map.forwardSyncPolicy = { Root = parent, Services = {}, ExcludedRoots = { [private] = true } }
+		local outcome
+		map.onSourceOutcome = function(_, operation)
+			outcome = operation
+		end
+		local virtualInstances = {
+			ROOT = {
+				ClassName = "ModuleScript",
+				Name = "Script",
+				Properties = { Source = { String = "forbidden" } },
+				Children = {},
+			},
+		}
+		local unapplied = reifyInstance({}, map, virtualInstances, "ROOT", ancestor)
+		expect(PatchSet.isEmpty(unapplied)).to.equal(true)
+		expect(map:size()).to.equal(1)
+		ancestor.Parent = private
+		for _, callback in ready do
+			callback()
+		end
+		expect(reads).to.equal(1)
+		expect(mutations).to.equal(0)
+		expect(outcome.Status).to.equal("locally-cancelled")
+		expect(outcome.CommitUncertain).to.equal(false)
+		map:stop()
+		parent:Destroy()
 	end)
 
 	it("should refuse reify scalar assignment after its published target becomes protected", function()

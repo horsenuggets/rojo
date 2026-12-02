@@ -78,6 +78,121 @@ return function()
 		end
 	end
 
+	it("visits each existing destructive identity once with a work step per patch entry", function()
+		const removed, replaced, unchanged = Instance.new("Folder"), Instance.new("Folder"), Instance.new("Folder")
+		const map = { fromIds = { REMOVED = removed, REPLACED = replaced, ALIAS = replaced, UNCHANGED = unchanged } }
+		const patch = {
+			removed = { "REMOVED", removed, "MISSING" },
+			updated = {
+				{ id = "REMOVED", changedClassName = "Model" },
+				{ id = "REPLACED", changedClassName = "Model" },
+				{ id = "ALIAS", changedClassName = "Model" },
+				{ id = "MISSING", changedClassName = "Model" },
+				{ id = "UNCHANGED", changedName = "Renamed" },
+			},
+		}
+		const targets = {}
+		local steps = 0
+		Policy.visitDestructiveTargets(patch, map, function()
+			steps += 1
+		end, function(instance)
+			table.insert(targets, instance)
+		end)
+		expect(steps).to.equal(#patch.removed + #patch.updated)
+		expect(#targets).to.equal(2)
+		expect(targets[1]).to.equal(removed)
+		expect(targets[2]).to.equal(replaced)
+		local visitedAfterCancellation = false
+		expect(function()
+			Policy.visitDestructiveTargets(patch, map, function()
+				error("Cancelled at a bounded work step.")
+			end, function()
+				visitedAfterCancellation = true
+			end)
+		end).to.throw()
+		expect(visitedAfterCancellation).to.equal(false)
+		removed:Destroy()
+		replaced:Destroy()
+		unchanged:Destroy()
+	end)
+
+	it("retains exact numeric, composite, attribute and reference removal evidence", function()
+		expect(Policy.removalValuesEqual(0, -1 / math.huge)).to.equal(false)
+		expect(Policy.removalValuesEqual({ Score = 0 }, { Score = -1 / math.huge })).to.equal(false)
+		expect(Policy.removalValuesEqual(0 / 0, 0 / 0)).to.equal(true)
+		expect(Policy.removalValuesEqual(Vector3.new(0 / 0, 2, 3), Vector3.new(0 / 0, 2, 3))).to.equal(true)
+		expect(Policy.removalValuesEqual(Color3.new(0.5, 0, 0), Color3.new(0.50001, 0, 0))).to.equal(false)
+		expect(Policy.removalValuesEqual(NumberSequence.new(0.5), NumberSequence.new(0.5))).to.equal(true)
+		expect(Policy.removalValuesEqual(NumberSequence.new(0.5), NumberSequence.new(0.50001))).to.equal(false)
+		const first, second = Instance.new("Folder"), Instance.new("Folder")
+		expect(Policy.removalValuesEqual(first, first)).to.equal(true)
+		expect(Policy.removalValuesEqual(first, second)).to.equal(false)
+		first:Destroy()
+		second:Destroy()
+	end)
+
+	it("predicts only the requested field for uncoupled writes and retains attribute input independently", function()
+		const instance = {
+			IsA = function()
+				return false
+			end,
+		}
+		const previous = table.freeze({ Name = "Reviewed", Attributes = table.freeze({ Reviewed = true }) })
+		const requested = { Authored = true }
+		const effects = Policy.removalWriteEffects(instance, "Attributes", requested, previous)
+		requested.LocalEdit = true
+		expect(effects.Attributes[1].Authored).to.equal(true)
+		expect(effects.Attributes[1].LocalEdit).to.equal(nil)
+		expect(effects.Name).to.equal(nil)
+		expect(previous.Attributes.Reviewed).to.equal(true)
+		expect(Policy.removalWriteEffects(instance, "Parent", nil, previous).Parent ~= nil).to.equal(true)
+	end)
+
+	it("captures inherited canonical properties without recapturing references or hidden state", function()
+		const root = Instance.new("Folder")
+		const part = Instance.new("Part")
+		part.Parent = root
+		const policy = Policy.new(info(), root)
+		const snapshot = Policy.captureRemoval(policy, part)
+		expect(snapshot.Values.Parent).to.equal(root)
+		expect(snapshot.Values.Color).to.equal(part.Color)
+		expect(snapshot.Values.Attributes ~= nil).to.equal(true)
+		expect(Policy.canonicalRemovalProperty(part, "Color3uint8")).to.equal("Color")
+		expect(table.find(snapshot.Properties, "Color3uint8")).to.equal(nil)
+		expect(#snapshot.Unavailable > 0).to.equal(true)
+		expect(function()
+			Policy.captureRemoval(nil, { ClassName = "ClassMissingFromReflection" })
+		end).to.throw()
+		const unreadable = setmetatable({ ClassName = "Part" }, {
+			__index = function()
+				error("A reflected getter is unavailable.")
+			end,
+		})
+		const readable, problem = pcall(Policy.readRemovalProperty, nil, unreadable, "Color")
+		expect(readable).to.equal(false)
+		expect(tostring(problem):find('could not read "Color"', 1, true) ~= nil).to.equal(true)
+		root:Destroy()
+	end)
+
+	it("guards each reflected read after collection yields into a protected ancestor", function()
+		const root = Instance.new("Folder")
+		const storage = Instance.new("Folder")
+		storage.Name = "ServerStorage"
+		storage.Parent = root
+		const private = Instance.new("Folder")
+		private.Name = "Private"
+		private.Parent = storage
+		const source = Instance.new("ModuleScript")
+		source.Parent = storage
+		const policy = Policy.new(info(), root)
+		expect(function()
+			Policy.captureRemoval(policy, source, function()
+				source.Parent = private
+			end)
+		end).to.throw()
+		root:Destroy()
+	end)
+
 	it("rejects missing, malformed and incompatible protected policies", function()
 		expect(function()
 			Policy.validateInfo({ protocolVersion = 15 })

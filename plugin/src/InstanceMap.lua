@@ -90,10 +90,10 @@ end
 -- onSourceOutcome(instance, operation) runs once at completion, including cancellation.
 -- Both callbacks also cover pending writes adopted during insertion. ServerOperation is
 -- the optional protocol token, not a content-based echo identity.
-function InstanceMap:setSource(instance, value, completed, serverOperation)
+function InstanceMap:setSource(instance, value, completed, serverOperation, accessGuard)
 	assert(self.fromInstances[instance] ~= nil, "Source instance must be tracked.")
 	assert(self:getSourceRevision(instance) ~= nil, "Source observation belongs to another session.")
-	return self.sourceSetter(instance, value, completed, serverOperation)
+	return self.sourceSetter(instance, value, completed, serverOperation, accessGuard)
 end
 
 function InstanceMap:__assignStructuralProperty(instance, propertyName, value)
@@ -351,6 +351,12 @@ end
 
 function InstanceMap:__connectSignals(instance)
 	if instance:IsA("LuaSourceContainer") then
+		-- Capture this lease's policy, not a mutable map field that teardown or a new
+		-- session can replace while an engine-owned invocation is still draining.
+		local policy = self.forwardSyncPolicy
+		local function accessGuard()
+			return not ForwardSyncPolicy.excludesInstance(policy, instance)
+		end
 		local sourceConnection = self.sourceSetter.Observe(instance, function(observation)
 			self:__maybeFireInstanceChanged(instance, "Source", observation)
 		end, function(outcome)
@@ -363,7 +369,7 @@ function InstanceMap:__connectSignals(instance)
 			if self.onSourceScheduled then
 				self.onSourceScheduled(instance, operation)
 			end
-		end)
+		end, accessGuard)
 		local _, generation = self.sourceSetter.GetRevision(instance)
 		if self.fromInstances[instance] == nil or generation ~= sourceConnection.Generation then
 			-- Adopting an existing operation can synchronously stop or replace this session.

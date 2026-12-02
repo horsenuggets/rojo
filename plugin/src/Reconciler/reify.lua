@@ -59,6 +59,15 @@ local function reifyInstanceInner(deferredRefs, instanceMap, virtualInstances, s
 				created[instance] = frame.id
 			end
 			instance.Name = virtualInstance.Name
+			if policy ~= nil then
+				frame.sourceAccessGuard = function()
+					-- Detached noncooperative frames still belong to their intended public
+					-- ancestry. Retain that boundary until asynchronous Source work drains.
+					return (frame.parentAccessGuard == nil or frame.parentAccessGuard())
+						and not ForwardSyncPolicy.excludesInstance(policy, instance)
+						and pcall(ForwardSyncPolicy.validatePublication, policy, frame.parent, instance.Name)
+				end
+			end
 			if cooperative then
 				ForwardSyncPolicy.validatePublication(policy, frame.parent, instance.Name)
 				-- Do not yield between parenting and mapping. Every created instance
@@ -94,7 +103,7 @@ local function reifyInstanceInner(deferredRefs, instanceMap, virtualInstances, s
 				if cooperative then
 					instanceMap:pauseInstance(instance)
 				end
-				if not setProperty(instance, propertyName, value) then
+				if not setProperty(instance, propertyName, value, instanceMap, nil, frame.sourceAccessGuard) then
 					unappliedProperties[propertyName] = virtualValue
 				end
 			end
@@ -111,7 +120,11 @@ local function reifyInstanceInner(deferredRefs, instanceMap, virtualInstances, s
 			frame.cursor += 1
 			-- An already-known child keeps its identity and receives a separate move.
 			if instanceMap.fromIds[childId] == nil then
-				table.insert(pending, { id = childId, parent = frame.instance })
+				table.insert(pending, {
+					id = childId,
+					parent = frame.instance,
+					parentAccessGuard = frame.sourceAccessGuard,
+				})
 			end
 		else
 			if not cooperative then
@@ -164,7 +177,7 @@ local function reifyInstance(deferredRefs, instanceMap, virtualInstances, rootId
 	return result
 end
 
-local function applyDeferredRefs(instanceMap, deferredRefs, unappliedPatch, step)
+local function applyDeferredRefs(instanceMap, deferredRefs, unappliedPatch, step, beforeAssignment)
 	local cooperative = step ~= nil
 	step = step or noStep
 	local function markFailed(id, propertyName, virtualValue)
@@ -196,7 +209,14 @@ local function applyDeferredRefs(instanceMap, deferredRefs, unappliedPatch, step
 			if cooperative then
 				instanceMap:pauseInstance(entry.instance)
 			end
-			if not setProperty(entry.instance, entry.propertyName, nil) then
+			local finish = if beforeAssignment ~= nil
+				then beforeAssignment(entry.instance, entry.propertyName, nil)
+				else nil
+			local success = setProperty(entry.instance, entry.propertyName, nil, instanceMap)
+			if finish ~= nil then
+				finish(success)
+			end
+			if not success then
 				markFailed(entry.id, entry.propertyName, entry.virtualValue)
 			end
 			continue
@@ -217,7 +237,14 @@ local function applyDeferredRefs(instanceMap, deferredRefs, unappliedPatch, step
 		if cooperative then
 			instanceMap:pauseInstance(entry.instance)
 		end
-		if not setProperty(entry.instance, entry.propertyName, targetInstance) then
+		local finish = if beforeAssignment ~= nil
+			then beforeAssignment(entry.instance, entry.propertyName, targetInstance)
+			else nil
+		local success = setProperty(entry.instance, entry.propertyName, targetInstance, instanceMap)
+		if finish ~= nil then
+			finish(success)
+		end
+		if not success then
 			markFailed(entry.id, entry.propertyName, entry.virtualValue)
 		end
 	end

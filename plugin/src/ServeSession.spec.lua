@@ -106,49 +106,162 @@ return function()
 		root:Destroy()
 	end)
 
-	it("should observe edits inside untracked removal targets until confirmation ends", function()
-		local root = Instance.new("Folder")
-		local removed = Instance.new("Folder")
-		removed.Parent = root
-		local source = Instance.new("ModuleScript")
-		source.Parent = removed
-		local policy = require(script.Parent.ForwardSyncPolicy).new({
-			protocolVersion = 15,
-			syncDirection = "fs-to-studio",
-			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
-		}, root)
-		local session = sessionState({
-			__forwardSyncPolicy = policy,
-			__instanceMap = { fromIds = {}, fromInstances = {} },
-			__connections = {},
-		}, ServeSession)
-		local changes = {
+	for _, replacement in { false, true } do
+		it(
+			`should observe untracked descendants of {if replacement then "class replacements" else "removals"} until confirmation ends`,
 			function()
-				removed.Name = "RenamedWhileReviewing"
-			end,
-			function()
-				source.Source = 'return "Edited while reviewing, never executed."'
-			end,
-			function()
-				local added = Instance.new("Folder")
-				added.Parent = removed
-			end,
-		}
-		for _, change in changes do
-			local preview = session:__beginForwardPreview({ added = {}, updated = {}, removed = { removed } })
-			session:__checkForwardPreview(preview)
-			change()
-			task.wait()
-			expect(function()
+				local root = Instance.new("Folder")
+				local removed = Instance.new("Folder")
+				removed.Parent = root
+				local source = Instance.new("ModuleScript")
+				source.Parent = removed
+				local policy = require(script.Parent.ForwardSyncPolicy).new({
+					protocolVersion = 15,
+					syncDirection = "fs-to-studio",
+					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+				}, root)
+				local session = sessionState({
+					__forwardSyncPolicy = policy,
+					__instanceMap = { fromIds = if replacement then { REPLACED = removed } else {}, fromInstances = {} },
+					__connections = {},
+				}, ServeSession)
+				local changes = {
+					function()
+						removed.Name = "RenamedWhileReviewing"
+					end,
+					function()
+						source.Source = 'return "Edited while reviewing, never executed."'
+					end,
+					function()
+						local added = Instance.new("Folder")
+						added.Parent = removed
+					end,
+				}
+				for _, change in changes do
+					local preview = session:__beginForwardPreview({
+						added = {},
+						updated = if replacement then { { id = "REPLACED", changedClassName = "Model" } } else {},
+						removed = if replacement then {} else { removed },
+					})
+					session:__checkForwardPreview(preview)
+					expect(preview.Observed[removed].Values.Parent).to.equal(root)
+					expect(preview.Observed[source].Values.Source).to.equal(source.Source)
+					change()
+					task.wait()
+					expect(function()
+						session:__checkForwardPreview(preview)
+					end).to.throw()
+					session:__clearForwardPreview(preview)
+					expect(#preview.Connections).to.equal(0)
+					expect(#session.__connections).to.equal(0)
+				end
+				removed.Name = "ChangedAfterCleanup"
+				root:Destroy()
+			end
+		)
+	end
+
+	for _, drift in { "public parent", "Source", "attribute", "descendant", "Color", "replacement Source" } do
+		it(`should retain the accepted preview across the first reconciler step before a {drift} edit`, function()
+			local Reconciler = require(script.Parent.Reconciler)
+			local root = Instance.new("Folder")
+			local firstParent = Instance.new("Folder")
+			firstParent.Parent = root
+			local secondParent = Instance.new("Folder")
+			secondParent.Parent = root
+			local removed = Instance.new("Folder")
+			removed.Parent = firstParent
+			local source = Instance.new("ModuleScript")
+			source.Source = "return 1"
+			source.Parent = removed
+			local part
+			if drift == "Color" then
+				part = Instance.new("Part")
+				part.Color = Color3.new(1, 0, 0)
+				part.Parent = removed
+			end
+			local session = ServeSession.new({ apiContext = { disconnect = function() end }, twoWaySync = false })
+			local preview
+			local success, problem = pcall(function()
+				session:__negotiateDirection({
+					protocolVersion = 15,
+					sessionId = "reviewed-removal-session",
+					syncDirection = "fs-to-studio",
+					supportedSyncDirections = { "fs-to-studio", "studio-to-fs", "bidirectional" },
+					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+				})
+				session.__syncStep = function()
+					return function() end
+				end
+				session.__instanceMap:insert("ROOT", root)
+				if drift == "replacement Source" then
+					session.__instanceMap:insert("REPLACED", removed)
+				end
+				local patch = {
+					added = {},
+					updated = if drift == "replacement Source"
+						then { { id = "REPLACED", changedClassName = "Model", changedProperties = {} } }
+						else {},
+					removed = if drift == "replacement Source" then {} else { removed },
+				}
+				preview = session:__beginForwardPreview(patch)
+				expect(preview.Observed[source].Values.Source).to.equal("return 1")
 				session:__checkForwardPreview(preview)
-			end).to.throw()
+				if part ~= nil then
+					expect(preview.Observed[part].Values.Color).to.equal(Color3.new(1, 0, 0))
+				end
+				local stepped = false
+				session.__reconciler.applyPatch = function(
+					reconciler,
+					acceptedPatch,
+					step,
+					beginMutation,
+					acceptedRemovals
+				)
+					return Reconciler.applyPatch(reconciler, acceptedPatch, function()
+						if not stepped then
+							stepped = true
+							expect(session.__forwardPreview).to.equal(preview)
+							if drift == "public parent" then
+								removed.Parent = secondParent
+							elseif drift == "Source" or drift == "replacement Source" then
+								source.Source = "return 2"
+							elseif drift == "attribute" then
+								source:SetAttribute("EditedAfterReview", true)
+							elseif drift == "Color" then
+								part.Color = Color3.new(0, 0, 1)
+							else
+								Instance.new("Folder").Parent = removed
+							end
+						end
+						step()
+					end, beginMutation, acceptedRemovals)
+				end
+				local applied = pcall(session.__applyPatchNow, session, patch)
+				expect(applied).to.equal(false)
+				expect(stepped).to.equal(true)
+				expect(removed.Parent).to.equal(if drift == "public parent" then secondParent else firstParent)
+				expect(source.Parent).to.equal(removed)
+				if drift == "Source" or drift == "replacement Source" then
+					expect(source.Source).to.equal("return 2")
+				elseif drift == "attribute" then
+					expect(source:GetAttribute("EditedAfterReview")).to.equal(true)
+				elseif drift == "descendant" then
+					expect(#removed:GetChildren()).to.equal(2)
+				elseif drift == "Color" then
+					expect(part.Color).to.equal(Color3.new(0, 0, 1))
+				end
+				local results = session:getSyncResults()
+				expect(#results).to.equal(1)
+				expect(results[1].status).to.equal("Failed")
+				expect(results[1].result.partial).to.equal(true)
+			end)
 			session:__clearForwardPreview(preview)
-			expect(#preview.Connections).to.equal(0)
-			expect(#session.__connections).to.equal(0)
-		end
-		removed.Name = "ChangedAfterCleanup"
-		root:Destroy()
-	end)
+			session:destroy()
+			root:Destroy()
+			assert(success, problem)
+		end)
+	end
 
 	it("should reject a protected source-removal request before looking for open documents", function()
 		local privateReads = 0

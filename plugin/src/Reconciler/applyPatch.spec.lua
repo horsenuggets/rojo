@@ -7,6 +7,576 @@ return function()
 
 	local container = Instance.new("Folder")
 
+	for _, drift in { "public parent", "Source", "attribute", "descendant" } do
+		it(`should preserve a pending removal after a {drift} edit while earlier public work yields`, function()
+			local instanceMap = InstanceMap.new()
+			local root = Instance.new("Folder")
+			local otherParent = Instance.new("Folder")
+			otherParent.Parent = root
+			local earlier = Instance.new("Folder")
+			earlier.Parent = root
+			local removed = Instance.new("Folder")
+			removed.Parent = root
+			local source = Instance.new("ModuleScript")
+			source.Source = "return 1"
+			source.Parent = removed
+			instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+				protocolVersion = 15,
+				syncDirection = "fs-to-studio",
+				forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+			}, root)
+			instanceMap:insert("EARLIER", earlier)
+			instanceMap:insert("REMOVED", removed)
+			instanceMap:insert("SOURCE", source)
+			local patch = PatchSet.newEmpty()
+			patch.updated = { { id = "EARLIER", changedName = "Applied", changedProperties = {} } }
+			patch.removed = { "REMOVED" }
+			local injected = false
+			local success = pcall(applyPatch, instanceMap, patch, function()
+				if earlier.Name == "Applied" and not injected then
+					injected = true
+					if drift == "public parent" then
+						removed.Parent = otherParent
+					elseif drift == "Source" then
+						source.Source = "return 2"
+					elseif drift == "attribute" then
+						source:SetAttribute("EditedAfterReview", true)
+					else
+						Instance.new("Folder").Parent = removed
+					end
+				end
+			end, function() end)
+			expect(success).to.equal(false)
+			expect(injected).to.equal(true)
+			expect(earlier.Name).to.equal("Applied")
+			expect(removed.Parent).to.equal(if drift == "public parent" then otherParent else root)
+			expect(source.Parent).to.equal(removed)
+			expect(instanceMap.fromIds.REMOVED).to.equal(removed)
+			if drift == "Source" then
+				expect(source.Source).to.equal("return 2")
+			elseif drift == "attribute" then
+				expect(source:GetAttribute("EditedAfterReview")).to.equal(true)
+			elseif drift == "descendant" then
+				expect(#removed:GetChildren()).to.equal(2)
+			end
+			instanceMap:stop()
+			root:Destroy()
+		end)
+	end
+
+	for _, beforeSubscriptions in { true, false } do
+		it(
+			`should refuse replacing edited Source {if beforeSubscriptions
+				then "before guard subscriptions"
+				else "after earlier public work"}`,
+			function()
+				local instanceMap = InstanceMap.new()
+				local root = Instance.new("Folder")
+				local earlier = Instance.new("Folder")
+				earlier.Parent = root
+				local previous = Instance.new("ModuleScript")
+				previous.Source = "return 1"
+				previous.Parent = root
+				instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+					protocolVersion = 15,
+					syncDirection = "fs-to-studio",
+					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+				}, root)
+				instanceMap:insert("EARLIER", earlier)
+				instanceMap:insert("REPLACED", previous)
+				local accepted =
+					{ [previous] = ForwardSyncPolicy.captureRemoval(instanceMap.forwardSyncPolicy, previous) }
+				local patch = PatchSet.newEmpty()
+				patch.updated = {
+					{ id = "EARLIER", changedName = "Applied", changedProperties = {} },
+					{ id = "REPLACED", changedClassName = "Folder", changedProperties = {} },
+				}
+				local injected = false
+				local success, problem = pcall(applyPatch, instanceMap, patch, function()
+					if not injected and (beforeSubscriptions or earlier.Name == "Applied") then
+						injected = true
+						-- No wait delivers Changed here. The first variant predates all guard
+						-- subscriptions, so only the original accepted physical evidence can refuse.
+						previous.Source = "return 2"
+					end
+				end, function() end, accepted)
+				expect(success).to.equal(false)
+				expect(tostring(problem):find("pending removal target changed", 1, true) ~= nil).to.equal(true)
+				expect(injected).to.equal(true)
+				expect(earlier.Name == "Applied").to.equal(not beforeSubscriptions)
+				expect(instanceMap.fromIds.REPLACED).to.equal(previous)
+				expect(previous.Parent).to.equal(root)
+				expect(previous.Source).to.equal("return 2")
+				expect(accepted[previous].Values.Source).to.equal("return 1")
+				expect(#root:GetChildren()).to.equal(2)
+				expect(next(instanceMap.pausedUpdateInstances)).to.equal(nil)
+				instanceMap:stop()
+				root:Destroy()
+			end
+		)
+	end
+
+	for _, beforeSubscriptions in { true, false } do
+		it(
+			`should not take back a reviewed child reparented {if beforeSubscriptions
+				then "before guard subscriptions"
+				else "at a replacement transfer yield"}`,
+			function()
+				local instanceMap = InstanceMap.new()
+				local root = Instance.new("Folder")
+				local otherParent = Instance.new("Folder")
+				otherParent.Parent = root
+				local previous = Instance.new("Folder")
+				previous.Parent = root
+				local first = Instance.new("Folder")
+				first.Parent = previous
+				local retained = Instance.new("Folder")
+				retained.Parent = previous
+				instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+					protocolVersion = 15,
+					syncDirection = "fs-to-studio",
+					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+				}, root)
+				instanceMap:insert("REPLACED", previous)
+				instanceMap:insert("FIRST", first)
+				-- This child is deliberately untracked. Guarding only mapped children is unsafe.
+				local accepted = {}
+				for _, instance in { previous, first, retained } do
+					accepted[instance] = ForwardSyncPolicy.captureRemoval(instanceMap.forwardSyncPolicy, instance)
+				end
+				local patch = PatchSet.newEmpty()
+				patch.updated = { { id = "REPLACED", changedClassName = "Model", changedProperties = {} } }
+				local injected = false
+				local success, problem = pcall(applyPatch, instanceMap, patch, function()
+					if not injected and (beforeSubscriptions or first.Parent ~= previous) then
+						injected = true
+						-- The transfer list was captured before this callback. Do not wait for
+						-- Parent signals before testing the physical evidence fence.
+						retained.Parent = otherParent
+					end
+				end, function() end, accepted)
+				expect(success).to.equal(false)
+				expect(tostring(problem):find("pending removal target changed", 1, true) ~= nil).to.equal(true)
+				expect(injected).to.equal(true)
+				expect(previous.Parent).to.equal(root)
+				expect(retained.Parent).to.equal(otherParent)
+				expect(accepted[retained].Values.Parent).to.equal(previous)
+				local replacement = instanceMap.fromIds.REPLACED
+				if beforeSubscriptions then
+					expect(replacement).to.equal(previous)
+					expect(first.Parent).to.equal(previous)
+				else
+					-- Publication and the first owned transfer really committed. Preserve them
+					-- without laundering the second child's independent move or detaching the old root.
+					expect(replacement == previous).to.equal(false)
+					expect(replacement.Parent).to.equal(root)
+					expect(first.Parent).to.equal(replacement)
+					expect(instanceMap.knownParents[first]).to.equal(replacement)
+				end
+				expect(instanceMap.fromInstances[retained]).to.equal(nil)
+				expect(next(instanceMap.pausedUpdateInstances)).to.equal(nil)
+				instanceMap:stop()
+				root:Destroy()
+			end
+		)
+	end
+
+	it("should recheck a pending subtree after cooperative mapping cleanup and before detachment", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local removed = Instance.new("Folder")
+		removed.Parent = root
+		local source = Instance.new("ModuleScript")
+		source.Source = "return 1"
+		source.Parent = removed
+		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+			protocolVersion = 15,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		instanceMap:insert("REMOVED", removed)
+		instanceMap:insert("SOURCE", source)
+		local patch = PatchSet.newEmpty()
+		patch.removed = { "REMOVED" }
+		local injected = false
+		local success = pcall(applyPatch, instanceMap, patch, function()
+			if instanceMap.fromIds.SOURCE == nil and not injected then
+				injected = true
+				source.Source = "return 2"
+			end
+		end, function() end)
+		expect(success).to.equal(false)
+		expect(injected).to.equal(true)
+		expect(removed.Parent).to.equal(root)
+		expect(source.Parent).to.equal(removed)
+		expect(source.Source).to.equal("return 2")
+		expect(instanceMap.fromIds.REMOVED).to.equal(removed)
+		instanceMap:stop()
+		root:Destroy()
+	end)
+
+	it("should refuse undelivered Color drift against accepted evidence and the final removal fence", function()
+		for _, beforeApply in { true, false } do
+			local instanceMap = InstanceMap.new()
+			local root = Instance.new("Folder")
+			local removed = Instance.new("Folder")
+			removed.Parent = root
+			local part = Instance.new("Part")
+			part.Color = Color3.new(1, 0, 0)
+			part.Parent = removed
+			instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+				protocolVersion = 15,
+				syncDirection = "fs-to-studio",
+				forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+			}, root)
+			instanceMap:insert("REMOVED", removed)
+			instanceMap:insert("PART", part)
+			local accepted = {
+				[removed] = ForwardSyncPolicy.captureRemoval(instanceMap.forwardSyncPolicy, removed),
+				[part] = ForwardSyncPolicy.captureRemoval(instanceMap.forwardSyncPolicy, part),
+			}
+			local edited = Color3.new(0, 0, 1)
+			if beforeApply then
+				-- The edit predates guard subscriptions, so no Changed callback can see it.
+				part.Color = edited
+			end
+			local patch = PatchSet.newEmpty()
+			patch.removed = { "REMOVED" }
+			local injected = beforeApply
+			local success, problem = pcall(applyPatch, instanceMap, patch, function()
+				if not injected and instanceMap.fromIds.PART == nil then
+					injected = true
+					-- No yield delivers Changed between this edit and final detachment.
+					part.Color = edited
+				end
+			end, function() end, accepted)
+			expect(success).to.equal(false)
+			expect(tostring(problem):find("pending removal target changed", 1, true) ~= nil).to.equal(true)
+			expect(injected).to.equal(true)
+			expect(removed.Parent).to.equal(root)
+			expect(part.Parent).to.equal(removed)
+			expect(part.Color).to.equal(edited)
+			expect(instanceMap.fromIds.REMOVED).to.equal(removed)
+			expect(accepted[part].Values.Color).to.equal(Color3.new(1, 0, 0))
+			instanceMap:stop()
+			root:Destroy()
+		end
+	end)
+
+	it("should not end confirmation while budgeting an unresolved deferred reference", function()
+		local instanceMap = InstanceMap.new()
+		local reference = Instance.new("ObjectValue")
+		instanceMap:insert("REFERENCE", reference)
+		local patch = PatchSet.newEmpty()
+		patch.updated = { { id = "REFERENCE", changedProperties = { Value = { Ref = "MISSING" } } } }
+		local mutations = 0
+		local unapplied = applyPatch(instanceMap, patch, function()
+			expect(mutations).to.equal(0)
+		end, function()
+			mutations += 1
+		end)
+		expect(mutations).to.equal(0)
+		expect(unapplied.updated[1].changedProperties.Value.Ref).to.equal("MISSING")
+		expect(reference.Value).to.equal(nil)
+		instanceMap:stop()
+		reference:Destroy()
+	end)
+
+	it("should permit authored updates and a retained child's escape before guarded removal", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local removed = Instance.new("Folder")
+		removed.Parent = root
+		local retained = Instance.new("ObjectValue")
+		retained.Parent = removed
+		retained.Value = removed
+		retained:SetAttribute("Before", true)
+		local laterReference = Instance.new("ObjectValue")
+		laterReference.Parent = root
+		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+			protocolVersion = 15,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		instanceMap:insert("ROOT", root)
+		instanceMap:insert("REMOVED", removed)
+		instanceMap:insert("RETAINED", retained)
+		instanceMap:insert("LATER", laterReference)
+		local accepted = {
+			[removed] = ForwardSyncPolicy.captureRemoval(instanceMap.forwardSyncPolicy, removed),
+			[retained] = ForwardSyncPolicy.captureRemoval(instanceMap.forwardSyncPolicy, retained),
+		}
+		local patch = PatchSet.newEmpty()
+		patch.removed = { "REMOVED" }
+		patch.updated = {
+			{ id = "REMOVED", changedName = "Authored", changedProperties = {} },
+			{
+				id = "RETAINED",
+				changedName = "Retained",
+				changedParent = "ROOT",
+				changedProperties = {
+					Attributes = { Attributes = { After = { Bool = true } } },
+					Value = { Ref = "ROOT" },
+				},
+			},
+			{ id = "LATER", changedProperties = { Value = { Ref = "RETAINED" } } },
+		}
+		local unapplied = applyPatch(instanceMap, patch, function()
+			if retained.Value == root then
+				-- Deliver the retained Value change before processing the later reference.
+				task.wait()
+			end
+		end, function() end, accepted)
+		expect(PatchSet.isEmpty(unapplied)).to.equal(true)
+		expect(removed.Parent).to.equal(nil)
+		expect(removed.Name).to.equal("Authored")
+		expect(retained.Value).to.equal(root)
+		expect(laterReference.Value).to.equal(retained)
+		expect(accepted[retained].Values.Value).to.equal(removed)
+		expect(accepted[retained].Values.Attributes.Before).to.equal(true)
+		expect(retained:GetAttribute("Before")).to.equal(nil)
+		expect(retained:GetAttribute("After")).to.equal(true)
+		expect(retained.Parent).to.equal(root)
+		expect(retained.Name).to.equal("Retained")
+		expect(instanceMap.fromIds.RETAINED).to.equal(retained)
+		expect(instanceMap.fromIds.REMOVED).to.equal(nil)
+		instanceMap:stop()
+		removed:Destroy()
+		root:Destroy()
+	end)
+
+	it("should refuse a retained Folder reparented to its reviewed ancestor after an authored escape", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local removed = Instance.new("Folder")
+		removed.Parent = root
+		local retained = Instance.new("Folder")
+		retained.Parent = removed
+		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+			protocolVersion = 15,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		instanceMap:insert("ROOT", root)
+		instanceMap:insert("REMOVED", removed)
+		instanceMap:insert("RETAINED", retained)
+		local accepted = {
+			[removed] = ForwardSyncPolicy.captureRemoval(instanceMap.forwardSyncPolicy, removed),
+			[retained] = ForwardSyncPolicy.captureRemoval(instanceMap.forwardSyncPolicy, retained),
+		}
+		local patch = PatchSet.newEmpty()
+		patch.removed = { "REMOVED" }
+		patch.updated = { { id = "RETAINED", changedParent = "ROOT", changedProperties = {} } }
+		local injected = false
+		local success, problem = pcall(applyPatch, instanceMap, patch, function()
+			if retained.Parent == root and not injected then
+				injected = true
+				task.wait()
+				retained.Parent = removed
+			end
+		end, function() end, accepted)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("pending removal target changed", 1, true) ~= nil).to.equal(true)
+		expect(injected).to.equal(true)
+		expect(removed.Parent).to.equal(root)
+		expect(retained.Parent).to.equal(removed)
+		expect(instanceMap.fromIds.RETAINED).to.equal(retained)
+		expect(instanceMap.fromIds.REMOVED).to.equal(removed)
+		expect(accepted[retained].Values.Parent).to.equal(removed)
+		instanceMap:stop()
+		root:Destroy()
+	end)
+
+	for property, value in
+		{
+			brickColor = BrickColor.new("Bright red"),
+			BrickColor = BrickColor.new("Bright red"),
+			CFrame = CFrame.new(7, 8, 9) * CFrame.Angles(0.2, 0.4, 0.6),
+			Color = Color3.new(0.1, 0.5, 0.9),
+			Orientation = Vector3.new(20, 40, 60),
+			Position = Vector3.new(7, 8, 9),
+			Rotation = Vector3.new(20, 40, 60),
+		}
+	do
+		it(`should preserve a real Part's authored {property} projections through move-out and removal`, function()
+			local instanceMap = InstanceMap.new()
+			local root = Instance.new("Folder")
+			local removed = Instance.new("Folder")
+			removed.Parent = root
+			local part = Instance.new("Part")
+			part.Anchored = true
+			part.Parent = removed
+			instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+				protocolVersion = 15,
+				syncDirection = "fs-to-studio",
+				forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+			}, root)
+			instanceMap:insert("ROOT", root)
+			instanceMap:insert("REMOVED", removed)
+			instanceMap:insert("PART", part)
+			local accepted = {
+				[removed] = ForwardSyncPolicy.captureRemoval(instanceMap.forwardSyncPolicy, removed),
+				[part] = ForwardSyncPolicy.captureRemoval(instanceMap.forwardSyncPolicy, part),
+			}
+			local before = accepted[part].Values[property]
+			local encodeSuccess, encoded =
+				require(script.Parent.Parent.Parent.Packages.RbxDom).EncodedValue.encodeNaive(value)
+			expect(encodeSuccess).to.equal(true)
+			local patch = PatchSet.newEmpty()
+			patch.removed = { "REMOVED" }
+			patch.updated = { { id = "PART", changedParent = "ROOT", changedProperties = { [property] = encoded } } }
+			local delivered = false
+			local unapplied = applyPatch(instanceMap, patch, function()
+				if part[property] ~= before and not delivered then
+					delivered = true
+					task.wait()
+				end
+			end, function() end, accepted)
+			expect(PatchSet.isEmpty(unapplied)).to.equal(true)
+			expect(delivered).to.equal(true)
+			expect(part[property] ~= before).to.equal(true)
+			expect(part.Parent).to.equal(root)
+			expect(removed.Parent).to.equal(nil)
+			expect(accepted[part].Values[property]).to.equal(before)
+			instanceMap:stop()
+			removed:Destroy()
+			root:Destroy()
+		end)
+	end
+
+	it("should keep unrelated evidence immutable across an authored setter", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local removed = Instance.new("Folder")
+		removed.Parent = root
+		local retained = Instance.new("Folder")
+		retained.Parent = removed
+		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+			protocolVersion = 15,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		instanceMap:insert("REMOVED", removed)
+		instanceMap:insert("RETAINED", retained)
+		-- Simulate unrelated drift inside a setter, before its completion fence.
+		instanceMap.applyStructuralProperty = function(_, instance, property, value)
+			instance[property] = value
+			instance:SetAttribute("LocalEdit", true)
+			return true
+		end
+		local patch = PatchSet.newEmpty()
+		patch.removed = { "REMOVED" }
+		patch.updated = { { id = "RETAINED", changedName = "Authored", changedProperties = {} } }
+		local success = pcall(applyPatch, instanceMap, patch, function() end, function() end)
+		expect(success).to.equal(false)
+		expect(removed.Parent).to.equal(root)
+		expect(retained.Name).to.equal("Authored")
+		expect(retained:GetAttribute("LocalEdit")).to.equal(true)
+		instanceMap:stop()
+		root:Destroy()
+	end)
+
+	it("should refuse removal while Source is merely accepted and close its unissued access token", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local source = Instance.new("ModuleScript")
+		source.Source = "return 1"
+		source.Parent = root
+		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+			protocolVersion = 15,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		instanceMap:insert("SOURCE", source)
+		local operation = { Status = "pending" }
+		local access
+		instanceMap.setSource = function(_, _, _, _, _, guard)
+			access = guard
+			expect(guard()).to.equal(true)
+			return operation
+		end
+		local patch = PatchSet.newEmpty()
+		patch.removed = { "SOURCE" }
+		patch.updated = { { id = "SOURCE", changedProperties = { Source = { String = "return 2" } } } }
+		local success, problem = pcall(applyPatch, instanceMap, patch, function() end, function() end)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("has not committed", 1, true) ~= nil).to.equal(true)
+		expect(access()).to.equal(false)
+		expect(operation.Status).to.equal("pending")
+		expect(source.Source).to.equal("return 1")
+		expect(source.Parent).to.equal(root)
+		expect(instanceMap.fromIds.SOURCE).to.equal(source)
+		instanceMap:stop()
+		root:Destroy()
+	end)
+
+	it("should refuse detachment after a failed Attributes write partially commits", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local removed = Instance.new("Folder")
+		removed:SetAttribute("Before", true)
+		removed.Parent = root
+		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+			protocolVersion = 15,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		instanceMap:insert("REMOVED", removed)
+		local accepted = { [removed] = ForwardSyncPolicy.captureRemoval(instanceMap.forwardSyncPolicy, removed) }
+		local patch = PatchSet.newEmpty()
+		patch.removed = { "REMOVED" }
+		patch.updated = {
+			{
+				id = "REMOVED",
+				changedProperties = {
+					Attributes = { Attributes = { ["After"] = { Bool = true }, ["Invalid Name"] = { Bool = true } } },
+				},
+			},
+		}
+		local success = pcall(applyPatch, instanceMap, patch, function() end, function() end, accepted)
+		expect(success).to.equal(false)
+		expect(removed.Parent).to.equal(root)
+		-- Preserve real partial work, but never call it an accepted removal baseline.
+		expect(removed:GetAttribute("Before")).to.equal(nil)
+		expect(removed:GetAttribute("After")).to.equal(true)
+		expect(accepted[removed].Values.Attributes.Before).to.equal(true)
+		expect(accepted[removed].Values.Attributes.After).to.equal(nil)
+		instanceMap:stop()
+		root:Destroy()
+	end)
+
+	it("should not authorize the requested value after a failed write", function()
+		local instanceMap = InstanceMap.new()
+		local root = Instance.new("Folder")
+		local removed = Instance.new("Folder")
+		removed.Parent = root
+		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+			protocolVersion = 15,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		instanceMap:insert("REMOVED", removed)
+		local attempted = false
+		instanceMap.applyStructuralProperty = function()
+			attempted = true
+			return false
+		end
+		local patch = PatchSet.newEmpty()
+		patch.removed = { "REMOVED" }
+		patch.updated = { { id = "REMOVED", changedName = "NeverCommitted", changedProperties = {} } }
+		local success = pcall(applyPatch, instanceMap, patch, function()
+			if attempted then
+				removed.Name = "NeverCommitted"
+			end
+		end, function() end)
+		expect(success).to.equal(false)
+		expect(attempted).to.equal(true)
+		expect(removed.Name).to.equal("NeverCommitted")
+		expect(removed.Parent).to.equal(root)
+		instanceMap:stop()
+		root:Destroy()
+	end)
+
 	it("should propagate cancellation between updates without leaving update suppression", function()
 		local instanceMap = InstanceMap.new()
 		local root = Instance.new("Folder")
@@ -334,46 +904,65 @@ return function()
 		root:Destroy()
 	end)
 
-	it("should keep replaced identities, child order and references coherent while budgeted", function()
-		local instanceMap = InstanceMap.new()
-		local root = Instance.new("Folder")
-		local previous = Instance.new("Folder")
-		local first = Instance.new("Folder")
-		local second = Instance.new("Folder")
-		local untracked = Instance.new("Folder")
-		local reference = Instance.new("ObjectValue")
-		previous.Parent = root
-		first.Parent = previous
-		second.Parent = previous
-		untracked.Parent = previous
-		reference.Parent = root
-		instanceMap:insert("ROOT", root)
-		instanceMap:insert("REPLACED", previous)
-		instanceMap:insert("FIRST", first)
-		instanceMap:insert("SECOND", second)
-		instanceMap:insert("REFERENCE", reference)
-		local patch = PatchSet.newEmpty()
-		patch.updated = {
-			{ id = "REPLACED", changedClassName = "Model", changedProperties = {} },
-			{ id = "REFERENCE", changedProperties = { Value = { Ref = "REPLACED" } } },
-		}
-		local unapplied = applyPatch(instanceMap, patch, function() end)
-		expect(PatchSet.isEmpty(unapplied)).to.equal(true)
-		local replacement = instanceMap.fromIds.REPLACED
-		expect(replacement.ClassName).to.equal("Model")
-		expect(replacement.Parent).to.equal(root)
-		expect(previous.Parent).to.equal(nil)
-		expect(instanceMap.fromInstances[previous]).to.equal(nil)
-		local children = replacement:GetChildren()
-		expect(children[1]).to.equal(first)
-		expect(children[2]).to.equal(second)
-		expect(children[3]).to.equal(untracked)
-		expect(instanceMap.fromInstances[untracked]).to.equal(nil)
-		expect(reference.Value).to.equal(replacement)
-		instanceMap:stop()
-		previous:Destroy()
-		root:Destroy()
-	end)
+	for _, guarded in { false, true } do
+		it(
+			`should keep replaced identities, child order and references coherent while {if guarded
+				then "guarded"
+				else "budgeted"}`,
+			function()
+				local instanceMap = InstanceMap.new()
+				local root = Instance.new("Folder")
+				local previous = Instance.new("Folder")
+				local first = Instance.new("Folder")
+				local second = Instance.new("Folder")
+				local untracked = Instance.new("Folder")
+				local reference = Instance.new("ObjectValue")
+				previous.Parent = root
+				first.Parent = previous
+				second.Parent = previous
+				untracked.Parent = previous
+				reference.Parent = root
+				instanceMap:insert("ROOT", root)
+				instanceMap:insert("REPLACED", previous)
+				instanceMap:insert("FIRST", first)
+				instanceMap:insert("SECOND", second)
+				instanceMap:insert("REFERENCE", reference)
+				if guarded then
+					instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
+						protocolVersion = 15,
+						syncDirection = "fs-to-studio",
+						forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+					}, root)
+				end
+				local patch = PatchSet.newEmpty()
+				patch.updated = {
+					{ id = "REPLACED", changedClassName = "Model", changedProperties = {} },
+					{ id = "REFERENCE", changedProperties = { Value = { Ref = "REPLACED" } } },
+				}
+				local unapplied = applyPatch(
+					instanceMap,
+					patch,
+					function() end,
+					if guarded then function() end else nil
+				)
+				expect(PatchSet.isEmpty(unapplied)).to.equal(true)
+				local replacement = instanceMap.fromIds.REPLACED
+				expect(replacement.ClassName).to.equal("Model")
+				expect(replacement.Parent).to.equal(root)
+				expect(previous.Parent).to.equal(nil)
+				expect(instanceMap.fromInstances[previous]).to.equal(nil)
+				local children = replacement:GetChildren()
+				expect(children[1]).to.equal(first)
+				expect(children[2]).to.equal(second)
+				expect(children[3]).to.equal(untracked)
+				expect(instanceMap.fromInstances[untracked]).to.equal(nil)
+				expect(reference.Value).to.equal(replacement)
+				instanceMap:stop()
+				previous:Destroy()
+				root:Destroy()
+			end
+		)
+	end
 
 	it("should retire Part observers and queued edits after class replacement and disk removal", function()
 		local createPatchSet = require(script.Parent.Parent.ChangeBatcher.createPatchSet)

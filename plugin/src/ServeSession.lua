@@ -1056,7 +1056,14 @@ function ServeSession:__beginForwardPreview(patch, step)
 	end
 	local preview = self.__forwardPreview
 	if preview == nil then
-		preview = { Changed = false, RemovedParents = {}, Observed = {}, Connections = {}, Active = true }
+		preview = {
+			Changed = false,
+			RemovedParents = {},
+			Observed = {},
+			Connections = {},
+			Active = true,
+			ReportedClasses = {},
+		}
 		self.__forwardPreview = preview
 		preview.Cleanup = {
 			Disconnect = function()
@@ -1087,19 +1094,32 @@ function ServeSession:__beginForwardPreview(patch, step)
 			return
 		end
 		ForwardSyncPolicy.validateRemoval(self.__forwardSyncPolicy, instance)
-		preview.Observed[instance] = true
 		table.insert(preview.Connections, instance.Changed:Connect(changed))
 		table.insert(preview.Connections, instance.AttributeChanged:Connect(changed))
 		if instance:IsA("ValueBase") then
 			table.insert(preview.Connections, instance:GetPropertyChangedSignal("Name"):Connect(changed))
 			table.insert(preview.Connections, instance:GetPropertyChangedSignal("Parent"):Connect(changed))
 		end
+		local snapshot = ForwardSyncPolicy.captureRemoval(self.__forwardSyncPolicy, instance, function()
+			step()
+			self:__checkForwardPreviewFresh(preview)
+		end)
+		self:__checkForwardPreviewFresh(preview)
+		preview.Observed[instance] = snapshot
+		if not preview.ReportedClasses[snapshot.ClassName] then
+			preview.ReportedClasses[snapshot.ClassName] = true
+			Log.warn(
+				'Removal verification for "{}" covers reflected readable properties and ancestry only, not exhaustive hidden or unreflected state. Unreadable reflected properties are not verified. [{}]',
+				snapshot.ClassName,
+				table.concat(snapshot.Unavailable, ", ")
+			)
+		end
 	end
-	for _, removed in patch.removed do
+	ForwardSyncPolicy.visitDestructiveTargets(patch, self.__instanceMap, function()
 		step()
 		self:__checkForwardPreviewFresh(preview)
-		local instance = if typeof(removed) == "Instance" then removed else self.__instanceMap.fromIds[removed]
-		if instance ~= nil and preview.RemovedParents[instance] == nil then
+	end, function(instance)
+		if preview.RemovedParents[instance] == nil then
 			ForwardSyncPolicy.validateRemoval(self.__forwardSyncPolicy, instance)
 			preview.RemovedParents[instance] = instance.Parent or false
 			table.insert(preview.Connections, instance.DescendantAdded:Connect(changed))
@@ -1111,7 +1131,7 @@ function ServeSession:__beginForwardPreview(patch, step)
 				ForwardSyncPolicy.validateRemoval(self.__forwardSyncPolicy, instance)
 			end, observe)
 		end
-	end
+	end)
 	if preview.DocumentConnection == nil and next(preview.Observed) ~= nil then
 		preview.DocumentConnection = ScriptEditorService.TextDocumentDidChange:Connect(function(document)
 			if preview.Observed[document:GetScript()] then
@@ -3292,14 +3312,9 @@ end
 
 function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCurrent)
 	local historyRecording
-	local removalGuards = {}
-	local removalRoots = {}
-	local removalsChanged = false
+	local preview = self.__forwardPreview
+	local applying = false
 	local function finishRecording()
-		for _, connection in removalGuards do
-			connection:Disconnect()
-		end
-		table.clear(removalGuards)
 		if historyRecording ~= nil then
 			local recording = historyRecording
 			historyRecording = nil
@@ -3320,14 +3335,17 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 			end
 			error(if current then ServeSession.SYNC_CANCELLED else problem, 0)
 		end
-		if removalsChanged then
-			removalsChanged = false
-			for _, root in removalRoots do
-				assert(
-					not ForwardSyncPolicy.excludesInstance(self.__forwardSyncPolicy, root),
-					"A removal target entered a protected Studio-only subtree during application."
-				)
-			end
+		if not applying then
+			self:__checkForwardPreviewFresh(preview)
+		end
+	end
+	local function beginMutation()
+		if not applying then
+			-- This callback cannot yield. The reconciler invokes it after the last
+			-- cooperative step before attempting a mutation, not when work starts.
+			self:__checkForwardPreview(preview)
+			applying = true
+			self:__clearForwardPreview(preview)
 		end
 	end
 	checkCurrent()
@@ -3382,32 +3400,27 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 	end
 	self:__validateForwardPatch(patch, checkCurrent)
 	self:__checkForwardPreview(self.__forwardPreview)
-	self:__clearForwardPreview(self.__forwardPreview)
-	if self.__forwardSyncPolicy ~= nil then
-		for _, removed in patch.removed do
-			checkCurrent()
-			self:__validateForwardPatch({ removed = { removed }, added = {}, updated = {} })
-			local root = if typeof(removed) == "Instance" then removed else self.__instanceMap.fromIds[removed]
-			if root ~= nil and typeof(root) == "Instance" then
-				table.insert(removalRoots, root)
-				table.insert(
-					removalGuards,
-					root.AncestryChanged:Connect(function()
-						removalsChanged = true
-					end)
-				)
-			end
-		end
+	local patchApplySuccess, unappliedPatch = pcall(
+		self.__reconciler.applyPatch,
+		self.__reconciler,
+		patch,
+		checkCurrent,
+		beginMutation,
+		preview and preview.Observed
+	)
+	-- An empty or wholly unapplied patch never reaches a mutation boundary.
+	if patchApplySuccess then
+		self:__checkForwardPreview(if applying then nil else preview)
+		self:__clearForwardPreview(preview)
+		applying = true
 	end
-	local patchApplySuccess, unappliedPatch =
-		pcall(self.__reconciler.applyPatch, self.__reconciler, patch, checkCurrent)
 	checkCurrent()
 	if not patchApplySuccess then
 		if historyRecording then
 			finishRecording()
 		end
-		-- This might make a weird stack trace but the only way applyPatch can
-		-- fail is if a bug occurs so it's probably fine.
+		-- Guard failures can stop after earlier public work. Preserve the failure
+		-- for the caller's incomplete-result reporting instead of attempting a retry.
 		error(unappliedPatch)
 	end
 

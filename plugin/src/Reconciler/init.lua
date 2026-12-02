@@ -24,10 +24,11 @@ function Reconciler.new(instanceMap)
 	return setmetatable(self, Reconciler)
 end
 
-function Reconciler:applyPatch(patch, step)
+function Reconciler:applyPatch(patch, step, beginMutation, acceptedRemovals)
 	Timer.start("Reconciler:applyPatch", if step then "wall" else "cpu")
 
-	local ok, unappliedPatch, sourceOperations = pcall(applyPatch, self.__instanceMap, patch, step)
+	local ok, unappliedPatch, sourceOperations =
+		pcall(applyPatch, self.__instanceMap, patch, step, beginMutation, acceptedRemovals)
 
 	Timer.stop()
 	if not ok then
