@@ -144,7 +144,13 @@ local ApiSocketPacket = t.interface({
 
 local ApiSerializeResponse = t.interface({
 	sessionId = t.string,
-	modelContents = t.buffer,
+	instances = t.map(
+		RbxId,
+		t.interface({
+			modelContents = t.buffer,
+			parentClass = t.optional(t.string),
+		})
+	),
 })
 
 local ApiRefPatchResponse = t.interface({

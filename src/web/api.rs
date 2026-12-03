@@ -47,6 +47,7 @@ use crate::{
     },
     web_api::{
         InstanceUpdate, RefPatchRequest, RefPatchResponse, SerializeRequest, SerializeResponse,
+        SerializedInstance,
     },
 };
 
@@ -738,13 +739,8 @@ impl ApiService {
         })
     }
 
-    /// Accepts a list of IDs and returns them serialized as a binary model.
-    /// The model is sent in a schema that causes Roblox to deserialize it as
-    /// a Luau `buffer`.
-    ///
-    /// The returned model is a folder that contains ObjectValues with names
-    /// that correspond to the requested Instances. These values have their
-    /// `Value` property set to point to the requested Instance.
+    /// Returns an ID-keyed native buffer for each requested instance. Shared transport
+    /// carriers would add missing cells to otherwise complete authored native columns.
     async fn handle_api_serialize(&self, request: Request<Body>) -> Response<Body> {
         let session_id = self.serve_session.session_id();
         let body = body::to_bytes(request.into_body()).await.unwrap();
@@ -766,12 +762,10 @@ impl ApiService {
             );
         }
 
-        // Transport-owned carriers intentionally have empty attributes, independent of
-        // any requested instance's authored column. No reflection default is inferred.
-        let mut response_dom = WeakDom::new(
-            InstanceBuilder::new("Folder")
-                .with_property("Attributes", rbx_dom_weak::types::Attributes::new()),
-        );
+        // This DOM root is never serialized. Only requested clones and required parents
+        // enter the response buffers, without introducing same-class transport rows.
+        let mut response_dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let mut requested = HashMap::new();
 
         let tree = self.serve_session.tree();
         if let Err(error) = self.serve_session.validate_forward_tree(&tree) {
@@ -781,42 +775,30 @@ impl ApiService {
             );
         }
         for id in &request.ids {
-            if let Some(instance) = tree.get_instance(*id) {
-                let clone = response_dom.insert(
-                    Ref::none(),
-                    InstanceBuilder::new(instance.class_name())
-                        .with_name(instance.name())
-                        .with_properties(instance.properties().clone()),
-                );
-                let object_value = response_dom.insert(
-                    response_dom.root_ref(),
-                    InstanceBuilder::new("ObjectValue")
-                        .with_name(id.to_string())
-                        .with_property("Attributes", rbx_dom_weak::types::Attributes::new())
-                        .with_property("Value", clone),
-                );
-
-                let mut child_ref = clone;
-                if let Some(parent_class) = parent_requirements(&instance.class_name()) {
-                    child_ref =
-                        response_dom.insert(object_value, InstanceBuilder::new(parent_class));
-                    response_dom.transfer_within(clone, child_ref);
-                }
-
-                response_dom.transfer_within(child_ref, object_value);
-            } else {
+            if requested.contains_key(id) {
+                continue;
+            }
+            let Some(instance) = tree.get_instance(*id) else {
                 return msgpack(
                     ErrorResponse::bad_request(format!("provided id {id} is not in the tree")),
                     StatusCode::BAD_REQUEST,
                 );
-            }
+            };
+            let clone = response_dom.insert(
+                Ref::none(),
+                InstanceBuilder::new(instance.class_name())
+                    .with_name(instance.name())
+                    .with_properties(instance.properties().clone()),
+            );
+            let parent_class = parent_requirements(&instance.class_name()).map(str::to_owned);
+            requested.insert(*id, (clone, parent_class));
         }
         drop(tree);
 
-        let mut source = Vec::new();
-        if let Err(error) =
-            rbx_binary::to_writer(&mut source, &response_dom, &[response_dom.root_ref()])
-        {
+        // Splitting the payload must not hide genuinely incomplete authored columns.
+        // Reuse the real serializer's validation without retaining another encoded copy.
+        let roots: Vec<_> = requested.values().map(|(clone, _)| *clone).collect();
+        if let Err(error) = rbx_binary::to_writer(std::io::sink(), &response_dom, &roots) {
             return msgpack(
                 ErrorResponse::internal_error(format!(
                     "Cannot serialize requested instances. {error}"
@@ -825,9 +807,36 @@ impl ApiService {
             );
         }
 
+        let mut instances = HashMap::new();
+        for (id, (clone, parent_class)) in requested {
+            let root = if let Some(class) = &parent_class {
+                let parent = response_dom.insert(Ref::none(), InstanceBuilder::new(class.as_str()));
+                response_dom.transfer_within(clone, parent);
+                parent
+            } else {
+                clone
+            };
+            let mut model_contents = Vec::new();
+            if let Err(error) = rbx_binary::to_writer(&mut model_contents, &response_dom, &[root]) {
+                return msgpack(
+                    ErrorResponse::internal_error(format!(
+                        "Cannot serialize requested instances. {error}"
+                    )),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                );
+            }
+            instances.insert(
+                id,
+                SerializedInstance {
+                    model_contents,
+                    parent_class,
+                },
+            );
+        }
+
         msgpack_ok(SerializeResponse {
-            session_id: self.serve_session.session_id(),
-            model_contents: source,
+            session_id,
+            instances,
         })
     }
 
@@ -1261,6 +1270,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn binary_serialization_preserves_authored_columns_without_transport_carriers() {
+        use crate::snapshot::InstanceSnapshot;
+        use memofs::{InMemoryFs, Vfs, VfsSnapshot};
+
+        let mut backend = InMemoryFs::new();
+        backend
+            .load_snapshot(
+                "/project",
+                VfsSnapshot::dir([(
+                    "default.project.json",
+                    VfsSnapshot::file(r#"{"name":"Native","tree":{"$className":"Folder"}}"#),
+                )]),
+            )
+            .unwrap();
+        let session = Arc::new(ServeSession::new(Vfs::new(backend), "/project").unwrap());
+        let value = Variant::BinaryString(vec![0, 255, 128, 1].into());
+        let targets: Vec<_> = {
+            let mut tree = session.tree();
+            let root = tree.get_root_id();
+            ["Folder", "ObjectValue", "Part", "Attachment"]
+                .into_iter()
+                .map(|class| {
+                    let id = tree.insert_instance(
+                        root,
+                        InstanceSnapshot::new()
+                            .class_name(class)
+                            .name(format!("Authored{class}"))
+                            .property("FutureBinary", value.clone()),
+                    );
+                    (id, class)
+                })
+                .collect()
+        };
+        for ids in [
+            vec![targets[0].0],
+            vec![targets[1].0],
+            targets.iter().map(|(id, _)| *id).collect(),
+        ] {
+            let request = SerializeRequest {
+                session_id: session.session_id(),
+                ids: ids.clone(),
+            };
+            let response = call(
+                session.clone(),
+                "127.0.0.1:1".parse().unwrap(),
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/serialize")
+                    .body(Body::from(serialize_msgpack(&request).unwrap()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = body::to_bytes(response.into_body()).await.unwrap();
+            let response: SerializeResponse = deserialize_msgpack(&bytes).unwrap();
+            assert_eq!(response.session_id, session.session_id());
+            assert_eq!(response.instances.len(), ids.len());
+            for id in ids {
+                let class = targets.iter().find(|(target, _)| *target == id).unwrap().1;
+                let model = &response.instances[&id];
+                let dom = rbx_binary::from_reader(model.model_contents.as_slice()).unwrap();
+                assert_eq!(dom.root().children().len(), 1);
+                let root = dom.get_by_ref(dom.root().children()[0]).unwrap();
+                let target = if class == "Attachment" {
+                    assert_eq!(model.parent_class.as_deref(), Some("Part"));
+                    assert_eq!(root.class, ustr("Part"));
+                    assert_eq!(root.children().len(), 1);
+                    dom.get_by_ref(root.children()[0]).unwrap()
+                } else {
+                    assert!(model.parent_class.is_none());
+                    root
+                };
+                assert_eq!(target.class, ustr(class));
+                assert_eq!(target.name, format!("Authored{class}"));
+                assert_eq!(target.properties.get(&ustr("FutureBinary")), Some(&value));
+            }
+        }
+        let duplicate_request = SerializeRequest {
+            session_id: session.session_id(),
+            ids: vec![targets[0].0, targets[0].0],
+        };
+        let duplicate_response = call(
+            session.clone(),
+            "127.0.0.1:1".parse().unwrap(),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/serialize")
+                .body(Body::from(serialize_msgpack(&duplicate_request).unwrap()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(duplicate_response.status(), StatusCode::OK);
+        let bytes = body::to_bytes(duplicate_response.into_body())
+            .await
+            .unwrap();
+        let duplicate_response: SerializeResponse = deserialize_msgpack(&bytes).unwrap();
+        assert_eq!(duplicate_response.instances.len(), 1);
+        assert!(duplicate_response.instances.contains_key(&targets[0].0));
+        let tree = session.tree();
+        for (id, _) in targets {
+            assert_eq!(
+                tree.get_instance(id)
+                    .unwrap()
+                    .properties()
+                    .get(&ustr("FutureBinary")),
+                Some(&value)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn binary_serialization_refuses_unknown_cells_without_mutating_or_stopping_session() {
         use memofs::{InMemoryFs, Vfs, VfsSnapshot};
 
@@ -1320,7 +1440,7 @@ mod tests {
             } else {
                 let response: SerializeResponse = deserialize_msgpack(&bytes).unwrap();
                 assert_eq!(response.session_id, session.session_id());
-                rbx_binary::from_reader(response.model_contents.as_slice()).unwrap();
+                assert!(response.instances.is_empty());
             }
         }
         let tree = session.tree();
@@ -1386,15 +1506,22 @@ mod tests {
             VfsSnapshot::file(r#"{"name":"Protected","tree":{"$className":"DataModel","ServerStorage":{"$className":"ServerStorage"}}}"#),
         )])).unwrap();
         let policy = ForwardSyncPolicy {
-            excluded_children: vec!["ServerStorage/PrivateSettings".parse().unwrap()],
+            excluded_children: vec![
+                "ServerStorage/PrivateSettings".parse().unwrap(),
+                "ServerStorage/CachedSettings".parse().unwrap(),
+            ],
             require_initial_confirmation: true,
         };
+        let mut repeated_policy = policy.clone();
+        repeated_policy
+            .excluded_children
+            .push(policy.excluded_children[0].clone());
         let session = Arc::new(
             ServeSession::new_with_forward_sync_policy(
                 Vfs::new(backend),
                 "/project",
                 Some(SyncDirection::FsToStudio),
-                Some(policy.clone()),
+                Some(repeated_policy),
             )
             .unwrap(),
         );
@@ -1468,10 +1595,10 @@ mod tests {
     async fn sync_direction_info_negotiates_json_and_messagepack_for_every_policy() {
         use memofs::{InMemoryFs, Vfs, VfsSnapshot};
 
-        assert_eq!(PROTOCOL_VERSION, 12);
-        assert_eq!(DIRECTIONAL_PROTOCOL_VERSION, 13);
+        assert_eq!(PROTOCOL_VERSION, 16);
+        assert_eq!(DIRECTIONAL_PROTOCOL_VERSION, 17);
         for direction in [None].into_iter().chain(SyncDirection::ALL.map(Some)) {
-            let expected_protocol_version = if direction.is_some() { 13 } else { 12 };
+            let expected_protocol_version = if direction.is_some() { 17 } else { 16 };
             let mut backend = InMemoryFs::new();
             backend
                 .load_snapshot(

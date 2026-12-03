@@ -15,7 +15,7 @@ return function()
 
 	const function info()
 		return {
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = {
 				excludedChildren = { { service = "ServerStorage", child = "Private" } },
@@ -195,7 +195,7 @@ return function()
 
 	it("rejects missing, malformed and incompatible protected policies", function()
 		expect(function()
-			Policy.validateInfo({ protocolVersion = 15 })
+			Policy.validateInfo({ protocolVersion = 18 })
 		end).to.throw()
 		const incompatible = info()
 		incompatible.protocolVersion = 13

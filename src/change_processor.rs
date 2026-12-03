@@ -9321,7 +9321,12 @@ mod tests {
                         filesystem.origin,
                         Some(crate::snapshot::PublicationOrigin::Filesystem)
                     );
-                    assert_eq!(filesystem.updated[0].changed_parent, Some(destination));
+                    if delete_before_delivery {
+                        assert!(filesystem.updated.is_empty());
+                    } else {
+                        assert_eq!(filesystem.updated.len(), 1);
+                        assert_eq!(filesystem.updated[0].changed_parent, Some(destination));
+                    }
                     let lazy = SubscribeMessage::from_patch_update(&tree, queued.next().unwrap());
                     assert_eq!(
                         lazy.origin,

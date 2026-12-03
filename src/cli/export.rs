@@ -757,7 +757,7 @@ mod tests {
                 version == PROTOCOL_VERSION || version == DIRECTIONAL_PROTOCOL_VERSION
             );
         }
-        assert!(supports_export_protocol(12) && supports_export_protocol(13));
+        assert!(supports_export_protocol(16) && supports_export_protocol(17));
     }
 
     #[test]
