@@ -762,7 +762,7 @@ mod tests {
     fn legacy_ack_shared_defaults_preserve_publication_filtering_and_missing_instance_semantics() {
         use rbx_dom_weak::types::{Attributes, SharedString};
 
-        let tree = RojoTree::new(InstanceSnapshot::new().class_name("Script"));
+        let tree = RojoTree::new(InstanceSnapshot::new().class_name("Part"));
         let id = tree.get_root_id();
         let missing = Ref::new();
         let message = SubscribeMessage::from_patch_update(
@@ -776,7 +776,7 @@ mod tests {
                         changed_parent: None,
                         changed_metadata: None,
                         changed_properties: UstrMap::from_iter([
-                            (ustr("RunContext"), None),
+                            (ustr("Shape"), None),
                             (ustr("Source"), Some(Variant::String("retained".into()))),
                             (ustr("UnknownProperty"), None),
                             (
@@ -798,7 +798,7 @@ mod tests {
                         changed_class_name: None,
                         changed_parent: None,
                         changed_metadata: None,
-                        changed_properties: UstrMap::from_iter([(ustr("RunContext"), None)]),
+                        changed_properties: UstrMap::from_iter([(ustr("Shape"), None)]),
                     },
                 ],
                 ..AppliedPatchSet::new()
@@ -806,8 +806,8 @@ mod tests {
         );
         let properties = &message.updated[0].changed_properties;
         assert_eq!(
-            properties[&ustr("RunContext")],
-            Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)))
+            properties[&ustr("Shape")],
+            Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)))
         );
         assert_eq!(
             properties[&ustr("Source")],
@@ -822,10 +822,7 @@ mod tests {
                 Variant::Bool(true)
             ),])))
         );
-        assert_eq!(
-            message.updated[1].changed_properties[&ustr("RunContext")],
-            None
-        );
+        assert_eq!(message.updated[1].changed_properties[&ustr("Shape")], None);
         assert!(tree.root().properties().is_empty());
     }
 

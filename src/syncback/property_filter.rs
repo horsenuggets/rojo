@@ -239,17 +239,24 @@ mod test {
             ("Part", "CFrame"),
             ("Part", "Size"),
         ] {
-            let default = &database.classes[class].default_properties[prop];
-            let mut changed = default.clone();
+            let observed = database.classes[class].default_properties.get(prop);
+            let authored = if class == "NumberValue" {
+                assert!(observed.is_none());
+                Variant::Float64(0.0)
+            } else {
+                observed.unwrap().clone()
+            };
+            let mut changed = authored.clone();
             match &mut changed {
                 Variant::Float64(value) => *value += 0.0000005,
                 Variant::CFrame(value) => value.position.x += 0.0000005,
                 Variant::Vector3(value) => value.x = f32::from_bits(value.x.to_bits() + 1),
                 _ => panic!("Expected a numeric default for {class}.{prop}."),
             }
-            assert_ne!(&changed, default);
+            assert_ne!(changed, authored);
             let name = ustr(prop);
-            for (value, kept) in [(default, false), (&changed, true)] {
+            for (value, changed) in [(&authored, false), (&changed, true)] {
+                let kept = observed.is_none() || changed;
                 let dom =
                     WeakDom::new(InstanceBuilder::new(class).with_property(name, value.clone()));
                 assert_eq!(
@@ -294,13 +301,13 @@ mod test {
         let name = ustr("SerializedOverrides");
         let default = Variant::BinaryString(Vec::new().into());
         assert_eq!(
-            rbx_reflection_database::get().unwrap().classes["Folder"].default_properties
+            rbx_reflection_database::get().unwrap().classes["Part"].default_properties
                 ["SerializedOverrides"],
             default
         );
         for (bytes, kept) in [(Vec::new(), false), (vec![1, 2, 3], true)] {
             let dom = WeakDom::new(
-                InstanceBuilder::new("Folder").with_property(name, BinaryString::from(bytes)),
+                InstanceBuilder::new("Part").with_property(name, BinaryString::from(bytes)),
             );
             assert_eq!(
                 filter_properties(&project, dom.root()).contains_key(&name),
@@ -329,18 +336,21 @@ mod test {
         }
     }
 
-    /// Non-finite composite values are kept like any other value, so they're
-    /// only dropped when they match a default. `UISizeConstraint.MaxSize`
-    /// defaults to `(inf, inf)`, and Roblox leaves `Model.ModelMeshCFrame` NaN.
+    /// Historical default values remain authored data when current evidence is unknown.
     #[test]
-    fn non_finite_composites_are_kept_unless_they_are_the_default() {
+    fn non_finite_composites_with_unknown_defaults_are_kept() {
         let (_temp, project) = load_project();
+        assert!(
+            !rbx_reflection_database::get().unwrap().classes["UISizeConstraint"]
+                .default_properties
+                .contains_key("MaxSize")
+        );
         let cases = [
             (
                 "UISizeConstraint",
                 "MaxSize",
                 Vector2::new(f32::INFINITY, f32::INFINITY).into(),
-                false,
+                true,
             ),
             (
                 "UISizeConstraint",

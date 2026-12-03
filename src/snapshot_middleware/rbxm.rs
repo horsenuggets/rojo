@@ -198,9 +198,13 @@ mod test {
                             )
                             .unwrap();
                             let session = ServeSession::new(vfs, &project_path).unwrap();
-                            let mut root =
-                                InstanceBuilder::new("Folder").with_name("Root").with_child(
-                                    InstanceBuilder::new("Folder").with_name("Replacement"),
+                            let mut root = InstanceBuilder::new("Folder")
+                                .with_name("Root")
+                                .with_property("Attributes", Attributes::new())
+                                .with_child(
+                                    InstanceBuilder::new("Folder")
+                                        .with_name("Replacement")
+                                        .with_property("Attributes", Attributes::new()),
                                 );
                             if attribute_id {
                                 let mut attrs = Attributes::new();

@@ -177,8 +177,14 @@ mod tests {
             ("Part", "CFrame"),
             ("Part", "Size"),
         ] {
-            let default = database.classes[class].default_properties[prop].clone();
-            let mut changed = default.clone();
+            let observed = database.classes[class].default_properties.get(prop);
+            let authored = if class == "NumberValue" {
+                assert!(observed.is_none());
+                Variant::Float64(0.0)
+            } else {
+                observed.unwrap().clone()
+            };
+            let mut changed = authored.clone();
             match &mut changed {
                 Variant::Float32(value) => *value = 0.0000005,
                 Variant::Float64(value) => *value = 0.0000005,
@@ -188,7 +194,7 @@ mod tests {
             }
             let name = ustr(prop);
             let empty = WeakDom::new(InstanceBuilder::new(class));
-            let native = WeakDom::new(InstanceBuilder::new(class).with_property(name, default));
+            let baseline = WeakDom::new(InstanceBuilder::new(class).with_property(name, authored));
             let near = WeakDom::new(InstanceBuilder::new(class).with_property(name, changed));
             for mode in [
                 PropertyHashMode::Raw,
@@ -198,7 +204,11 @@ mod tests {
                 let hash = |dom: &WeakDom| {
                     hash_inst_filtered(&project, dom.root(), &mut Vec::new(), mode).finalize()
                 };
-                assert_eq!(hash(&empty), hash(&native), "{class}.{prop}");
+                assert_eq!(
+                    hash(&empty) == hash(&baseline),
+                    observed.is_some(),
+                    "{class}.{prop}"
+                );
                 assert_ne!(hash(&empty), hash(&near), "{class}.{prop}");
             }
             // Call the prefilled boundary directly so a default comparison cannot
@@ -208,7 +218,7 @@ mod tests {
                     let mut props = vec![(name, &dom.root().properties[&name])];
                     hash_inst_prefilled(dom.root(), &mut props, mode).finalize()
                 };
-                assert_ne!(hash(&native), hash(&near), "{class}.{prop}");
+                assert_ne!(hash(&baseline), hash(&near), "{class}.{prop}");
             }
         }
     }

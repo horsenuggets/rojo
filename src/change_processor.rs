@@ -3596,7 +3596,7 @@ impl JobThreadContext {
             inner.name = snapshot.name.to_string();
             // Kept like insert_instance keeps it, since it's the server's own.
             let pivot = inner.properties.get(&ustr("NeedsPivotMigration")).cloned();
-            inner.properties = std::mem::take(&mut snapshot.properties);
+            inner.properties = std::mem::take(&mut snapshot.properties).into();
             if let Some(pivot) = pivot {
                 inner
                     .properties
@@ -12238,7 +12238,10 @@ mod tests {
                 r#"{"className":"NumberValue","properties":{"Value":5}}"#,
                 5.0,
             ),
-            (r#"{"className":"NumberValue"}"#, 0.0),
+            (
+                r#"{"className":"NumberValue","properties":{"Value":0}}"#,
+                0.0,
+            ),
             (
                 r#"{"className":"NumberValue","properties":{"Value":{"Float64":"nan"}}}"#,
                 f64::NAN,
@@ -20677,7 +20680,8 @@ mod tests {
         assert_eq!(read_text(&job.vfs, "/project/Physical.legacy.luau"), None);
         let meta = read_text(&job.vfs, "/project/Physical.meta.jsonc").unwrap();
         assert!(meta.contains("Concurrent"), "{meta}");
-        assert!(!meta.contains("Disabled"), "{meta}");
+        let written: serde_json::Value = crate::json::from_str(&meta).unwrap();
+        assert_eq!(written["properties"]["Disabled"], false, "{meta}");
         assert_eq!(read_text(&job.vfs, "/project/Physical.meta.json"), None);
         let result = studio_write(
             &job,
@@ -22752,7 +22756,8 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(accepted.updated_instances.len(), 1);
         let meta = read_text(&job.vfs, "/project/Saver/init.meta.json").unwrap();
-        assert!(!meta.contains("Disabled"), "{meta}");
+        let written: serde_json::Value = crate::json::from_str(&meta).unwrap();
+        assert_eq!(written["properties"]["Disabled"], false, "{meta}");
         assert_eq!(
             read_text(&job.vfs, "/project/Saver/init.server.lua").as_deref(),
             Some("print('saver')")
@@ -22792,8 +22797,17 @@ mod tests {
             "/project/Foo.server.luau",
         );
 
-        let (accepted, conflicts, errors) =
-            job.handle_tree_event(property_update(id, "Disabled", Variant::Bool(false)));
+        let (accepted, conflicts, errors) = job.handle_tree_event(PatchSet {
+            updated_instances: vec![PatchUpdate {
+                id,
+                changed_name: None,
+                changed_class_name: None,
+                changed_parent: None,
+                changed_metadata: None,
+                changed_properties: UstrMap::from_iter([(ustr("Disabled"), None)]),
+            }],
+            ..PatchSet::new()
+        });
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(conflicts, PatchSet::new());
         assert_eq!(accepted.updated_instances.len(), 1);
@@ -24258,6 +24272,7 @@ mod tests {
                     .with_child(
                         InstanceBuilder::new("ObjectValue")
                             .with_name("Untouched")
+                            .with_property("Archivable", true)
                             .with_property("Value", Ref::none())
                             .with_property(
                                 "Attributes",

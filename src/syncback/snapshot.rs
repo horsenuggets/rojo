@@ -805,6 +805,7 @@ mod test {
             let incoming = WeakDom::new(
                 InstanceBuilder::new("Folder")
                     .with_name("Data")
+                    .with_property("Attributes", Attributes::new())
                     .with_child(nested),
             );
             let snapshot = SyncbackSnapshot {
