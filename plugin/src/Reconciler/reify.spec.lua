@@ -114,6 +114,187 @@ return function()
 		end
 	)
 
+	it("should refuse legacy custom descriptors before attribute or tag writes but retain ordinary sessions", function()
+		local RbxDom = require(script.Parent.Parent.Parent.Packages.RbxDom)
+		local findDescriptor = RbxDom.findCanonicalPropertyDescriptor
+		local instance = Instance.new("Folder")
+		local collection = game:GetService("CollectionService")
+		instance:SetAttribute("Keep", "sentinel")
+		collection:AddTag(instance, "Keep")
+		local reads, writes = 0, 0
+		-- Model the old public API, whose writer silently ignores extra arguments.
+		RbxDom.findCanonicalPropertyDescriptor = function(className, propertyName)
+			local descriptor = findDescriptor(className, propertyName)
+			return {
+				name = descriptor.name,
+				scriptability = descriptor.scriptability,
+				read = function(_, target)
+					reads += 1
+					return descriptor:read(target)
+				end,
+				write = function(_, target, value)
+					writes += 1
+					return descriptor:write(target, value)
+				end,
+			}
+		end
+		local success, problem = pcall(function()
+			local map = { forwardSyncPolicy = { Root = instance, Services = {}, ExcludedRoots = {} } }
+			local written, refusal = setProperty(instance, "Attributes", { New = "value" }, map)
+			expect(written).to.equal(false)
+			expect(refusal.details.propertyName).to.equal("Attributes")
+			expect(refusal.details.message).to.equal("Protected custom property writes require guarded DOM support.")
+			local tagged, tagRefusal = setProperty(instance, "Tags", { "New" }, map)
+			expect(tagged).to.equal(false)
+			expect(tagRefusal.details.propertyName).to.equal("Tags")
+			expect(tagRefusal.details.message).to.equal(refusal.details.message)
+			expect(reads).to.equal(0)
+			expect(writes).to.equal(0)
+			expect(instance:GetAttribute("Keep")).to.equal("sentinel")
+			expect(instance:GetAttribute("New")).to.equal(nil)
+			expect(collection:HasTag(instance, "Keep")).to.equal(true)
+			expect(collection:HasTag(instance, "New")).to.equal(false)
+
+			map.forwardSyncPolicy = nil
+			expect(setProperty(instance, "Attributes", { New = "value" }, map)).to.equal(true)
+			expect(setProperty(instance, "Tags", { "New" }, map)).to.equal(true)
+			expect(writes).to.equal(2)
+			expect(instance:GetAttribute("Keep")).to.equal(nil)
+			expect(instance:GetAttribute("New")).to.equal("value")
+			expect(collection:HasTag(instance, "Keep")).to.equal(false)
+			expect(collection:HasTag(instance, "New")).to.equal(true)
+		end)
+		RbxDom.findCanonicalPropertyDescriptor = findDescriptor
+		instance:Destroy()
+		assert(success, problem)
+	end)
+
+	it("should fence custom attribute accesses after an immediate listener moves the target", function()
+		for _, desired in { { First = "new", Second = "new" }, {} } do
+			local fixture = physicalFixture("Folder")
+			local root = fixture.Map.forwardSyncPolicy.Root
+			local storage = { Name = "ServerStorage", Parent = root }
+			local private = { Name = "LocalConfig", Parent = storage }
+			fixture.Map.forwardSyncPolicy.Services.ServerStorage = { LocalConfig = true }
+			local attributes = { Keep = "sentinel", Other = "sentinel" }
+			local reads, writes = 0, 0
+			local atProtection
+			local function attributeChanged()
+				fixture.State.Parent = private
+				atProtection = table.clone(attributes)
+			end
+			fixture.State.GetAttributes = function()
+				reads += 1
+				return table.clone(attributes)
+			end
+			fixture.State.SetAttribute = function(_, name, value)
+				writes += 1
+				attributes[name] = value
+				-- A synchronous fake signal avoids dependence on Studio's signal mode.
+				attributeChanged()
+			end
+			local success, problem = pcall(setProperty, fixture.Instance, "Attributes", desired, fixture.Map)
+			expect(success).to.equal(false)
+			expect(tostring(problem):find("protected", 1, true) ~= nil).to.equal(true)
+			expect(fixture.State.Parent).to.equal(private)
+			expect(reads).to.equal(1)
+			expect(writes).to.equal(1)
+			for name, value in atProtection do
+				expect(attributes[name]).to.equal(value)
+			end
+			-- A subsequent write must refuse before even reading the existing attributes.
+			expect(setProperty(fixture.Instance, "Attributes", {}, fixture.Map)).to.equal(false)
+			expect(reads).to.equal(1)
+			expect(writes).to.equal(1)
+
+			-- Ordinary sessions still perform the complete custom update without a guard.
+			fixture.Map.forwardSyncPolicy = nil
+			expect(setProperty(fixture.Instance, "Attributes", { Ordinary = "allowed" }, fixture.Map)).to.equal(true)
+			expect(attributes.Ordinary).to.equal("allowed")
+			expect(attributes.Keep).to.equal(nil)
+			expect(attributes.Other).to.equal(nil)
+		end
+	end)
+
+	it("should stop custom attribute writes when the first listener joins an isolated part", function()
+		local fixture = physicalFixture("Part")
+		local attributes = {}
+		local reads, writes = 0, 0
+		fixture.State.GetAttributes = function()
+			reads += 1
+			return table.clone(attributes)
+		end
+		fixture.State.SetAttribute = function(_, name, value)
+			writes += 1
+			attributes[name] = value
+			-- The first immediate listener joins the part and replaces the map policy.
+			fixture.Connected[1] = privateIdentity()
+			fixture.Map.forwardSyncPolicy = nil
+		end
+		local success, problem = pcall(setProperty, fixture.Instance, "Attributes", {
+			First = "new",
+			Second = "new",
+		}, fixture.Map)
+		expect(success).to.equal(false)
+		expect(
+			tostring(problem):find(
+				"Joined BasePart writes are unsupported in protected sessions. Assignment was refused.",
+				1,
+				true
+			) ~= nil
+		).to.equal(true)
+		expect(reads).to.equal(1)
+		expect(writes).to.equal(1)
+		local count = 0
+		for _ in attributes do
+			count += 1
+		end
+		expect(count).to.equal(1)
+	end)
+
+	it("should retain the original physical policy and cumulative check budget during revalidation", function()
+		local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
+		local fixture = physicalFixture("Part")
+		local original = fixture.Map.forwardSyncPolicy
+		local storage = { Name = "ServerStorage", Parent = original.Root }
+		local private = { Name = "LocalConfig", Parent = storage }
+		original.Services.ServerStorage = { LocalConfig = true }
+		local refusal, check, revalidate =
+			ForwardSyncPolicy.physicalBoundary(fixture.Map, fixture.Instance, "Attributes", {})
+		expect(refusal).to.equal(nil)
+		fixture.Map.forwardSyncPolicy = { Root = original.Root, Services = {}, ExcludedRoots = {} }
+		fixture.State.Parent = private
+		local allowed, problem = pcall(revalidate)
+		expect(allowed).to.equal(false)
+		expect(tostring(problem):find("protected Studio-only subtree", 1, true) ~= nil).to.equal(true)
+		fixture.State.Parent = original.Root
+		expect(pcall(revalidate)).to.equal(true)
+		-- Exhaust the original counter without sleeping or creating thousands of writes.
+		expect(pcall(function()
+			for _ = 1, 4096 do
+				check()
+			end
+		end)).to.equal(false)
+		local queries = fixture.Queries()
+		local withinBudget, budgetProblem = pcall(revalidate)
+		expect(withinBudget).to.equal(false)
+		expect(tostring(budgetProblem):find("exceeded its synchronous budget", 1, true) ~= nil).to.equal(true)
+		expect(fixture.Queries()).to.equal(queries)
+	end)
+
+	it("should retain the original physical deadline during revalidation", function()
+		local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
+		local fixture = physicalFixture("Part")
+		local refusal, _, revalidate =
+			ForwardSyncPolicy.physicalBoundary(fixture.Map, fixture.Instance, "Attributes", {})
+		expect(refusal).to.equal(nil)
+		task.wait(0.11)
+		local success, problem = pcall(revalidate)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("exceeded its synchronous budget", 1, true) ~= nil).to.equal(true)
+		expect(fixture.Queries()).to.equal(1)
+	end)
+
 	it("should guard protected setProperty targets before descriptor or connectivity access", function()
 		local private = privateIdentity()
 		local fixture = physicalFixture("Part")

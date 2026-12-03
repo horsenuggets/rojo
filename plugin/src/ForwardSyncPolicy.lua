@@ -447,20 +447,7 @@ end
 -- Returned identities from BasePart connectivity are never inspected, even when mapped.
 -- GetJoints only reports ACTIVE simulation links, so an empty query cannot authorize
 -- moving an existing part between Workspace/WorldModel containers (including nil).
-const function physicalBoundary(instanceMap, instance, propertyName, value, owned)
-	const policy = instanceMap.forwardSyncPolicy
-	if policy == nil then
-		return nil, function() end
-	end
-	local checks = 0
-	const deadline = os.clock() + PHYSICAL_BUDGET
-	const function check()
-		checks += 1
-		assert(
-			checks <= MAX_PHYSICAL_CHECKS and os.clock() < deadline,
-			"Physical assignment verification exceeded its synchronous budget. Assignment was refused."
-		)
-	end
+const function validatePhysicalBoundary(instanceMap, instance, propertyName, value, owned, policy, check)
 	if ForwardSyncPolicy.excludesInstance(policy, instance, check) then
 		return "A physical assignment targets a protected Studio-only subtree. Assignment was refused.", check
 	end
@@ -629,6 +616,36 @@ const function physicalBoundary(instanceMap, instance, propertyName, value, owne
 	end
 	check()
 	return nil, check
+end
+
+const function physicalBoundary(instanceMap, instance, propertyName, value, owned)
+	const policy = instanceMap.forwardSyncPolicy
+	if policy == nil then
+		return nil, function() end, function() end
+	end
+	local checks = 0
+	const deadline = os.clock() + PHYSICAL_BUDGET
+	const function check()
+		checks += 1
+		assert(
+			checks <= MAX_PHYSICAL_CHECKS and os.clock() < deadline,
+			"Physical assignment verification exceeded its synchronous budget. Assignment was refused."
+		)
+	end
+	const refusal = validatePhysicalBoundary(instanceMap, instance, propertyName, value, owned, policy, check)
+	if refusal ~= nil then
+		return refusal, check
+	end
+	-- Custom writers can invoke synchronous engine listeners between accesses. Retain
+	-- this authorization's policy and cumulative budget, not a fresh map policy/window.
+	return nil,
+		check,
+		function()
+			check()
+			const problem = validatePhysicalBoundary(instanceMap, instance, propertyName, value, owned, policy, check)
+			assert(problem == nil, problem)
+			check()
+		end
 end
 
 function ForwardSyncPolicy.physicalBoundary(instanceMap, instance, propertyName, value)

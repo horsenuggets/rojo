@@ -19,11 +19,12 @@ end
 -- terminal outcome is also reported through the map's onSourceOutcome callback.
 local function setProperty(instance, propertyName, value, instanceMap, serverOperation, sourceAccessGuard)
 	local policy = if instanceMap then instanceMap.forwardSyncPolicy else nil
-	local checkPhysicalBudget
+	local checkPhysicalBudget, revalidatePhysical
 	if policy ~= nil then
 		-- The shared boundary guards before ClassName lookup and canonicalizes aliases.
 		local refusal
-		refusal, checkPhysicalBudget = ForwardSyncPolicy.physicalBoundary(instanceMap, instance, propertyName, value)
+		refusal, checkPhysicalBudget, revalidatePhysical =
+			ForwardSyncPolicy.physicalBoundary(instanceMap, instance, propertyName, value)
 		if refusal ~= nil then
 			return physicalRefusal(propertyName, refusal)
 		end
@@ -71,10 +72,27 @@ local function setProperty(instance, propertyName, value, instanceMap, serverOpe
 			err = RbxDom.Error.new(RbxDom.Error.Kind.Roblox, tostring(err))
 		end
 	else
+		local checkAccess
 		if policy ~= nil then
-			checkPhysicalBudget()
+			if descriptor.scriptability == "Custom" then
+				checkAccess = revalidatePhysical
+			else
+				checkAccess = function()
+					checkPhysicalBudget()
+					ForwardSyncPolicy.validateAssignment(policy, instance, descriptor.name, value, checkPhysicalBudget)
+					checkPhysicalBudget()
+				end
+			end
+			checkAccess()
 		end
-		writeSuccess, err = descriptor:write(instance, value)
+		if policy ~= nil and descriptor.scriptability == "Custom" then
+			if typeof(descriptor.writeGuarded) ~= "function" then
+				return physicalRefusal(propertyName, "Protected custom property writes require guarded DOM support.")
+			end
+			writeSuccess, err = descriptor:writeGuarded(instance, value, checkAccess)
+		else
+			writeSuccess, err = descriptor:write(instance, value)
+		end
 	end
 
 	if not writeSuccess then
