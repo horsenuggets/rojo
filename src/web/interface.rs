@@ -106,6 +106,7 @@ impl<'a> SubscribeMessage<'a> {
         let updated = patch
             .updated
             .into_iter()
+            .filter(|update| tree.get_instance(update.id).is_some())
             .map(|update| {
                 let changed_metadata = update
                     .changed_metadata
@@ -849,6 +850,67 @@ mod tests {
             ),])))
         );
         assert!(tree.root().properties().is_empty());
+    }
+
+    #[test]
+    fn stale_property_resets_do_not_block_deletions_or_live_updates() {
+        for remove_ancestor in [false, true] {
+            let mut tree =
+                RojoTree::new(InstanceSnapshot::new().class_name("Folder").children(vec![
+                    InstanceSnapshot::new()
+                        .class_name("Folder")
+                        .children(vec![InstanceSnapshot::new()
+                            .class_name("Part")
+                            .property("Transparency", 0.5_f32)]),
+                    InstanceSnapshot::new()
+                        .class_name("Part")
+                        .property("Transparency", 0.5_f32),
+                ]));
+            let ancestor = tree.root().children()[0];
+            let removed = tree.get_instance(ancestor).unwrap().children()[0];
+            let surviving = tree.root().children()[1];
+            let reset = apply_patch_set(
+                &mut tree,
+                PatchSet {
+                    updated_instances: [removed, surviving]
+                        .into_iter()
+                        .map(|id| PatchUpdate {
+                            id,
+                            changed_name: Some("Updated".into()),
+                            changed_class_name: None,
+                            changed_parent: None,
+                            changed_metadata: None,
+                            changed_properties: UstrMap::from_iter([(ustr("Transparency"), None)]),
+                        })
+                        .collect(),
+                    ..PatchSet::new()
+                },
+            );
+            let removal_id = if remove_ancestor { ancestor } else { removed };
+            let deletion = apply_patch_set(
+                &mut tree,
+                PatchSet {
+                    removed_instances: vec![removal_id],
+                    ..PatchSet::new()
+                },
+            );
+            assert!(tree.get_instance(removed).is_none());
+
+            let update_message = SubscribeMessage::try_from_patch_update(&tree, reset).unwrap();
+            assert_eq!(update_message.updated.len(), 1);
+            assert_eq!(update_message.updated[0].id, surviving);
+            assert_eq!(
+                update_message.updated[0].changed_name.as_deref(),
+                Some("Updated")
+            );
+            assert_eq!(
+                update_message.updated[0].changed_properties[&ustr("Transparency")],
+                Some(Variant::Float32(0.0))
+            );
+            let deletion_message =
+                SubscribeMessage::try_from_patch_update(&tree, deletion).unwrap();
+            assert_eq!(deletion_message.removed, vec![removal_id]);
+        }
     }
 
     #[test]
