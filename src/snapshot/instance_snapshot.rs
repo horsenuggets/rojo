@@ -139,7 +139,7 @@ impl InstanceSnapshot {
             .map(|&id| Self::from_raw_tree(raw_tree, id))
             .collect();
 
-        let mut properties = instance.properties;
+        let mut properties = instance.properties.into_inner();
         if let Some(Variant::Attributes(attributes)) = properties.get(&ustr("Attributes")) {
             let transport_nulls: Vec<_> = attributes
                 .iter()

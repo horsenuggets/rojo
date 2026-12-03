@@ -692,6 +692,19 @@ local function setSessionState(self, isCurrent, update)
 	end)
 end
 
+local PATCH_TREE_REFUSED = "The diff view is no longer safe to display. Reconnect to review a fresh patch."
+
+local function renderSessionTree(self, isCurrent, callback)
+	local success, tree = pcall(callback)
+	if not success then
+		if isCurrent() then
+			self:addNotification({ text = PATCH_TREE_REFUSED, timeout = 10 })
+		end
+		return nil
+	end
+	return tree
+end
+
 -- Status and confirmation updates can supersede each other within one session too.
 local function beginSessionTransition(lifetime, isCurrent)
 	local transition = {}
@@ -869,7 +882,9 @@ function App:startSession(reconnectInfo)
 				table.insert(messages, `{err.property or "Instance"}: {err.message}`)
 			end
 			self:addNotification({
-				text = "Could not save Studio changes:\n" .. table.concat(messages, "\n"),
+				text = (if result.direction == "fs-to-studio"
+					then "Filesystem changes were not completely applied in Studio:\n"
+					else "Could not save Studio changes:\n") .. table.concat(messages, "\n"),
 				timeout = 8,
 			})
 		elseif status == "Saved" and result.notices ~= nil then
@@ -892,20 +907,22 @@ function App:startSession(reconnectInfo)
 		})
 	end)
 
-	local cleanupPrecommit = serveSession:hookPrecommit(function(patch, instanceMap)
+	local cleanupPrecommit = serveSession:hookPrecommit(function(patch, instanceMap, checkAccess)
 		if not isCurrent() then
 			return
 		end
 		-- Capture current values before the patch is applied, not in a queued updater.
-		local patchTree = PatchTree.build(patch, instanceMap, { "Property", "Old", "New" }, isCurrent)
-		setSessionState(self, isCurrent, { patchTree = patchTree })
+		local patchTree = renderSessionTree(self, isCurrent, function()
+			return PatchTree.build(patch, instanceMap, { "Property", "Old", "New" }, isCurrent, checkAccess)
+		end)
+		setSessionState(self, isCurrent, { patchTree = patchTree or Roact.None })
 	end)
 	if not isCurrent() then
 		cleanupPrecommit()
 		return
 	end
 	self.cleanupPrecommit = cleanupPrecommit
-	local cleanupPostcommit = serveSession:hookPostcommit(function(patch, instanceMap, unappliedPatch)
+	local cleanupPostcommit = serveSession:hookPostcommit(function(patch, instanceMap, unappliedPatch, checkAccess)
 		local now = DateTime.now().UnixTimestamp
 		setSessionState(self, isCurrent, function(prevState)
 			local oldPatchData = prevState.patchData
@@ -926,7 +943,16 @@ function App:startSession(reconnectInfo)
 			end
 
 			return {
-				patchTree = PatchTree.updateMetadata(prevState.patchTree, patch, instanceMap, unappliedPatch),
+				patchTree = renderSessionTree(self, isCurrent, function()
+					return PatchTree.updateMetadata(
+						prevState.patchTree,
+						patch,
+						instanceMap,
+						unappliedPatch,
+						isCurrent,
+						checkAccess
+					)
+				end) or Roact.None,
 				patchData = newPatchData,
 			}
 		end)
@@ -1048,31 +1074,38 @@ function App:startSession(reconnectInfo)
 		end
 	end)
 
-	serveSession:setConfirmCallback(function(instanceMap, patch, serverInfo)
+	serveSession:setConfirmCallback(function(instanceMap, patch, serverInfo, checkAccess)
 		if not isCurrent() then
 			return "Abort"
 		end
-		if PatchSet.isEmpty(patch) then
+		if checkAccess then
+			checkAccess()
+		end
+		local forceConfirmation = serverInfo.forwardSyncPolicy ~= nil
+			and serverInfo.forwardSyncPolicy.requireInitialConfirmation
+		if not forceConfirmation and PatchSet.isEmpty(patch) then
 			Log.trace("Accepting patch without confirmation because it is empty")
 			return "Accept"
 		end
 
 		-- Play solo auto-connect skips initial confirmation, not recovery review.
-		if not recovering and self:isAutoConnectPlaytestServerAvailable() then
+		if not forceConfirmation and not recovering and self:isAutoConnectPlaytestServerAvailable() then
 			Log.trace("Accepting patch without confirmation because play solo auto-connect is enabled")
 			return "Accept"
 		end
 
 		-- A live edit place was built from the same tree the server sends, so
 		-- its initial patch only lines the two up.
-		if liveEdit and not recovering then
+		if not forceConfirmation and liveEdit and not recovering then
 			Log.trace("Accepting patch without confirmation because this is a live edit place")
 			return "Accept"
 		end
 
 		-- A restart can leave Studio edits that never reached disk. Reconnect
 		-- automatically only for an empty diff; review divergent drafts first.
-		local confirmationBehavior = if recovering then "Always" else Settings:get("confirmationBehavior")
+		local confirmationBehavior = if forceConfirmation or recovering
+			then "Always"
+			else Settings:get("confirmationBehavior")
 		if confirmationBehavior == "Initial" then
 			-- Only confirm if we haven't synced this project yet this session
 			if self.knownProjects[serverInfo.projectName] then
@@ -1108,7 +1141,8 @@ function App:startSession(reconnectInfo)
 		-- The datamodel name gets overwritten by Studio, making confirmation of it intrusive
 		-- and unnecessary. This special case allows it to be accepted without confirmation.
 		if
-			PatchSet.hasAdditions(patch) == false
+			not forceConfirmation
+			and PatchSet.hasAdditions(patch) == false
 			and PatchSet.hasRemoves(patch) == false
 			and PatchSet.containsOnlyInstance(patch, instanceMap, game)
 		then
@@ -1130,8 +1164,22 @@ function App:startSession(reconnectInfo)
 		if not isConfirmationCurrent() then
 			return "Abort"
 		end
-		local patchTree =
-			PatchTree.build(patch, instanceMap, { "Property", "Current", "Incoming" }, isConfirmationCurrent)
+		local patchTree = renderSessionTree(self, isConfirmationCurrent, function()
+			return PatchTree.build(
+				patch,
+				instanceMap,
+				{ "Property", "Current", "Incoming" },
+				isConfirmationCurrent,
+				checkAccess
+			)
+		end)
+		if not isConfirmationCurrent() then
+			return "Abort"
+		end
+		if patchTree == nil then
+			setSessionState(self, isConfirmationCurrent, { patchTree = Roact.None })
+			error(PATCH_TREE_REFUSED, 0)
+		end
 		setSessionState(self, isConfirmationCurrent, {
 			appStatus = AppStatus.Confirming,
 			patchTree = patchTree,
@@ -1139,6 +1187,7 @@ function App:startSession(reconnectInfo)
 				serverInfo = serverInfo,
 				patch = patch,
 				instanceMap = instanceMap,
+				checkAccess = checkAccess,
 			},
 			toolbarIcon = Assets.Images.PluginButton,
 		})
@@ -1160,6 +1209,9 @@ function App:startSession(reconnectInfo)
 		local response = self.confirmationEvent:Wait()
 		if not isConfirmationCurrent() then
 			return "Abort"
+		end
+		if checkAccess then
+			checkAccess()
 		end
 		if response == "Abort" then
 			self.sessionGeneration += 1

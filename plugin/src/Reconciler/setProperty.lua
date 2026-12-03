@@ -6,13 +6,29 @@ local Packages = script.Parent.Parent.Parent.Packages
 local Log = require(Packages.Log)
 local RbxDom = require(Packages.RbxDom)
 local Error = require(script.Parent.Error)
+local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
 local createSourceSetter = require(script.Parent.setSource)
 
 local setSource = createSourceSetter.shared()
 
+local function physicalRefusal(propertyName, message)
+	return false, Error.new(Error.OtherPropertyError, { propertyName = propertyName, message = message })
+end
+
 -- Source success means accepted, not committed. The third result is an operation whose
 -- terminal outcome is also reported through the map's onSourceOutcome callback.
-local function setProperty(instance, propertyName, value, instanceMap, serverOperation)
+local function setProperty(instance, propertyName, value, instanceMap, serverOperation, sourceAccessGuard)
+	local policy = if instanceMap then instanceMap.forwardSyncPolicy else nil
+	local checkPhysicalBudget, revalidatePhysical
+	if policy ~= nil then
+		-- The shared boundary guards before ClassName lookup and canonicalizes aliases.
+		local refusal
+		refusal, checkPhysicalBudget, revalidatePhysical =
+			ForwardSyncPolicy.physicalBoundary(instanceMap, instance, propertyName, value)
+		if refusal ~= nil then
+			return physicalRefusal(propertyName, refusal)
+		end
+	end
 	local descriptor = RbxDom.findCanonicalPropertyDescriptor(instance.ClassName, propertyName)
 
 	-- We can skip unknown properties; they're not likely reflected to Lua.
@@ -35,22 +51,48 @@ local function setProperty(instance, propertyName, value, instanceMap, serverOpe
 
 	local writeSuccess, err, operation
 	if propertyName == "Source" and instance:IsA("LuaSourceContainer") then
-		if instanceMap then
-			writeSuccess, err = pcall(instanceMap.setSource, instanceMap, instance, value, nil, serverOperation)
+		local function accessGuard()
+			return not ForwardSyncPolicy.excludesInstance(policy, instance)
+				and (sourceAccessGuard == nil or sourceAccessGuard())
+		end
+		if instanceMap and instanceMap.fromInstances[instance] ~= nil then
+			writeSuccess, err =
+				pcall(instanceMap.setSource, instanceMap, instance, value, nil, serverOperation, accessGuard)
 		else
-			writeSuccess, err = pcall(setSource, instance, value, nil, serverOperation)
+			local setter = if instanceMap then instanceMap.sourceSetter else setSource
+			writeSuccess, err = pcall(setter, instance, value, nil, serverOperation, accessGuard)
 		end
 		if writeSuccess then
 			operation = err
-			if operation.Status == "failed" then
-				writeSuccess, err = false, operation.Error
+			if operation.Status ~= "pending" and operation.Status ~= "committed" then
+				writeSuccess, err = false, operation.Error or operation.Reason or operation.Status
 			end
 		end
 		if not writeSuccess then
 			err = RbxDom.Error.new(RbxDom.Error.Kind.Roblox, tostring(err))
 		end
 	else
-		writeSuccess, err = descriptor:write(instance, value)
+		local checkAccess
+		if policy ~= nil then
+			if descriptor.scriptability == "Custom" then
+				checkAccess = revalidatePhysical
+			else
+				checkAccess = function()
+					checkPhysicalBudget()
+					ForwardSyncPolicy.validateAssignment(policy, instance, descriptor.name, value, checkPhysicalBudget)
+					checkPhysicalBudget()
+				end
+			end
+			checkAccess()
+		end
+		if policy ~= nil and descriptor.scriptability == "Custom" then
+			if typeof(descriptor.writeGuarded) ~= "function" then
+				return physicalRefusal(propertyName, "Protected custom property writes require guarded DOM support.")
+			end
+			writeSuccess, err = descriptor:writeGuarded(instance, value, checkAccess)
+		else
+			writeSuccess, err = descriptor:write(instance, value)
+		end
 	end
 
 	if not writeSuccess then

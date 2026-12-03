@@ -466,7 +466,9 @@ fn inline_fallback_identity_cli(nested_id: bool, native_carrier: bool) {
             .unwrap(),
         )
         .unwrap();
-        let mut nested = InstanceBuilder::new("Folder").with_name("Nested");
+        let mut nested = InstanceBuilder::new("Folder")
+            .with_name("Nested")
+            .with_property("Attributes", Attributes::new());
         if native_carrier {
             let mut attributes = Attributes::new();
             attributes.insert("Rojo_Id".into(), "nested-id".into());
@@ -475,14 +477,28 @@ fn inline_fallback_identity_cli(nested_id: bool, native_carrier: bool) {
         let dom = WeakDom::new(
             InstanceBuilder::new("Folder")
                 .with_name("ChildOrder")
+                .with_property("Attributes", Attributes::new())
                 .with_child(
                     InstanceBuilder::new("Folder")
                         .with_name("Data")
+                        .with_property("Attributes", Attributes::new())
                         .with_child(nested)
-                        .with_child(InstanceBuilder::new("Folder").with_name("Twin"))
-                        .with_child(InstanceBuilder::new("Folder").with_name("Twin")),
+                        .with_child(
+                            InstanceBuilder::new("Folder")
+                                .with_name("Twin")
+                                .with_property("Attributes", Attributes::new()),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("Folder")
+                                .with_name("Twin")
+                                .with_property("Attributes", Attributes::new()),
+                        ),
                 )
-                .with_child(InstanceBuilder::new("Folder").with_name("Added")),
+                .with_child(
+                    InstanceBuilder::new("Folder")
+                        .with_name("Added")
+                        .with_property("Attributes", Attributes::new()),
+                ),
         );
         let native = input.path().join("native.rbxm");
         rbx_binary::to_writer(fs::File::create(&native).unwrap(), &dom, &[dom.root_ref()]).unwrap();
@@ -759,8 +775,9 @@ fn dual_directory_sidecars_cli_refuses_order_rewrites_atomically() {
                         .collect::<Vec<_>>(),
                     ["Zed", "Alpha"]
                 );
-                let mut holder =
-                    InstanceBuilder::new(class).with_name(if mounted { "Order" } else { "Holder" });
+                let mut holder = InstanceBuilder::new(class)
+                    .with_name(if mounted { "Order" } else { "Holder" })
+                    .with_property("Archivable", true);
                 if class == "ModuleScript" {
                     holder = holder.with_property("Source", "return 7");
                 } else if class == "LocalizationTable" {
@@ -770,6 +787,7 @@ fn dual_directory_sidecars_cli_refuses_order_rewrites_atomically() {
                     holder = holder.with_child(
                         InstanceBuilder::new("ModuleScript")
                             .with_name(name)
+                            .with_property("Archivable", true)
                             .with_property("Source", "return 7"),
                     );
                 }
@@ -779,8 +797,13 @@ fn dual_directory_sidecars_cli_refuses_order_rewrites_atomically() {
                 } else {
                     InstanceBuilder::new("Folder")
                         .with_name("Order")
+                        .with_property("Archivable", true)
                         .with_child(holder)
-                        .with_child(InstanceBuilder::new("Folder").with_name("Added"))
+                        .with_child(
+                            InstanceBuilder::new("Folder")
+                                .with_name("Added")
+                                .with_property("Archivable", true),
+                        )
                 };
                 let dom = WeakDom::new(root);
                 let native = temp.path().join("native.rbxm");
@@ -867,9 +890,13 @@ fn physical_directory_fallback_identity_cli_checks_all_surviving_descendants() {
                     .unwrap();
                     let mut changed = InstanceBuilder::new("Folder")
                         .with_name("Holder")
-                        .with_property("Archivable", false);
+                        .with_property("Archivable", false)
+                        .with_property("Attributes", Attributes::new());
                     if survives {
-                        let mut leaf = InstanceBuilder::new("Folder").with_name("Leaf");
+                        let mut leaf = InstanceBuilder::new("Folder")
+                            .with_name("Leaf")
+                            .with_property("Archivable", true)
+                            .with_property("Attributes", Attributes::new());
                         if carrier {
                             let mut attributes = Attributes::new();
                             attributes.insert("Rojo_Id".into(), "leaf-id".into());
@@ -877,6 +904,8 @@ fn physical_directory_fallback_identity_cli_checks_all_surviving_descendants() {
                         }
                         let mut nested = InstanceBuilder::new("Folder")
                             .with_name("Nested")
+                            .with_property("Archivable", true)
+                            .with_property("Attributes", Attributes::new())
                             .with_child(leaf);
                         if carrier {
                             let mut attributes = Attributes::new();
@@ -886,13 +915,30 @@ fn physical_directory_fallback_identity_cli_checks_all_surviving_descendants() {
                         changed = changed.with_child(nested);
                     }
                     changed = changed
-                        .with_child(InstanceBuilder::new("Folder").with_name("Twin"))
-                        .with_child(InstanceBuilder::new("Folder").with_name("Twin"));
+                        .with_child(
+                            InstanceBuilder::new("Folder")
+                                .with_name("Twin")
+                                .with_property("Archivable", true)
+                                .with_property("Attributes", Attributes::new()),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("Folder")
+                                .with_name("Twin")
+                                .with_property("Archivable", true)
+                                .with_property("Attributes", Attributes::new()),
+                        );
                     let dom = WeakDom::new(
                         InstanceBuilder::new("Folder")
                             .with_name("Identity")
+                            .with_property("Archivable", true)
+                            .with_property("Attributes", Attributes::new())
                             .with_child(changed)
-                            .with_child(InstanceBuilder::new("Folder").with_name("Added")),
+                            .with_child(
+                                InstanceBuilder::new("Folder")
+                                    .with_name("Added")
+                                    .with_property("Archivable", true)
+                                    .with_property("Attributes", Attributes::new()),
+                            ),
                     );
                     let native = temp.path().join("native.rbxm");
                     rbx_binary::to_writer(
@@ -1306,6 +1352,7 @@ fn child_order_cli_excluded_retained_override_must_match_requested_effective_ord
                         root = root.with_child(
                             InstanceBuilder::new("ModuleScript")
                                 .with_name(*name)
+                                .with_property("Archivable", true)
                                 .with_property("Source", "return 7"),
                         );
                     }
@@ -1394,7 +1441,8 @@ fn native_model_cross_file_references_cli_roundtrip_and_explicit_clears() {
             let source = project.join("Source");
             fs::create_dir_all(&source).unwrap();
             let project_path = project.join("default.project.json");
-            let mut definition = serde_json::json!({"name":"Links", "tree":{"$path":"Source"}});
+            let mut definition = serde_json::json!({"name":"Links", "tree":{"$path":"Source",
+                "$properties":{"Attributes":Variant::Attributes(Attributes::new())}}});
             fs::write(&project_path, serde_json::to_vec(&definition).unwrap()).unwrap();
             let attrs = |entries: &[(&str, &str)]| {
                 let mut attributes = Attributes::new();
@@ -1410,7 +1458,11 @@ fn native_model_cross_file_references_cli_roundtrip_and_explicit_clears() {
                 }
                 attributes
             };
-            let mut dom = WeakDom::new(InstanceBuilder::new("Folder").with_name("Links"));
+            let mut dom = WeakDom::new(
+                InstanceBuilder::new("Folder")
+                    .with_name("Links")
+                    .with_property("Attributes", Attributes::new()),
+            );
             let target = dom.insert(
                 dom.root_ref(),
                 InstanceBuilder::new("Folder")
@@ -1439,7 +1491,9 @@ fn native_model_cross_file_references_cli_roundtrip_and_explicit_clears() {
             );
             let container = dom.insert(
                 dom.root_ref(),
-                InstanceBuilder::new("Folder").with_name("Container"),
+                InstanceBuilder::new("Folder")
+                    .with_name("Container")
+                    .with_property("Attributes", Attributes::new()),
             );
             dom.insert(
                 container,

@@ -4,5 +4,15 @@ expression: src/model.model.json
 ---
 {
     "$schema": "rojo/model.json",
-    "className": "BoolValue"
+    "className": "BoolValue",
+    "properties": {
+        "Capabilities": {
+            "SecurityCapabilities": 0
+        },
+        "Sandboxed": false,
+        "SourceAssetId": -1,
+        "Tags": [],
+        "Value": false
+    },
+    "attributes": {}
 }

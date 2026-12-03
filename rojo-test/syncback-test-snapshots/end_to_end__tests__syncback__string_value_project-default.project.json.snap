@@ -17,6 +17,15 @@ expression: default.project.json
                 "imgettingverytiredofwritingthesetests": "person299 was ahead of his time"
             },
             "$path": "string_value.txt"
-        }
+        },
+        "$properties": {
+            "Capabilities": {
+                "SecurityCapabilities": 0
+            },
+            "Sandboxed": false,
+            "SourceAssetId": -1,
+            "Tags": []
+        },
+        "$attributes": {}
     }
 }

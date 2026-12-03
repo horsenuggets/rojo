@@ -8,6 +8,14 @@ expression: container.model.json
         {
             "name": "value_1",
             "className": "ObjectValue",
+            "properties": {
+                "Capabilities": {
+                    "SecurityCapabilities": 0
+                },
+                "Sandboxed": false,
+                "SourceAssetId": -1,
+                "Tags": []
+            },
             "attributes": {
                 "Rojo_Id": "value_1",
                 "Rojo_Target_Bologna": "if Bologna ever exists as a property of ObjectValue I quit",
@@ -17,10 +25,27 @@ expression: container.model.json
         {
             "name": "value_2",
             "className": "ObjectValue",
+            "properties": {
+                "Capabilities": {
+                    "SecurityCapabilities": 0
+                },
+                "Sandboxed": false,
+                "SourceAssetId": -1,
+                "Tags": []
+            },
             "attributes": {
                 "Rojo_Id": "72bc28150ada2e6206442ee300004084",
                 "Rojo_Target_Value": "72bc28150ada2e6206442ee300004084"
             }
         }
-    ]
+    ],
+    "properties": {
+        "Capabilities": {
+            "SecurityCapabilities": 0
+        },
+        "Sandboxed": false,
+        "SourceAssetId": -1,
+        "Tags": []
+    },
+    "attributes": {}
 }

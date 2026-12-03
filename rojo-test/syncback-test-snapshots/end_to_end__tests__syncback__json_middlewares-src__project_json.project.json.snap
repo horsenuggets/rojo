@@ -7,11 +7,18 @@ expression: src/project_json.project.json
     "tree": {
         "$className": "Color3Value",
         "$properties": {
+            "Capabilities": {
+                "SecurityCapabilities": 0
+            },
+            "Sandboxed": false,
+            "SourceAssetId": -1,
+            "Tags": [],
             "Value": [
                 1337,
                 -1337,
                 1337
             ]
-        }
+        },
+        "$attributes": {}
     }
 }

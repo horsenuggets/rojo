@@ -15,7 +15,8 @@ use memofs::Vfs;
 use termcolor::{Buffer, BufferWriter, ColorChoice, WriteColor};
 
 use crate::{
-    serve_session::{ServeSession, SyncDirection},
+    serve_session::{ForwardSyncPolicy, ServeSession, SyncDirection},
+    syncback::from_studio::ExcludedStudioChild,
     web::LiveServer,
 };
 
@@ -57,6 +58,17 @@ pub struct ServeCommand {
     #[clap(long, value_enum)]
     pub sync_direction: Option<SyncDirection>,
 
+    /// Preserve every exact direct SERVICE/CHILD in Studio without inspecting its
+    /// descendants. Repeat for several children. Requires --sync-direction fs-to-studio
+    /// and always requires explicit initial confirmation.
+    #[clap(long, value_name = "SERVICE/CHILD")]
+    pub exclude_studio_child: Vec<ExcludedStudioChild>,
+
+    /// Require explicit initial confirmation regardless of plugin preferences.
+    /// Requires --sync-direction fs-to-studio.
+    #[clap(long)]
+    pub require_initial_confirmation: bool,
+
     /// Stop the server when standard input closes or encounters a read error.
     #[clap(long)]
     pub shutdown_on_stdin_eof: bool,
@@ -84,10 +96,17 @@ impl ServeCommand {
 
         let vfs = Vfs::new_default()?;
 
-        let session = Arc::new(ServeSession::new_with_sync_direction(
+        let require_initial_confirmation =
+            self.require_initial_confirmation || !self.exclude_studio_child.is_empty();
+        let policy = require_initial_confirmation.then_some(ForwardSyncPolicy {
+            excluded_children: self.exclude_studio_child,
+            require_initial_confirmation,
+        });
+        let session = Arc::new(ServeSession::new_with_forward_sync_policy(
             vfs,
             project_path,
             self.sync_direction,
+            policy,
         )?);
 
         let (ip, port) = resolve_bind_address(&session, self.address, self.port)?;
@@ -368,6 +387,40 @@ mod tests {
             "bidirectional"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn forward_child_exclusions_use_the_exact_capture_boundary_syntax() {
+        let command = ServeCommand::try_parse_from([
+            "serve",
+            "--sync-direction",
+            "fs-to-studio",
+            "--exclude-studio-child",
+            "ServerStorage/PrivateSettings",
+            "--exclude-studio-child",
+            "ServerStorage/PrivateCache",
+            "--require-initial-confirmation",
+        ])
+        .unwrap();
+        assert_eq!(command.exclude_studio_child.len(), 2);
+        assert!(command.require_initial_confirmation);
+        assert_eq!(command.exclude_studio_child[0].service(), "ServerStorage");
+        assert_eq!(command.exclude_studio_child[0].child(), "PrivateSettings");
+        for invalid in [
+            "",
+            "ServerStorage",
+            "ServerStorage//PrivateSettings",
+            "ServerStorage/../PrivateSettings",
+            "ServerStorage/PrivateSettings/Nested",
+            "ServerStorage\\PrivateSettings",
+        ] {
+            assert!(
+                ServeCommand::try_parse_from(["serve", "--exclude-studio-child", invalid]).is_err()
+            );
+        }
+        let ordinary = ServeCommand::try_parse_from(["serve"]).unwrap();
+        assert!(ordinary.exclude_studio_child.is_empty());
+        assert!(!ordinary.require_initial_confirmation);
     }
 
     #[test]

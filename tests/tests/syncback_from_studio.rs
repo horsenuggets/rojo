@@ -397,10 +397,17 @@ fn check_excluded_capture(model: bool, ordered_exclusions: bool) {
         ("Removed.luau", "return 'old fixture'"),
     ] {
         fs_err::write(project.join("storage").join(name), contents).unwrap();
+        fs_err::write(
+            project
+                .join("storage")
+                .join(std::path::Path::new(name).with_extension("meta.json")),
+            br#"{"attributes":{}}"#,
+        )
+        .unwrap();
     }
     fs_err::write(
         project.join("storage/LocalConfig.__2.meta.json"),
-        br#"{"name":"LocalConfig"}"#,
+        br#"{"name":"LocalConfig","attributes":{}}"#,
     )
     .unwrap();
     if ordered_exclusions {
@@ -421,6 +428,7 @@ fn check_excluded_capture(model: bool, ordered_exclusions: bool) {
             InstanceBuilder::new("Folder").with_child(
                 InstanceBuilder::new("ModuleScript")
                     .with_name("LocalConfig")
+                    .with_property("Attributes", rbx_dom_weak::types::Attributes::new())
                     .with_property("Source", "return 'excluded model fixture'"),
             ),
         );
@@ -522,12 +530,14 @@ fn check_excluded_capture(model: bool, ordered_exclusions: bool) {
             dom.root_ref(),
             InstanceBuilder::new("ModuleScript")
                 .with_name("Kept")
+                .with_property("Attributes", rbx_dom_weak::types::Attributes::new())
                 .with_property("Source", "return 'ordinary storage fixture'"),
         );
         let backup = dom.insert(
             dom.root_ref(),
             InstanceBuilder::new("ModuleScript")
                 .with_name("LocalConfigBackup")
+                .with_property("Attributes", rbx_dom_weak::types::Attributes::new())
                 .with_property("Source", "return 'backup fixture'"),
         );
         let pointer = dom.insert(

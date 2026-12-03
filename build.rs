@@ -72,7 +72,6 @@ fn main() -> Result<(), anyhow::Error> {
             "http" => snapshot_from_fs_path(&plugin_dir.join("http"))?,
             "log" => snapshot_from_fs_path(&plugin_dir.join("log"))?,
             "msgpack.lua" => snapshot_from_fs_path(&plugin_dir.join("msgpack.lua"))?,
-            "rbx_dom_lua" => snapshot_from_fs_path(&plugin_dir.join("rbx_dom_lua"))?,
             "roact-binding.lua" => snapshot_from_fs_path(&plugin_dir.join("roact-binding.lua"))?,
             "roact-component.lua" => snapshot_from_fs_path(&plugin_dir.join("roact-component.lua"))?,
             "roact-reconciler.lua" => snapshot_from_fs_path(&plugin_dir.join("roact-reconciler.lua"))?,
@@ -81,6 +80,13 @@ fn main() -> Result<(), anyhow::Error> {
             "Packages" => snapshot_from_fs_path(&plugin_dir.join("Packages"))?,
             "Version.txt" => snapshot_from_fs_path(&plugin_dir.join("Version.txt"))?,
             "UploadDetails.json" => snapshot_from_fs_path(&plugin_dir.join("UploadDetails.json"))?,
+        }),
+        "submodules" => VfsSnapshot::dir(hashmap! {
+            "rbx-dom" => VfsSnapshot::dir(hashmap! {
+                "rbx_dom_lua" => VfsSnapshot::dir(hashmap! {
+                    "src" => snapshot_from_fs_path(&root_dir.join("submodules/rbx-dom/rbx_dom_lua/src"))?,
+                }),
+            }),
         }),
     });
 

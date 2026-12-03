@@ -31,6 +31,19 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Added exact direct-child preservation boundaries for explicit filesystem-to-Studio
+  sessions, with mandatory initial confirmation and protocol negotiation that rejects
+  incompatible clients. Protected sessions refuse overlapping filesystem content and
+  attached exports instead of treating capture exclusions as forward-sync protection.
+  A rejected intermediate filesystem revision invalidates its session even after repair,
+  preventing lagging subscribers from receiving its queued transitions.
+* Preserved authored native property values without inferring unavailable defaults,
+  including mixed particle-emitter schemas, explicit empty attribute maps, and marker-backed
+  external references. Unsupported property resets fail visibly rather than disappearing
+  from successful acknowledgements. The plugin and CLI use the same pinned maintained DOM
+  source, with per-access guards for custom properties and no instance reads when reporting
+  unsupported property access.
+
 ## `7.7.1-horse.2.22`
 
 * Preserved Studio redo after synced undo by avoiding empty history recordings for

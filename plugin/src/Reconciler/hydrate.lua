@@ -7,6 +7,7 @@ local Packages = script.Parent.Parent.Parent.Packages
 local Log = require(Packages.Log)
 
 local invariant = require(script.Parent.Parent.invariant)
+local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
 local countMatchingProperties = require(script.Parent.countMatchingProperties)
 local services = require(script.Parent.services)
 
@@ -19,7 +20,7 @@ local services = require(script.Parent.services)
 -- group regardless of how large the group is.
 local MAX_CANDIDATES_TO_SCORE = 32
 
-local function structuralProfiles(bucket, virtualInstances, step)
+local function structuralProfiles(bucket, virtualInstances, step, policy)
 	if bucket.structuralPrepared then
 		return bucket.structuralProfiles
 	end
@@ -105,6 +106,10 @@ local function structuralProfiles(bucket, virtualInstances, step)
 	local nativeProfiles = {}
 	for _, instance in bucket.instances do
 		step()
+		assert(
+			not ForwardSyncPolicy.excludesInstance(policy, instance),
+			"Structural scoring reached a protected Studio-only subtree."
+		)
 		local success, children = pcall(function()
 			return instance:GetChildren()
 		end)
@@ -114,6 +119,17 @@ local function structuralProfiles(bucket, virtualInstances, step)
 		local candidate = { counts = {}, total = 0, size = 0 }
 		for _, child in children do
 			step()
+			assert(
+				not ForwardSyncPolicy.excludesInstance(policy, instance),
+				"Structural scoring retained a parent moved into a protected subtree."
+			)
+			if ForwardSyncPolicy.excludesChild(policy, instance, child) then
+				continue
+			end
+			assert(
+				not ForwardSyncPolicy.excludesInstance(policy, child),
+				"Structural scoring entered a protected Studio-only subtree."
+			)
 			local accessible, name, className = pcall(function()
 				return child.Name, child.ClassName
 			end)
@@ -153,8 +169,17 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 	end
 
 	step()
+	assert(
+		not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, rootInstance),
+		"Hydration reached a protected Studio-only subtree."
+	)
 	instanceMap:insert(rootId, rootInstance)
 	stats.hydrated += 1
+	step()
+	assert(
+		not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, rootInstance),
+		"Hydration entered a protected Studio-only subtree."
+	)
 
 	local existingChildren = rootInstance:GetChildren()
 
@@ -169,6 +194,17 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 		-- Children that match nothing never reach the recursive call, so a
 		-- wide folder of them needs its own chances to yield.
 		step()
+		assert(
+			not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, rootInstance),
+			"Hydration retained a parent moved into a protected subtree."
+		)
+		if ForwardSyncPolicy.excludesChild(instanceMap.forwardSyncPolicy, rootInstance, childInstance) then
+			continue
+		end
+		assert(
+			not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, childInstance),
+			"Hydration encountered a child moved into a protected subtree."
+		)
 
 		-- We guard accessing Name and ClassName in order to avoid tripping over
 		-- children of DataModel that Rojo won't have permissions to access at all.
@@ -222,6 +258,10 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 
 	for _, childId in ipairs(virtualInstance.Children) do
 		step()
+		assert(
+			not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, rootInstance),
+			"Hydration retained a parent moved into a protected subtree."
+		)
 		local virtualChild = virtualInstances[childId]
 
 		local bucketsByClassName = buckets[virtualChild.Name]
@@ -306,6 +346,10 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 				local bestCandidates = {}
 				for _, childInstance in candidates do
 					step()
+					assert(
+						not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, childInstance),
+						"Property scoring reached a protected Studio-only subtree."
+					)
 					local score = countMatchingProperties(childInstance, virtualChild, instanceMap)
 					if score > bestScore then
 						bestScore = score
@@ -317,7 +361,7 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 				end
 				match = bestCandidates[1]
 				if #bestCandidates > 1 then
-					local profiles = structuralProfiles(bucket, virtualInstances, step)
+					local profiles = structuralProfiles(bucket, virtualInstances, step, instanceMap.forwardSyncPolicy)
 					if profiles then
 						for _, childInstance in bestCandidates do
 							step()
@@ -361,6 +405,7 @@ local function hydrate(instanceMap, virtualInstances, rootId, rootInstance, step
 		candidatesScored = 0,
 	}
 
+	ForwardSyncPolicy.validateVirtual(instanceMap.forwardSyncPolicy, virtualInstances, rootId, step)
 	hydrateInner(stats, instanceMap, virtualInstances, rootId, rootInstance, step or noStep)
 
 	Log.debug(

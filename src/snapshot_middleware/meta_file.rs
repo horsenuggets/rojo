@@ -91,16 +91,17 @@ pub fn serialize_values<'a>(
     values: impl IntoIterator<Item = (Ustr, &'a Variant)>,
 ) -> (
     IndexMap<Ustr, UnresolvedValue>,
-    IndexMap<String, UnresolvedValue>,
+    Option<IndexMap<String, UnresolvedValue>>,
 ) {
     let mut values: Vec<_> = values.into_iter().collect();
     values.sort_unstable_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
 
     let mut properties = IndexMap::new();
-    let mut attributes = IndexMap::new();
+    let mut attributes = None;
     for (name, value) in values {
         match value {
             Variant::Attributes(attrs) => {
+                let attributes = attributes.get_or_insert_with(IndexMap::new);
                 for (attr_name, attr_value) in attrs.iter() {
                     if attr_name.starts_with("RBX") {
                         continue;
@@ -131,10 +132,10 @@ pub fn serialize_values<'a>(
 /// supplies the instance's ID.
 pub(super) fn metadata_id(
     specified_id: Option<&RojoRef>,
-    attributes: &IndexMap<String, UnresolvedValue>,
+    attributes: Option<&IndexMap<String, UnresolvedValue>>,
 ) -> Option<String> {
     let id = specified_id?.to_string();
-    let carried = match attributes.get(REF_ID_ATTRIBUTE_NAME) {
+    let carried = match attributes.and_then(|attributes| attributes.get(REF_ID_ATTRIBUTE_NAME)) {
         Some(UnresolvedValue::FullyQualified(Variant::String(_)))
         | Some(UnresolvedValue::Ambiguous(AmbiguousValue::String(_))) => true,
         Some(UnresolvedValue::FullyQualified(Variant::BinaryString(value))) => {
@@ -197,7 +198,7 @@ impl ExistingMetadata {
         &self,
         class: &str,
         properties: &mut IndexMap<Ustr, UnresolvedValue>,
-        attributes: &mut IndexMap<String, UnresolvedValue>,
+        attributes: &mut Option<IndexMap<String, UnresolvedValue>>,
     ) {
         for (key, value) in properties.iter_mut() {
             if let Some(old) = self.values.properties.get(key) {
@@ -209,7 +210,10 @@ impl ExistingMetadata {
                 }
             }
         }
-        for (key, value) in attributes.iter_mut() {
+        for (key, value) in attributes
+            .iter_mut()
+            .flat_map(|attributes| attributes.iter_mut())
+        {
             if let Some(old) = self.values.attributes.get(key) {
                 if same_value(
                     old.clone().resolve_unambiguous(),
@@ -219,7 +223,7 @@ impl ExistingMetadata {
                 }
             }
         }
-        self.order.apply(properties, attributes);
+        self.order.apply(properties, attributes.as_mut());
     }
 }
 
@@ -275,7 +279,7 @@ impl ExistingKeyOrder {
     fn apply(
         &self,
         properties: &mut IndexMap<Ustr, UnresolvedValue>,
-        attributes: &mut IndexMap<String, UnresolvedValue>,
+        attributes: Option<&mut IndexMap<String, UnresolvedValue>>,
     ) {
         let position = |keys: &[String], key: &str| {
             keys.iter()
@@ -283,7 +287,9 @@ impl ExistingKeyOrder {
                 .unwrap_or(usize::MAX)
         };
         properties.sort_by_key(|key, _| position(&self.properties, key.as_str()));
-        attributes.sort_by_key(|key, _| position(&self.attributes, key.as_str()));
+        if let Some(attributes) = attributes {
+            attributes.sort_by_key(|key, _| position(&self.attributes, key.as_str()));
+        }
     }
 }
 
@@ -303,8 +309,12 @@ pub struct InlineInstance {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub properties: IndexMap<Ustr, UnresolvedValue>,
 
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
-    pub attributes: IndexMap<String, UnresolvedValue>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attributes: Option<IndexMap<String, UnresolvedValue>>,
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<InlineInstance>,
@@ -322,9 +332,9 @@ impl InlineInstance {
                 .with_context(|| format!("error applying meta file {}", path.display()))?;
             properties.insert(key, value);
         }
-        if !self.attributes.is_empty() {
+        if let Some(authored) = self.attributes {
             let mut attributes = Attributes::new();
-            for (key, unresolved) in self.attributes {
+            for (key, unresolved) in authored {
                 attributes.insert(key, unresolved.resolve_unambiguous()?);
             }
             properties.insert("Attributes".into(), attributes.into());
@@ -368,8 +378,12 @@ pub struct AdjacentMetadata {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub properties: IndexMap<Ustr, UnresolvedValue>,
 
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
-    pub attributes: IndexMap<String, UnresolvedValue>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attributes: Option<IndexMap<String, UnresolvedValue>>,
 
     #[serde(skip)]
     pub path: PathBuf,
@@ -477,7 +491,7 @@ impl AdjacentMetadata {
             snapshot
                 .old_metadata()
                 .and_then(|metadata| metadata.specified_id.as_ref()),
-            &attributes,
+            attributes.as_ref(),
         );
 
         Ok(Some(Self {
@@ -514,10 +528,10 @@ impl AdjacentMetadata {
             snapshot.properties.insert(key, value);
         }
 
-        if !self.attributes.is_empty() {
+        if let Some(authored) = self.attributes.take() {
             let mut attributes = Attributes::new();
 
-            for (key, unresolved) in std::mem::take(&mut self.attributes) {
+            for (key, unresolved) in authored {
                 let value = unresolved.resolve_unambiguous()?;
                 attributes.insert(key, value);
             }
@@ -570,7 +584,7 @@ impl AdjacentMetadata {
     /// - `name` is None
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.attributes.is_empty()
+        self.attributes.is_none()
             && self.properties.is_empty()
             && self.ignore_unknown_instances.is_none()
             && self.id.is_none()
@@ -591,7 +605,7 @@ impl AdjacentMetadata {
         path: &Path,
         name: Option<String>,
         metadata: Option<&InstanceMetadata>,
-        attributes: &IndexMap<String, UnresolvedValue>,
+        attributes: Option<&IndexMap<String, UnresolvedValue>>,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         let mut meta = match existing {
             Some(contents) => Self::from_slice(contents, path.to_path_buf())?,
@@ -601,7 +615,7 @@ impl AdjacentMetadata {
                 ignore_unknown_instances: None,
                 name: None,
                 properties: IndexMap::new(),
-                attributes: IndexMap::new(),
+                attributes: None,
                 path: path.to_path_buf(),
             },
         };
@@ -620,7 +634,7 @@ impl AdjacentMetadata {
         meta.id = metadata_id(specified_id.as_ref(), attributes);
         meta.name = name;
         meta.properties.clear();
-        meta.attributes.clear();
+        meta.attributes = None;
         if meta.is_empty() {
             return Ok(None);
         }
@@ -720,8 +734,12 @@ pub struct DirectoryMetadata {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub properties: IndexMap<Ustr, UnresolvedValue>,
 
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
-    pub attributes: IndexMap<String, UnresolvedValue>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attributes: Option<IndexMap<String, UnresolvedValue>>,
 
     /// Descendants written into this file instead of their own files. Without
     /// childOrder they follow children that come from files in the directory.
@@ -835,7 +853,7 @@ impl DirectoryMetadata {
             snapshot
                 .old_metadata()
                 .and_then(|metadata| metadata.specified_id.as_ref()),
-            &attributes,
+            attributes.as_ref(),
         );
 
         let child_order = if snapshot.is_scoped() {
@@ -1004,10 +1022,10 @@ impl DirectoryMetadata {
             snapshot.properties.insert(key, value);
         }
 
-        if !self.attributes.is_empty() {
+        if let Some(authored) = self.attributes.take() {
             let mut attributes = Attributes::new();
 
-            for (key, unresolved) in std::mem::take(&mut self.attributes) {
+            for (key, unresolved) in authored {
                 let value = unresolved.resolve_unambiguous()?;
                 attributes.insert(key, value);
             }
@@ -1048,7 +1066,7 @@ impl DirectoryMetadata {
     /// - There are no inline children or child-order selectors
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.attributes.is_empty()
+        self.attributes.is_none()
             && self.properties.is_empty()
             && self.children.is_empty()
             && self.child_order.is_empty()
@@ -1099,6 +1117,78 @@ mod test {
     use rbx_dom_weak::ustr;
 
     use super::*;
+
+    #[test]
+    fn explicit_empty_attributes_survive_metadata_and_replace_inherited_values() {
+        let inherited =
+            Variant::Attributes([("Kept".into(), Variant::Bool(true))].into_iter().collect());
+        for (contents, explicit) in [(r#"{}"#, false), (r#"{"attributes":{}}"#, true)] {
+            let expected = if explicit {
+                Variant::Attributes(Attributes::new())
+            } else {
+                inherited.clone()
+            };
+            let mut adjacent =
+                AdjacentMetadata::from_slice(contents.as_bytes(), "/item.meta.json".into())
+                    .unwrap();
+            let mut directory =
+                DirectoryMetadata::from_slice(contents.as_bytes(), "/init.meta.json".into())
+                    .unwrap();
+            assert_eq!(adjacent.is_empty(), !explicit);
+            assert_eq!(directory.is_empty(), !explicit);
+            assert_eq!(
+                serde_json::to_value(&adjacent)
+                    .unwrap()
+                    .get("attributes")
+                    .is_some(),
+                explicit
+            );
+            assert_eq!(
+                serde_json::to_value(&directory)
+                    .unwrap()
+                    .get("attributes")
+                    .is_some(),
+                explicit
+            );
+            let mut first = InstanceSnapshot::new().property("Attributes", inherited.clone());
+            let mut second = first.clone();
+            adjacent.apply_properties(&mut first).unwrap();
+            directory.apply_properties(&mut second).unwrap();
+            assert_eq!(first.properties[&ustr("Attributes")], expected);
+            assert_eq!(second.properties[&ustr("Attributes")], expected);
+
+            let mut inline =
+                serde_json::json!({"className":"Folder","properties":{"Attributes":inherited}});
+            if explicit {
+                inline["attributes"] = serde_json::json!({});
+            }
+            let inline: InlineInstance = serde_json::from_value(inline).unwrap();
+            assert_eq!(
+                inline
+                    .into_snapshot(Path::new("/init.meta.json"))
+                    .unwrap()
+                    .properties[&ustr("Attributes")],
+                expected
+            );
+        }
+        for invalid in [r#"{"attributes":null}"#, r#"{"attributes":[]}"#] {
+            assert!(
+                AdjacentMetadata::from_slice(invalid.as_bytes(), "/item.meta.json".into()).is_err()
+            );
+            assert!(
+                DirectoryMetadata::from_slice(invalid.as_bytes(), "/init.meta.json".into())
+                    .is_err()
+            );
+            let mut inline: serde_json::Value = serde_json::from_str(invalid).unwrap();
+            inline["className"] = "Folder".into();
+            assert!(serde_json::from_value::<InlineInstance>(inline).is_err());
+        }
+        let empty = Variant::Attributes(Attributes::new());
+        let (_, absent) = serialize_values("Folder", []);
+        let (_, authored) = serialize_values("Folder", [(ustr("Attributes"), &empty)]);
+        assert!(absent.is_none());
+        assert!(authored.unwrap().is_empty());
+    }
 
     #[test]
     fn child_order_rejects_invalid_source_selectors() {
@@ -1796,7 +1886,7 @@ mod test {
                 path,
                 name.map(str::to_owned),
                 None,
-                &IndexMap::new(),
+                None,
             )
             .unwrap()
             .map(|contents| String::from_utf8(contents).unwrap())
@@ -1874,7 +1964,7 @@ mod test {
             ))),
         ];
         for attributes in &carried {
-            assert_eq!(metadata_id(Some(&id), attributes), None);
+            assert_eq!(metadata_id(Some(&id), Some(attributes)), None);
         }
 
         // Otherwise the ID has nowhere else to go, so it's kept.
@@ -1886,10 +1976,13 @@ mod test {
             ))),
         ];
         for attributes in &elsewhere {
-            assert_eq!(metadata_id(Some(&id), attributes).as_deref(), Some("abc"));
+            assert_eq!(
+                metadata_id(Some(&id), Some(attributes)).as_deref(),
+                Some("abc")
+            );
         }
 
-        assert_eq!(metadata_id(None, &carried[0]), None);
+        assert_eq!(metadata_id(None, Some(&carried[0])), None);
     }
 
     #[test]
@@ -1965,7 +2058,7 @@ mod test {
             })
             .collect();
 
-        order.apply(&mut properties, &mut attributes);
+        order.apply(&mut properties, Some(&mut attributes));
 
         let property_keys: Vec<_> = properties.keys().map(|key| key.as_str()).collect();
         let attribute_keys: Vec<_> = attributes.keys().map(String::as_str).collect();
@@ -2013,6 +2106,7 @@ mod test {
         assert_eq!(orderings.len(), 120, "every ordering of five values");
         for ordering in orderings {
             let (properties, attributes) = serialize_values("Part", ordering);
+            let attributes = attributes.unwrap();
             let property_keys: Vec<_> = properties.keys().map(|key| key.as_str()).collect();
             let attribute_keys: Vec<_> = attributes.keys().map(String::as_str).collect();
             assert_eq!(
@@ -2041,7 +2135,7 @@ mod test {
                 "Part",
                 ordering.into_iter().map(|name| (ustr(name), &value)),
             );
-            order.apply(&mut properties, &mut attributes);
+            order.apply(&mut properties, attributes.as_mut());
             let property_keys: Vec<_> = properties.keys().map(|key| key.as_str()).collect();
             assert_eq!(property_keys, ["Locked", "Anchored", "Color", "Size"]);
         }
@@ -2056,7 +2150,7 @@ mod test {
             ignore_unknown_instances: None,
             name: None,
             properties: IndexMap::new(),
-            attributes: IndexMap::new(),
+            attributes: None,
             children: Vec::new(),
             child_order: Vec::new(),
             path: PathBuf::new(),

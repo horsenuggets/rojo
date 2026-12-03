@@ -6,6 +6,7 @@ expression: model
   <Item class="Folder" referent="0">
     <Properties>
       <string name="Name">Folder</string>
+      <BinaryString name="AttributesSerialize"></BinaryString>
     </Properties>
     <Item class="ObjectValue" referent="1">
       <Properties>

@@ -1395,6 +1395,39 @@ return function()
 		end
 	end)
 
+	it("requires protocol fifteen and validates protected policy before installing a session", function()
+		for _, encoding in { "json", "msgpack" } do
+			local info = {
+				sessionId = "protected-session",
+				serverVersion = "7.7.1",
+				protocolVersion = 15,
+				projectName = "Protected",
+				rootInstanceId = "root",
+				syncDirection = "fs-to-studio",
+				supportedSyncDirections = { "fs-to-studio", "studio-to-fs", "bidirectional" },
+				forwardSyncPolicy = {
+					excludedChildren = { { service = "ServerStorage", child = "Private" } },
+					requireInitialConfirmation = true,
+				},
+			}
+			local function connect()
+				return connectWithInfoBody(
+					if encoding == "json"
+						then game:GetService("HttpService"):JSONEncode(info)
+						else Http.msgpackEncode(info)
+				)
+			end
+			expect(connect()).to.equal(true)
+			info.protocolVersion = 13
+			expect(connect()).to.equal(false)
+			info.protocolVersion = 15
+			info.forwardSyncPolicy.excludedChildren[1].child = "Private/Child"
+			expect(connect()).to.equal(false)
+			info.forwardSyncPolicy = nil
+			expect(connect()).to.equal(false)
+		end
+	end)
+
 	it("keeps directional protocol mismatches unwritable without installing a session", function()
 		withStartupHttp(function(control)
 			local context = ApiContext.new("http://localhost")

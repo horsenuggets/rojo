@@ -2,6 +2,7 @@
 	"Reifies" a virtual DOM, constructing a real DOM with the same shape.
 ]]
 
+local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
 local invariant = require(script.Parent.Parent.invariant)
 local PatchSet = require(script.Parent.Parent.PatchSet)
 local setProperty = require(script.Parent.setProperty)
@@ -10,122 +11,213 @@ local decodeValue = require(script.Parent.decodeValue)
 -- How the server encodes a reference that points at nothing.
 local NULL_REF = "00000000000000000000000000000000"
 
---[[
-	Add the given ID and all of its descendants in virtualInstances to the given
-	PatchSet, marked for addition.
-]]
-local function addAllToPatch(patchSet, virtualInstances, id)
-	local virtualInstance = virtualInstances[id]
-	patchSet.added[id] = virtualInstance
+local function noStep() end
 
-	for _, childId in ipairs(virtualInstance.Children) do
-		if virtualInstances[childId] ~= nil then
-			addAllToPatch(patchSet, virtualInstances, childId)
+local function addAllToPatch(patchSet, virtualInstances, id, step)
+	local pending = { id }
+	while #pending > 0 do
+		step()
+		local current = table.remove(pending)
+		local virtualInstance = virtualInstances[current]
+		patchSet.added[current] = virtualInstance
+		for _, childId in ipairs(virtualInstance.Children) do
+			step()
+			if virtualInstances[childId] ~= nil then
+				table.insert(pending, childId)
+			end
 		end
 	end
 end
 
-function reifyInstance(deferredRefs, instanceMap, virtualInstances, rootId, parentInstance)
-	-- Create an empty patch that will be populated with any parts of this reify
-	-- that could not happen, like instances that couldn't be created and
-	-- properties that could not be assigned.
-	local unappliedPatch = PatchSet.newEmpty()
+local function reifyInstanceInner(deferredRefs, instanceMap, virtualInstances, step, unappliedPatch, pending, created)
+	local cooperative = step ~= nil
+	step = step or noStep
+	local policy = instanceMap.forwardSyncPolicy
 
-	reifyInstanceInner(unappliedPatch, deferredRefs, instanceMap, virtualInstances, rootId, parentInstance)
+	-- Explicit frames keep a deep hierarchy off the Lua call stack. Cooperative
+	-- construction publishes each new empty parent before it starts its children,
+	-- rather than parenting a completed, potentially enormous detached subtree.
+	while #pending > 0 do
+		step()
+		local frame = pending[#pending]
+		local virtualInstance = virtualInstances[frame.id]
+		if virtualInstance == nil then
+			invariant("Cannot reify an instance not present in virtualInstances\nID: {}", frame.id)
+		end
+
+		if frame.instance == nil then
+			-- Validate the actual intermediate path, not a later move in the patch.
+			ForwardSyncPolicy.validatePublication(policy, frame.parent, virtualInstance.Name)
+			-- Protected construction owns only this immediate empty identity, never an
+			-- arbitrary unparented subtree that could have latent incoming private links.
+			local createSuccess, instance
+			if cooperative and policy ~= nil then
+				createSuccess, instance = ForwardSyncPolicy.createPublicInstance(
+					instanceMap,
+					virtualInstance.ClassName,
+					virtualInstance.Name,
+					frame.parent
+				)
+			else
+				createSuccess, instance = pcall(Instance.new, virtualInstance.ClassName)
+			end
+			if not createSuccess then
+				addAllToPatch(unappliedPatch, virtualInstances, frame.id, step)
+				table.remove(pending)
+				continue
+			end
+			frame.instance = instance
+			if not cooperative then
+				created[instance] = frame.id
+			end
+			if not cooperative or policy == nil then
+				instanceMap:__assignStructuralProperty(instance, "Name", virtualInstance.Name)
+			end
+			if policy ~= nil then
+				frame.sourceAccessGuard = function()
+					-- Detached noncooperative frames still belong to their intended public
+					-- ancestry. Retain that boundary until asynchronous Source work drains.
+					return (frame.parentAccessGuard == nil or frame.parentAccessGuard())
+						and not ForwardSyncPolicy.excludesInstance(policy, instance)
+						and pcall(ForwardSyncPolicy.validatePublication, policy, frame.parent, instance.Name)
+				end
+			end
+			if cooperative then
+				ForwardSyncPolicy.validatePublication(policy, frame.parent, instance.Name)
+				-- Protected instances are already published inside their owned boundary.
+				-- Do not yield before mapping or the next cancellation boundary.
+				if policy == nil then
+					instanceMap:__assignStructuralProperty(instance, "Parent", frame.parent)
+				end
+				ForwardSyncPolicy.validateInstance(policy, instance)
+				instanceMap:insert(frame.id, instance)
+				frame.published = true
+			end
+			frame.cursor = 1
+
+			local unappliedProperties = {}
+			for propertyName, virtualValue in pairs(virtualInstance.Properties) do
+				step()
+				ForwardSyncPolicy.validateInstance(policy, instance)
+				if next(virtualValue) == "Ref" then
+					table.insert(deferredRefs, {
+						id = frame.id,
+						instance = instance,
+						propertyName = propertyName,
+						virtualValue = virtualValue,
+					})
+					continue
+				end
+
+				local decodeSuccess, value = decodeValue(virtualValue, instanceMap)
+				if not decodeSuccess then
+					unappliedProperties[propertyName] = virtualValue
+					continue
+				end
+				step()
+				ForwardSyncPolicy.validateAssignment(policy, instance, propertyName, value)
+				if cooperative then
+					instanceMap:pauseInstance(instance)
+				end
+				if not setProperty(instance, propertyName, value, instanceMap, nil, frame.sourceAccessGuard) then
+					unappliedProperties[propertyName] = virtualValue
+				end
+			end
+			if next(unappliedProperties) ~= nil then
+				table.insert(unappliedPatch.updated, {
+					id = frame.id,
+					changedProperties = unappliedProperties,
+				})
+			end
+		end
+
+		local childId = virtualInstance.Children[frame.cursor]
+		if childId ~= nil then
+			frame.cursor += 1
+			-- An already-known child keeps its identity and receives a separate move.
+			if instanceMap.fromIds[childId] == nil then
+				table.insert(pending, {
+					id = childId,
+					parent = frame.instance,
+					parentAccessGuard = frame.sourceAccessGuard,
+				})
+			end
+		else
+			if not cooperative then
+				-- Property work (notably Source) can yield even without a budget callback.
+				ForwardSyncPolicy.validateInstance(policy, frame.instance)
+				ForwardSyncPolicy.validatePublication(policy, frame.parent, frame.instance.Name)
+				instanceMap:__assignStructuralProperty(frame.instance, "Parent", frame.parent)
+				ForwardSyncPolicy.validateInstance(policy, frame.instance)
+				instanceMap:insert(frame.id, frame.instance)
+			end
+			table.remove(pending)
+		end
+	end
 
 	return unappliedPatch
 end
 
---[[
-	Inner function that defines the core routine.
-]]
-function reifyInstanceInner(unappliedPatch, deferredRefs, instanceMap, virtualInstances, id, parentInstance)
-	local virtualInstance = virtualInstances[id]
-
-	if virtualInstance == nil then
-		invariant("Cannot reify an instance not present in virtualInstances\nID: {}", id)
-	end
-
-	-- Instance.new can fail if we're passing in something that can't be
-	-- created, like a service, something enabled with a feature flag, or
-	-- something that requires higher security than we have.
-	local createSuccess, instance = pcall(Instance.new, virtualInstance.ClassName)
-
-	if not createSuccess then
-		addAllToPatch(unappliedPatch, virtualInstances, id)
-		return
-	end
-
-	-- TODO: Can this fail? Previous versions of Rojo guarded against this, but
-	-- the reason why was uncertain.
-	instance.Name = virtualInstance.Name
-
-	-- Track all of the properties that we've failed to assign to this instance.
-	local unappliedProperties = {}
-
-	for propertyName, virtualValue in pairs(virtualInstance.Properties) do
-		-- Because refs may refer to instances that we haven't constructed yet,
-		-- we defer applying any ref properties until all instances are created.
-		if next(virtualValue) == "Ref" then
-			table.insert(deferredRefs, {
-				id = id,
-				instance = instance,
-				propertyName = propertyName,
-				virtualValue = virtualValue,
-			})
-			continue
+local function reifyInstance(deferredRefs, instanceMap, virtualInstances, rootId, parentInstance, step, unappliedPatch)
+	local pending = { { id = rootId, parent = parentInstance } }
+	local created = {}
+	local success, result = pcall(
+		reifyInstanceInner,
+		deferredRefs,
+		instanceMap,
+		virtualInstances,
+		step,
+		unappliedPatch or PatchSet.newEmpty(),
+		pending,
+		created
+	)
+	if not success then
+		-- Published cooperative additions remain applied. Only discard detached new
+		-- objects, including any already-mapped children of a noncooperative frame.
+		for _, frame in pending do
+			local instance = frame.instance
+			if instance ~= nil and not frame.published then
+				if not pcall(ForwardSyncPolicy.validateRemoval, instanceMap.forwardSyncPolicy, instance) then
+					continue
+				end
+				if instance.Parent ~= nil then
+					continue
+				end
+				local safe, refusal = pcall(ForwardSyncPolicy.physicalBoundary, instanceMap, instance, "Destroy", nil)
+				if not safe or refusal ~= nil then
+					continue
+				end
+				for child, id in created do
+					if (child == instance or child:IsDescendantOf(instance)) and instanceMap.fromIds[id] == child then
+						instanceMap:removeInstance(child)
+					end
+				end
+				-- Recheck after observer teardown; Destroy also performs native detachment.
+				local checked, blocked, check =
+					pcall(ForwardSyncPolicy.physicalBoundary, instanceMap, instance, "Destroy", nil)
+				if checked and blocked == nil then
+					check()
+					instance:Destroy()
+				end
+			end
 		end
-
-		local decodeSuccess, value = decodeValue(virtualValue, instanceMap)
-		if not decodeSuccess then
-			unappliedProperties[propertyName] = virtualValue
-			continue
-		end
-
-		local setPropertySuccess = setProperty(instance, propertyName, value)
-		if not setPropertySuccess then
-			unappliedProperties[propertyName] = virtualValue
-		end
+		error(result, 0)
 	end
-
-	-- If there were any properties that we failed to assign, push this into our
-	-- unapplied patch as an update that would need to be applied.
-	if next(unappliedProperties) ~= nil then
-		table.insert(unappliedPatch.updated, {
-			id = id,
-			changedProperties = unappliedProperties,
-		})
-	end
-
-	for _, childId in ipairs(virtualInstance.Children) do
-		-- A known child keeps its identity and receives a separate parent update.
-		if instanceMap.fromIds[childId] == nil then
-			reifyInstanceInner(unappliedPatch, deferredRefs, instanceMap, virtualInstances, childId, instance)
-		end
-	end
-
-	instance.Parent = parentInstance
-	instanceMap:insert(id, instance)
+	return result
 end
 
-function applyDeferredRefs(instanceMap, deferredRefs, unappliedPatch)
+local function applyDeferredRefs(instanceMap, deferredRefs, unappliedPatch, step, beforeAssignment)
+	local cooperative = step ~= nil
+	step = step or noStep
 	local function markFailed(id, propertyName, virtualValue)
-		-- If there is already an updated entry in the unapplied patch for this
-		-- ref, use the existing one. This could match other parts of the
-		-- instance that failed to be created, or even just other refs that
-		-- failed to apply.
-		--
-		-- This is important for instances like selectable GUI objects, which
-		-- have many similar referent properties.
 		for _, existingUpdate in ipairs(unappliedPatch.updated) do
+			step()
 			if existingUpdate.id == id then
 				existingUpdate.changedProperties[propertyName] = virtualValue
 				return
 			end
 		end
 
-		-- We didn't find an existing entry that matched, so push a new entry
-		-- into our unapplied patch.
 		table.insert(unappliedPatch.updated, {
 			id = id,
 			changedProperties = {
@@ -135,30 +227,53 @@ function applyDeferredRefs(instanceMap, deferredRefs, unappliedPatch)
 	end
 
 	for _, entry in deferredRefs do
+		step()
+		ForwardSyncPolicy.validateInstance(instanceMap.forwardSyncPolicy, entry.instance)
 		local _, refId = next(entry.virtualValue)
-
 		if refId == nil then
 			continue
 		end
-
-		-- A null reference clears the property rather than pointing at an
-		-- instance, so there's nothing to look up.
 		if refId == NULL_REF then
-			if not setProperty(entry.instance, entry.propertyName, nil) then
+			ForwardSyncPolicy.validateAssignment(instanceMap.forwardSyncPolicy, entry.instance, entry.propertyName, nil)
+			if cooperative then
+				instanceMap:pauseInstance(entry.instance)
+			end
+			local finish = if beforeAssignment ~= nil
+				then beforeAssignment(entry.instance, entry.propertyName, nil)
+				else nil
+			local success = setProperty(entry.instance, entry.propertyName, nil, instanceMap)
+			if finish ~= nil then
+				finish(success)
+			end
+			if not success then
 				markFailed(entry.id, entry.propertyName, entry.virtualValue)
 			end
 			continue
 		end
 
 		local targetInstance = instanceMap.fromIds[refId]
-
 		if targetInstance == nil then
 			markFailed(entry.id, entry.propertyName, entry.virtualValue)
 			continue
 		end
-
-		local setPropertySuccess = setProperty(entry.instance, entry.propertyName, targetInstance)
-		if not setPropertySuccess then
+		ForwardSyncPolicy.validateInstance(instanceMap.forwardSyncPolicy, targetInstance)
+		ForwardSyncPolicy.validateAssignment(
+			instanceMap.forwardSyncPolicy,
+			entry.instance,
+			entry.propertyName,
+			targetInstance
+		)
+		if cooperative then
+			instanceMap:pauseInstance(entry.instance)
+		end
+		local finish = if beforeAssignment ~= nil
+			then beforeAssignment(entry.instance, entry.propertyName, targetInstance)
+			else nil
+		local success = setProperty(entry.instance, entry.propertyName, targetInstance, instanceMap)
+		if finish ~= nil then
+			finish(success)
+		end
+		if not success then
 			markFailed(entry.id, entry.propertyName, entry.virtualValue)
 		end
 	end

@@ -4,6 +4,14 @@ expression: src/Target_2.model.json
 ---
 {
     "className": "Folder",
+    "properties": {
+        "Capabilities": {
+            "SecurityCapabilities": 0
+        },
+        "Sandboxed": false,
+        "SourceAssetId": -1,
+        "Tags": []
+    },
     "attributes": {
         "Rojo_Id": "0bd3e9e11879191708a2bc4a00000c20"
     }
