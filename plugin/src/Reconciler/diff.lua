@@ -196,6 +196,10 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 			-- Unknown children are only recorded here and never recursed into,
 			-- so a wide folder of them needs its own chances to yield.
 			step()
+			assert(
+				not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, instance),
+				"Diffing retained a parent moved into a protected subtree."
+			)
 			if ForwardSyncPolicy.excludesChild(instanceMap.forwardSyncPolicy, instance, childInstance) then
 				continue
 			end
@@ -238,6 +242,10 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 		-- Traverse the list of children in the virtual DOM. Any virtual
 		-- instance that has no corresponding real instance should be created.
 		for _, childId in ipairs(virtualInstance.Children) do
+			assert(
+				not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, instance),
+				"Diffing retained a parent moved into a protected subtree."
+			)
 			local childInstance = instanceMap.fromIds[childId]
 
 			if childInstance == nil then

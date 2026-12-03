@@ -2708,6 +2708,86 @@ return function()
 		assert(success, err)
 	end)
 
+	it("should ignore external script opening in protected sessions before reading settings or identities", function()
+		local Settings = require(script.Parent.Settings)
+		local originalGet = Settings.get
+		local accesses = 0
+		local function refuseAccess()
+			accesses += 1
+			error("Protected external opening must not inspect expired identities.")
+		end
+		local expired = setmetatable({}, {
+			__index = refuseAccess,
+			__newindex = refuseAccess,
+			__tostring = refuseAccess,
+		})
+		local session = sessionState({ __forwardSyncPolicy = {} }, ServeSession)
+		local success, problem = pcall(function()
+			Settings.get = refuseAccess
+			session:__onActiveScriptChanged(expired)
+			expect(accesses).to.equal(0)
+		end)
+		Settings.get = originalGet
+		assert(success, problem)
+	end)
+
+	it("should report protected unapplied work without reading expired identities regardless of fallback", function()
+		local PatchSet = require(script.Parent.PatchSet)
+		local Settings = require(script.Parent.Settings)
+		local originalGet = Settings.get
+		for _, fallback in { false, true } do
+			local accesses = 0
+			local expired = setmetatable({}, {
+				__index = function()
+					accesses += 1
+					error("Unapplied identities no longer permit reads.")
+				end,
+			})
+			local patch = PatchSet.newEmpty()
+			patch.updated = { { id = "EXPIRED", changedProperties = { Name = { String = "Unapplied" } } } }
+			local recorded
+			local session = sessionState({
+				__forwardSyncPolicy = {},
+				__syncDirection = "fs-to-studio",
+				__precommitCallbacks = {},
+				__instanceMap = { fromIds = { EXPIRED = expired }, fromInstances = {} },
+				__syncStep = function()
+					return function() end
+				end,
+				__checkForwardPreview = function() end,
+				__checkForwardPreviewFresh = function() end,
+				__clearForwardPreview = function() end,
+				__validateForwardPatch = function() end,
+				__keepUndoneDeletions = function() end,
+				__protectLocalProperties = function(_self, accepted)
+					return accepted
+				end,
+				__checkpointDisplacedSources = function() end,
+				__reconciler = {
+					applyPatch = function()
+						return patch
+					end,
+				},
+				__recordForwardApply = function(_self, status, _message, unapplied)
+					recorded = { status = status, unapplied = unapplied }
+				end,
+			}, ServeSession)
+			local success, problem = pcall(function()
+				Settings.get = function(self, name)
+					return if name == "enableSyncFallback" then fallback else originalGet(self, name)
+				end
+				local applied, failure = pcall(session.__applyPatchNow, session, patch)
+				expect(applied).to.equal(false)
+				expect(tostring(failure):find("not completely applied", 1, true) ~= nil).to.equal(true)
+				expect(accesses).to.equal(0)
+				expect(recorded.status).to.equal("Failed")
+				expect(recorded.unapplied).to.equal(patch)
+			end)
+			Settings.get = originalGet
+			assert(success, problem)
+		end
+	end)
+
 	it("should fail protected fallback without fetching current state or replacing mapped instances", function()
 		local PatchSet = require(script.Parent.PatchSet)
 		local Settings = require(script.Parent.Settings)

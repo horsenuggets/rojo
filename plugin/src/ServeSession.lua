@@ -2698,6 +2698,10 @@ function ServeSession:__applyGameAndPlaceId(serverInfo)
 end
 
 function ServeSession:__onActiveScriptChanged(activeScript)
+	-- Ordinary external opening temporarily reparents scripts across deferred steps.
+	if self.__forwardSyncPolicy ~= nil then
+		return
+	end
 	if not Settings:get("openScriptsExternally") then
 		Log.trace("Not opening script {} because feature not enabled.", activeScript)
 
@@ -3473,7 +3477,11 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 		)
 	end
 
-	if Settings:get("enableSyncFallback") and not PatchSet.isEmpty(unappliedPatch) then
+	if
+		self.__forwardSyncPolicy == nil
+		and Settings:get("enableSyncFallback")
+		and not PatchSet.isEmpty(unappliedPatch)
+	then
 		-- Some changes did not apply, let's try replacing them instead. Protected
 		-- instances are never replaced, so their updates stay unapplied.
 		local replaceableUpdates, protectedUpdates =
@@ -3520,10 +3528,6 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 	end
 
 	if not PatchSet.isEmpty(unappliedPatch) then
-		Log.debug(
-			"Could not apply all changes requested by the Rojo+ server:\n{}",
-			PatchSet.humanSummary(self.__instanceMap, unappliedPatch)
-		)
 		if self.__forwardSyncPolicy ~= nil then
 			if operations ~= nil then
 				operations.Unapplied = unappliedPatch
@@ -3535,6 +3539,10 @@ function ServeSession:__applyPatchBody(patch, publicationCursor, prepared, isCur
 				0
 			)
 		end
+		Log.debug(
+			"Could not apply all changes requested by the Rojo+ server:\n{}",
+			PatchSet.humanSummary(self.__instanceMap, unappliedPatch)
+		)
 	end
 
 	-- A metadata-only context refresh may change authored/emitted transforms without

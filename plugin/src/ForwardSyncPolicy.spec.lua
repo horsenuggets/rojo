@@ -241,6 +241,202 @@ return function()
 		expect(patch.removed[1]).to.equal(archive)
 	end)
 
+	it("authorizes a retained child's actual ancestry before destination name classification", function()
+		const root, storage, retained, private, _, map, _, privateReads = fixture()
+		const policy = map.forwardSyncPolicy
+		Policy.excludesChild(policy, storage, private)
+		local payloadReads = 0
+		retained.Name = nil
+		setmetatable(retained, {
+			__index = function(_, key)
+				if key == "Name" then
+					payloadReads += 1
+					return "OldArchive"
+				end
+				return nil
+			end,
+		})
+		retained.Parent = private
+		const completed = pcall(Policy.excludesChild, policy, storage, retained)
+		expect(completed).to.equal(false)
+		expect(payloadReads).to.equal(0)
+		expect(Policy.excludesChild(policy, private, retained)).to.equal(true)
+		expect(privateReads()).to.equal(0)
+
+		const prospective = { Name = "Allowed", Parent = root }
+		Policy.validateAssignment(policy, prospective, "Parent", storage, function() end)
+		expect(prospective.Parent).to.equal(root)
+		expect(Policy.excludesChild(policy, storage, prospective)).to.equal(false)
+		local checked = false
+		expect(function()
+			Policy.excludesChild(policy, storage, prospective, function()
+				checked = true
+				error("The original access check refused classification.")
+			end)
+		end).to.throw()
+		expect(checked).to.equal(true)
+	end)
+
+	it("registers sticky protection only for an observed excluded parent-child relationship", function()
+		const root, storage, _, _, _, map = fixture()
+		const policy = map.forwardSyncPolicy
+		const public = { Name = "Private", Parent = root }
+		expect(function()
+			Policy.validateAssignment(policy, public, "Parent", storage)
+		end).to.throw()
+		expect(public.Parent).to.equal(root)
+		expect(Policy.excludesInstance(policy, public)).to.equal(false)
+		expect(Policy.excludesChild(policy, storage, public)).to.equal(true)
+		expect(Policy.excludesInstance(policy, public)).to.equal(false)
+		public.Name = "Allowed"
+		Policy.validateAssignment(policy, public, "Parent", storage)
+		expect(Policy.excludesInstance(policy, public)).to.equal(false)
+		public.Name = "Private"
+		public.Parent = storage
+		expect(Policy.excludesChild(policy, storage, public)).to.equal(true)
+		public.Parent = root
+		public.Name = "Allowed"
+		expect(Policy.excludesInstance(policy, public)).to.equal(true)
+	end)
+
+	it("reauthorizes retained live service candidates after cooperative steps", function()
+		const root, storage, retained, private, _, map, virtual, privateReads = fixture()
+		const policy = map.forwardSyncPolicy
+		Policy.excludesChild(policy, storage, private)
+		local armed, moved = false, false
+		local payloadReads = 0
+		retained.Parent = root
+		retained.Name = nil
+		retained.ClassName = nil
+		setmetatable(retained, {
+			__index = function(_, key)
+				if key == "Name" or key == "ClassName" then
+					if moved then
+						payloadReads += 1
+					end
+					return if key == "Name" then "OldArchive" else "Folder"
+				end
+				return nil
+			end,
+		})
+		root.GetChildren = function()
+			armed = true
+			return { retained, storage }
+		end
+		const completed = pcall(Policy.validateVirtual, policy, virtual, "ROOT", function()
+			if armed and not moved then
+				retained.Parent = private
+				moved = true
+			end
+		end)
+		expect(moved).to.equal(true)
+		expect(completed).to.equal(false)
+		expect(payloadReads).to.equal(0)
+		expect(privateReads()).to.equal(0)
+	end)
+
+	for _, boundary in
+		{
+			{ Walk = "hydrate", Children = true },
+			{ Walk = "hydrate", Children = false },
+			{ Walk = "diff", Children = true },
+			{ Walk = "diff", Children = false },
+			{ Walk = "ancestry", Children = false },
+		}
+	do
+		it(`reauthorizes retained parents during {boundary.Walk} with live children {boundary.Children}`, function()
+			const root, storage, retained, private, _, map, virtual, privateReads = fixture()
+			const policy = map.forwardSyncPolicy
+			Policy.excludesChild(policy, storage, private)
+			local armed, moved = false, false
+			local payloadReads, staleParentChecks = 0, 0
+			retained.Name = nil
+			retained.ClassName = nil
+			setmetatable(retained, {
+				__index = function(_, key)
+					if key == "Name" or key == "ClassName" then
+						if moved then
+							payloadReads += 1
+							error("A retained protected parent must not expose its payload.")
+						end
+						return if key == "Name" then "OldArchive" else "Folder"
+					end
+					return nil
+				end,
+			})
+			const child = { Name = "Other", ClassName = "Folder", Parent = retained, Archivable = true }
+			retained.GetChildren = function()
+				if moved then
+					payloadReads += 1
+					error("A retained protected parent must not expose its children.")
+				end
+				armed = true
+				return if boundary.Children then { child } else {}
+			end
+			virtual.STORAGE.Children = { "PUBLIC" }
+			virtual.PUBLIC = {
+				Name = "OldArchive",
+				ClassName = "Folder",
+				Parent = "STORAGE",
+				Children = { "FIRST", "SECOND" },
+				Properties = {},
+			}
+			for _, id in { "FIRST", "SECOND" } do
+				virtual[id] = { Name = id, ClassName = "Folder", Parent = "PUBLIC", Children = {}, Properties = {} }
+			end
+			const function step()
+				if armed and not moved then
+					retained.Parent = private
+					moved = true
+				end
+			end
+			const originalExcludesChild = Policy.excludesChild
+			Policy.excludesChild = function(currentPolicy, parent, candidate)
+				if parent == retained and moved then
+					staleParentChecks += 1
+				end
+				return originalExcludesChild(currentPolicy, parent, candidate)
+			end
+			const success, problem = pcall(function()
+				const completed = pcall(function()
+					if boundary.Walk == "hydrate" then
+						hydrate(map, virtual, "ROOT", root, step)
+					else
+						map:insert("ROOT", root)
+						map:insert("STORAGE", storage)
+						map:insert("PUBLIC", retained)
+						if boundary.Walk == "diff" then
+							diff(map, virtual, "ROOT", step)
+						else
+							const added = setmetatable({ Name = "Incoming" }, {
+								__index = function(_, key)
+									if key == "Parent" then
+										armed = true
+										return "PUBLIC"
+									end
+									return nil
+								end,
+							})
+							Policy.validatePatch(
+								policy,
+								{ added = { ADDED = added }, updated = {}, removed = {} },
+								map,
+								step
+							)
+						end
+					end
+				end)
+				expect(moved).to.equal(true)
+				expect(completed).to.equal(false)
+				expect(payloadReads).to.equal(0)
+				expect(staleParentChecks).to.equal(0)
+				expect(privateReads()).to.equal(0)
+			end)
+			Policy.excludesChild = originalExcludesChild
+			assert(success, problem)
+		end)
+	end
+
 	it("rejects a conflicting virtual child before touching the real tree", function()
 		const root, _, _, _, _, map, virtual = fixture()
 		virtual.STORAGE.Children = { "PRIVATE" }

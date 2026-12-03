@@ -119,6 +119,10 @@ local function structuralProfiles(bucket, virtualInstances, step, policy)
 		local candidate = { counts = {}, total = 0, size = 0 }
 		for _, child in children do
 			step()
+			assert(
+				not ForwardSyncPolicy.excludesInstance(policy, instance),
+				"Structural scoring retained a parent moved into a protected subtree."
+			)
 			if ForwardSyncPolicy.excludesChild(policy, instance, child) then
 				continue
 			end
@@ -190,6 +194,10 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 		-- Children that match nothing never reach the recursive call, so a
 		-- wide folder of them needs its own chances to yield.
 		step()
+		assert(
+			not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, rootInstance),
+			"Hydration retained a parent moved into a protected subtree."
+		)
 		if ForwardSyncPolicy.excludesChild(instanceMap.forwardSyncPolicy, rootInstance, childInstance) then
 			continue
 		end
@@ -250,6 +258,10 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 
 	for _, childId in ipairs(virtualInstance.Children) do
 		step()
+		assert(
+			not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, rootInstance),
+			"Hydration retained a parent moved into a protected subtree."
+		)
 		local virtualChild = virtualInstances[childId]
 
 		local bucketsByClassName = buckets[virtualChild.Name]

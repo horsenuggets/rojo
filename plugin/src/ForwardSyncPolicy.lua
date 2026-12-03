@@ -337,19 +337,32 @@ function ForwardSyncPolicy.new(info, root)
 	return { Raw = raw, Root = root, Services = services, ExcludedRoots = {} }
 end
 
-function ForwardSyncPolicy.excludesChild(policy, parent, child)
+function ForwardSyncPolicy.excludesChild(policy, parent, child, check)
 	if policy == nil then
 		return false
 	end
-	if policy.ExcludedRoots[child] then
+	if check ~= nil then
+		check()
+	end
+	if policy.ExcludedRoots[child] or policy.ExcludedRoots[parent] then
 		return true
+	end
+	-- The supplied parent may be a destination or a stale enumeration. Only
+	-- matching current pairs are safe to classify without another ancestry check.
+	if child.Parent ~= parent then
+		assert(
+			not ForwardSyncPolicy.excludesInstance(policy, child, check),
+			"A retained Studio child entered a protected subtree before classification."
+		)
 	end
 	if parent.Parent ~= policy.Root then
 		return false
 	end
 	const children = policy.Services[parent.Name]
 	if children ~= nil and children[child.Name] == true then
-		policy.ExcludedRoots[child] = true
+		if child.Parent == parent then
+			policy.ExcludedRoots[child] = true
+		end
 		return true
 	end
 	return false
@@ -378,7 +391,7 @@ function ForwardSyncPolicy.excludesInstance(policy, instance, check)
 			return true
 		end
 		const parent = current.Parent
-		if parent ~= nil and ForwardSyncPolicy.excludesChild(policy, parent, current) then
+		if parent ~= nil and ForwardSyncPolicy.excludesChild(policy, parent, current, check) then
 			return true
 		end
 		current = parent
@@ -431,7 +444,7 @@ function ForwardSyncPolicy.validateAssignment(policy, instance, propertyName, va
 			"A structural assignment would enter a protected Studio-only subtree."
 		)
 		assert(
-			not ForwardSyncPolicy.excludesChild(policy, value, instance),
+			not ForwardSyncPolicy.excludesChild(policy, value, instance, check),
 			"A structural assignment would create a protected Studio-only child."
 		)
 	elseif propertyName == "Name" and instance.Parent ~= nil and instance.Parent.Parent == policy.Root then
@@ -702,6 +715,10 @@ function ForwardSyncPolicy.validateVirtual(policy, instances, rootId, step)
 		local existing = 0
 		for _, service in policy.Root:GetChildren() do
 			step()
+			assert(
+				not ForwardSyncPolicy.excludesInstance(policy, service),
+				"A retained Studio service candidate entered a protected subtree."
+			)
 			if service.Name == serviceName then
 				existing += 1
 				assert(
@@ -801,6 +818,10 @@ function ForwardSyncPolicy.validatePatch(policy, patch, instanceMap, step)
 		end
 		const instance = instanceMap.fromIds[id]
 		assert(instance ~= nil, "A protected forward-sync patch has an unknown ancestor.")
+		assert(
+			not ForwardSyncPolicy.excludesInstance(policy, instance),
+			"A patch ancestor moved into a protected Studio-only subtree."
+		)
 		const update = updates[id]
 		return if update and update.changedName ~= nil then update.changedName else instance.Name,
 			if update and update.changedParent ~= nil
