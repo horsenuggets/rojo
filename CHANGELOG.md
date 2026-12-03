@@ -45,6 +45,13 @@ Making a new release? Simply add the new header with the version and date undern
   from successful acknowledgements. The plugin and CLI use the same pinned maintained DOM
   source, with per-access guards for custom properties and no instance reads when reporting
   unsupported property access.
+* Refused hierarchy changes during cooperative removal cleanup, normalized repeated
+  protected child exclusions, and skipped obsolete updates after deletion without hiding
+  unsupported resets on surviving instances.
+* Removed Folder and ObjectValue transport carriers from native fallback serialization.
+  ID-keyed buffers preserve authored columns, required parents, and restored references;
+  genuinely incomplete columns still refuse. Updated ordinary, directional, and protected
+  protocols to reject peers using the previous serialization response.
 
 ## `7.7.1-horse.2.22`
 

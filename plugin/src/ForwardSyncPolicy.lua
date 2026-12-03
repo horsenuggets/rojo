@@ -13,7 +13,7 @@ const ReflectionDatabase = require(Packages.RbxDom.database)
 const ScriptEditorService = game:GetService("ScriptEditorService")
 
 const ForwardSyncPolicy = {}
-const PROTOCOL_VERSION = 15
+const PROTOCOL_VERSION = 18
 const MAX_PHYSICAL_MEMBERS = 256
 const MAX_PHYSICAL_CHECKS = 4096
 const PHYSICAL_BUDGET = 0.1

@@ -61,7 +61,7 @@ return function()
 			source.Source = "return 1"
 			source.Parent = removed
 			instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-				protocolVersion = 15,
+				protocolVersion = 18,
 				syncDirection = "fs-to-studio",
 				forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 			}, root)
@@ -118,7 +118,7 @@ return function()
 				previous.Source = "return 1"
 				previous.Parent = root
 				instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-					protocolVersion = 15,
+					protocolVersion = 18,
 					syncDirection = "fs-to-studio",
 					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 				}, root)
@@ -173,7 +173,7 @@ return function()
 				local retained = Instance.new("Folder")
 				retained.Parent = previous
 				instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-					protocolVersion = 15,
+					protocolVersion = 18,
 					syncDirection = "fs-to-studio",
 					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 				}, root)
@@ -230,7 +230,7 @@ return function()
 		source.Source = "return 1"
 		source.Parent = removed
 		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 		}, root)
@@ -265,7 +265,7 @@ return function()
 			part.Color = Color3.new(1, 0, 0)
 			part.Parent = removed
 			instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-				protocolVersion = 15,
+				protocolVersion = 18,
 				syncDirection = "fs-to-studio",
 				forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 			}, root)
@@ -334,7 +334,7 @@ return function()
 		local laterReference = Instance.new("ObjectValue")
 		laterReference.Parent = root
 		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 		}, root)
@@ -393,7 +393,7 @@ return function()
 		local retained = Instance.new("Folder")
 		retained.Parent = removed
 		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 		}, root)
@@ -447,7 +447,7 @@ return function()
 			part.Anchored = true
 			part.Parent = removed
 			instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-				protocolVersion = 15,
+				protocolVersion = 18,
 				syncDirection = "fs-to-studio",
 				forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 			}, root)
@@ -492,7 +492,7 @@ return function()
 		local retained = Instance.new("Folder")
 		retained.Parent = removed
 		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 		}, root)
@@ -523,7 +523,7 @@ return function()
 		source.Source = "return 1"
 		source.Parent = root
 		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 		}, root)
@@ -557,7 +557,7 @@ return function()
 		removed:SetAttribute("Before", true)
 		removed.Parent = root
 		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 		}, root)
@@ -591,7 +591,7 @@ return function()
 		local removed = Instance.new("Folder")
 		removed.Parent = root
 		instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 		}, root)
@@ -871,7 +871,7 @@ return function()
 			privateChild.Parent = private
 			instanceMap:insert("REPLACED", previous)
 			instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-				protocolVersion = 15,
+				protocolVersion = 18,
 				syncDirection = "fs-to-studio",
 				forwardSyncPolicy = {
 					excludedChildren = { { service = "ServerStorage", child = "Private" } },
@@ -969,7 +969,7 @@ return function()
 				instanceMap:insert("REFERENCE", reference)
 				if guarded then
 					instanceMap.forwardSyncPolicy = ForwardSyncPolicy.new({
-						protocolVersion = 15,
+						protocolVersion = 18,
 						syncDirection = "fs-to-studio",
 						forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 					}, root)

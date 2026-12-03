@@ -78,7 +78,7 @@ return function()
 		local child = Instance.new("Folder")
 		child.Parent = root
 		local policy = require(script.Parent.ForwardSyncPolicy).new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 		}, root)
@@ -109,7 +109,7 @@ return function()
 	it("should pass original preview evidence into confirmation without recapturing it", function()
 		local root = Instance.new("Folder")
 		local policy = require(script.Parent.ForwardSyncPolicy).new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 		}, root)
@@ -171,7 +171,7 @@ return function()
 				local source = Instance.new("ModuleScript")
 				source.Parent = removed
 				local policy = require(script.Parent.ForwardSyncPolicy).new({
-					protocolVersion = 15,
+					protocolVersion = 18,
 					syncDirection = "fs-to-studio",
 					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 				}, root)
@@ -239,7 +239,7 @@ return function()
 			local preview
 			local success, problem = pcall(function()
 				session:__negotiateDirection({
-					protocolVersion = 15,
+					protocolVersion = 18,
 					sessionId = "reviewed-removal-session",
 					syncDirection = "fs-to-studio",
 					supportedSyncDirections = { "fs-to-studio", "studio-to-fs", "bidirectional" },
@@ -337,7 +337,7 @@ return function()
 			end,
 		})
 		local policy = require(script.Parent.ForwardSyncPolicy).new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = {
 				excludedChildren = { { service = "ServerStorage", child = "Private" } },
@@ -373,7 +373,7 @@ return function()
 			table.insert(removed, target)
 		end
 		local policy = require(script.Parent.ForwardSyncPolicy).new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 		}, root)
@@ -474,7 +474,7 @@ return function()
 				return className == "LuaSourceContainer"
 			end
 			local policy = require(script.Parent.ForwardSyncPolicy).new({
-				protocolVersion = 15,
+				protocolVersion = 18,
 				syncDirection = "fs-to-studio",
 				forwardSyncPolicy = {
 					excludedChildren = { { service = "ServerStorage", child = "Private" } },
@@ -582,7 +582,7 @@ return function()
 			document.Parent = root
 			local success, problem = pcall(function()
 				session:__negotiateDirection({
-					protocolVersion = 15,
+					protocolVersion = 18,
 					sessionId = "protected-session",
 					syncDirection = "fs-to-studio",
 					supportedSyncDirections = { "fs-to-studio", "studio-to-fs", "bidirectional" },
@@ -2817,7 +2817,7 @@ return function()
 				return if name == "enableSyncFallback" then true else originalGet(self, name)
 			end
 			session:__negotiateDirection({
-				protocolVersion = 15,
+				protocolVersion = 18,
 				sessionId = "protected-session",
 				syncDirection = "fs-to-studio",
 				supportedSyncDirections = { "fs-to-studio", "studio-to-fs", "bidirectional" },
@@ -2876,6 +2876,323 @@ return function()
 		assert(success, problem)
 	end)
 
+	it("should unwrap native required parents and restore references without ID carriers", function()
+		local PatchSet = require(script.Parent.PatchSet)
+		local serialization = game:GetService("SerializationService")
+		local root = Instance.new("Folder")
+		local parent = Instance.new("Part")
+		parent.Parent = root
+		local before = Instance.new("Folder")
+		before.Parent = parent
+		local original = Instance.new("Attachment")
+		original.Name = "OldAttachment"
+		original.Parent = parent
+		local after = Instance.new("Folder")
+		after.Parent = parent
+		local retained = Instance.new("Folder")
+		retained.Parent = original
+		local target = Instance.new("Part")
+		target.Parent = root
+		local pointer = Instance.new("ObjectValue")
+		pointer.Value = target
+		pointer.Parent = root
+		local incoming = Instance.new("ObjectValue")
+		incoming.Value = original
+		incoming.Parent = root
+		local templateParent = Instance.new("Part")
+		local template = Instance.new("Attachment")
+		template.Name = "AuthoredAttachment"
+		template.CFrame = CFrame.new(2, 3, 4)
+		template:SetAttribute("Authored", true)
+		template.Parent = templateParent
+		local templatePointer = Instance.new("ObjectValue")
+		templatePointer.Name = "AuthoredLink"
+		local entries = {
+			ATTACHMENT = {
+				modelContents = serialization:SerializeInstancesAsync({ templateParent }),
+				parentClass = "Part",
+			},
+			POINTER = { modelContents = serialization:SerializeInstancesAsync({ templatePointer }) },
+		}
+		local session = ServeSession.new({
+			apiContext = {
+				serialize = function()
+					return Promise.resolve({ instances = entries })
+				end,
+				refPatch = function()
+					local patch = PatchSet.newEmpty()
+					patch.updated = {
+						{ id = "POINTER", changedProperties = { Value = { Ref = "TARGET" } } },
+						{ id = "INCOMING", changedProperties = { Value = { Ref = "ATTACHMENT" } } },
+					}
+					return Promise.resolve({ patch = patch })
+				end,
+				disconnect = function() end,
+			},
+			twoWaySync = false,
+		})
+		local map = session.__instanceMap
+		for id, instance in
+			{
+				ROOT = root,
+				PARENT = parent,
+				ATTACHMENT = original,
+				POINTER = pointer,
+				TARGET = target,
+				INCOMING = incoming,
+				RETAINED = retained,
+			}
+		do
+			map:insert(id, instance)
+		end
+		local decodedRoots = {}
+		local deserialize = session.__deserializeInstances
+		session.__deserializeInstances = function(self, contents)
+			local objects = deserialize(self, contents)
+			table.insert(decodedRoots, objects[1])
+			return objects
+		end
+		local success, problem = pcall(function()
+			local applied, unapplied = session:__replaceInstances({ "ATTACHMENT", "POINTER", "ATTACHMENT" })
+			expect(applied).to.equal(true)
+			expect(PatchSet.isEmpty(unapplied)).to.equal(true)
+			local replacement = map.fromIds.ATTACHMENT
+			local link = map.fromIds.POINTER
+			expect(replacement ~= original).to.equal(true)
+			expect(replacement.Name).to.equal("AuthoredAttachment")
+			expect(replacement.CFrame).to.equal(template.CFrame)
+			expect(replacement:GetAttribute("Authored")).to.equal(true)
+			expect(replacement.Parent).to.equal(parent)
+			expect(retained.Parent).to.equal(replacement)
+			expect(link.Name).to.equal("AuthoredLink")
+			expect(link.Parent).to.equal(root)
+			expect(link.Value).to.equal(target)
+			expect(incoming.Value).to.equal(replacement)
+			local children = parent:GetChildren()
+			expect(children[1]).to.equal(before)
+			expect(children[2]).to.equal(replacement)
+			expect(children[3]).to.equal(after)
+			expect(#decodedRoots).to.equal(2)
+			expect(decodedRoots[2]).to.equal(link)
+			expect(pcall(function()
+				decodedRoots[1].Parent = root
+			end)).to.equal(false)
+		end)
+		session:destroy()
+		root:Destroy()
+		original:Destroy()
+		pointer:Destroy()
+		templateParent:Destroy()
+		templatePointer:Destroy()
+		for _, object in decodedRoots do
+			object:Destroy()
+		end
+		assert(success, problem)
+	end)
+
+	for _, kind in { "multiple roots", "wrong wrapper class", "missing wrapper child", "extra wrapper children" } do
+		it(`should refuse malformed native replacements and destroy decoded roots for {kind}`, function()
+			local PatchSet = require(script.Parent.PatchSet)
+			local serialization = game:GetService("SerializationService")
+			local root = Instance.new("Folder")
+			local original = Instance.new("Folder")
+			original.Parent = root
+			local retained = Instance.new("Folder")
+			retained.Parent = original
+			local template =
+				Instance.new(if kind == "multiple roots" or kind == "wrong wrapper class" then "Folder" else "Part")
+			local templates = { template }
+			if kind == "multiple roots" then
+				table.insert(templates, Instance.new("Folder"))
+			elseif kind == "extra wrapper children" then
+				for _ = 1, 2 do
+					Instance.new("Folder").Parent = template
+				end
+			end
+			local decodedRoots = {}
+			local refReads = 0
+			local session = ServeSession.new({
+				apiContext = {
+					serialize = function()
+						return Promise.resolve({
+							instances = {
+								ORIGINAL = {
+									modelContents = serialization:SerializeInstancesAsync(templates),
+									parentClass = if kind == "multiple roots" then nil else "Part",
+								},
+							},
+						})
+					end,
+					refPatch = function()
+						refReads += 1
+						return Promise.resolve({ patch = PatchSet.newEmpty() })
+					end,
+					disconnect = function() end,
+				},
+				twoWaySync = false,
+			})
+			session.__instanceMap:insert("ROOT", root)
+			session.__instanceMap:insert("ORIGINAL", original)
+			local deserialize = session.__deserializeInstances
+			session.__deserializeInstances = function(self, contents)
+				local objects = deserialize(self, contents)
+				for _, object in objects do
+					table.insert(decodedRoots, object)
+				end
+				return objects
+			end
+			local success, problem = pcall(function()
+				local applied = session:__replaceInstances({ "ORIGINAL" })
+				expect(applied).to.equal(false)
+				expect(refReads).to.equal(0)
+				expect(session.__instanceMap.fromIds.ORIGINAL).to.equal(original)
+				expect(original.Parent).to.equal(root)
+				expect(retained.Parent).to.equal(original)
+				expect(#decodedRoots).to.equal(#templates)
+				for _, decoded in decodedRoots do
+					expect(pcall(function()
+						decoded.Parent = root
+					end)).to.equal(false)
+				end
+			end)
+			session:destroy()
+			root:Destroy()
+			for _, object in templates do
+				object:Destroy()
+			end
+			for _, object in decodedRoots do
+				object:Destroy()
+			end
+			assert(success, problem)
+		end)
+	end
+
+	for _, boundary in { "native cancellation", "reference failure" } do
+		it(`should discard decoded replacements before mutation after {boundary}`, function()
+			local serialization = game:GetService("SerializationService")
+			local root = Instance.new("Folder")
+			local original = Instance.new("Folder")
+			original.Parent = root
+			local retained = Instance.new("Folder")
+			retained.Parent = original
+			local template = Instance.new("Folder")
+			local contents = serialization:SerializeInstancesAsync({ template })
+			local decodedRoots = {}
+			local cancelled = false
+			local refReads = 0
+			local session = ServeSession.new({
+				apiContext = {
+					serialize = function()
+						return Promise.resolve({ instances = { ORIGINAL = { modelContents = contents } } })
+					end,
+					refPatch = function()
+						refReads += 1
+						return Promise.reject("Injected reference request failure.")
+					end,
+					disconnect = function() end,
+				},
+				twoWaySync = false,
+			})
+			session.__instanceMap:insert("ROOT", root)
+			session.__instanceMap:insert("ORIGINAL", original)
+			local deserialize = session.__deserializeInstances
+			session.__deserializeInstances = function(self, encoded)
+				local objects = deserialize(self, encoded)
+				for _, object in objects do
+					table.insert(decodedRoots, object)
+				end
+				cancelled = boundary == "native cancellation"
+				return objects
+			end
+			local success, problem = pcall(function()
+				local returned, applied = pcall(session.__replaceInstances, session, { "ORIGINAL" }, function()
+					assert(not cancelled, "Injected native cancellation.")
+				end)
+				expect(returned).to.equal(not cancelled)
+				if returned then
+					expect(applied).to.equal(false)
+				end
+				expect(refReads).to.equal(if cancelled then 0 else 1)
+				expect(session.__instanceMap.fromIds.ORIGINAL).to.equal(original)
+				expect(original.Parent).to.equal(root)
+				expect(retained.Parent).to.equal(original)
+				expect(#decodedRoots).to.equal(1)
+				expect(pcall(function()
+					decodedRoots[1].Parent = root
+				end)).to.equal(false)
+			end)
+			session:destroy()
+			root:Destroy()
+			template:Destroy()
+			for _, object in decodedRoots do
+				object:Destroy()
+			end
+			assert(success, problem)
+		end)
+	end
+
+	it("should discard unused decoded roots after a partial replacement is cancelled", function()
+		local PatchSet = require(script.Parent.PatchSet)
+		local serialization = game:GetService("SerializationService")
+		local root = Instance.new("Folder")
+		local first = Instance.new("Folder")
+		first.Parent = root
+		local second = Instance.new("Folder")
+		second.Parent = root
+		local retained = Instance.new("Folder")
+		retained.Parent = first
+		local template = Instance.new("Folder")
+		local contents = serialization:SerializeInstancesAsync({ template })
+		local session = ServeSession.new({
+			apiContext = {
+				serialize = function()
+					return Promise.resolve({
+						instances = { FIRST = { modelContents = contents }, SECOND = { modelContents = contents } },
+					})
+				end,
+				refPatch = function()
+					return Promise.resolve({ patch = PatchSet.newEmpty() })
+				end,
+				disconnect = function() end,
+			},
+			twoWaySync = false,
+		})
+		local map = session.__instanceMap
+		map:insert("ROOT", root)
+		map:insert("FIRST", first)
+		map:insert("SECOND", second)
+		local decodedRoots = {}
+		local deserialize = session.__deserializeInstances
+		session.__deserializeInstances = function(self, encoded)
+			local objects = deserialize(self, encoded)
+			table.insert(decodedRoots, objects[1])
+			return objects
+		end
+		local success, problem = pcall(function()
+			local returned, failure = pcall(session.__replaceInstances, session, { "FIRST", "SECOND" }, function()
+				assert(retained.Parent == first, "Injected partial replacement cancellation.")
+			end)
+			expect(returned).to.equal(false)
+			expect(tostring(failure):find("Injected partial replacement cancellation", 1, true) ~= nil).to.equal(true)
+			expect(#decodedRoots).to.equal(2)
+			expect(map.fromIds.FIRST).to.equal(decodedRoots[1])
+			expect(retained.Parent).to.equal(decodedRoots[1])
+			expect(first.Parent).to.equal(root)
+			expect(map.fromIds.SECOND).to.equal(second)
+			expect(second.Parent).to.equal(root)
+			expect(pcall(function()
+				decodedRoots[2].Parent = root
+			end)).to.equal(false)
+		end)
+		session:destroy()
+		root:Destroy()
+		template:Destroy()
+		for _, decoded in decodedRoots do
+			decoded:Destroy()
+		end
+		assert(success, problem)
+	end)
+
 	for _, failureBoundary in { "child transfer", "swap", "order restoration" } do
 		it(`should retain unapplied fallback work after failed {failureBoundary}`, function()
 			local PatchSet = require(script.Parent.PatchSet)
@@ -2898,20 +3215,19 @@ return function()
 			local retained = Instance.new("Folder")
 			retained.Parent = original
 			local model = Instance.new("Folder")
+			local contents = {}
 			for id, instance in { PARENT = original, CHILD = child } do
-				local pointer = Instance.new("ObjectValue")
-				pointer.Name = id
-				pointer.Parent = model
 				local serialized = Instance.new("Folder")
 				serialized.Name = instance.Name
-				serialized.Parent = pointer
-				pointer.Value = serialized
+				serialized.Parent = model
+				contents[id] = {
+					modelContents = game:GetService("SerializationService"):SerializeInstancesAsync({ serialized }),
+				}
 			end
-			local contents = game:GetService("SerializationService"):SerializeInstancesAsync({ model })
 			local session = ServeSession.new({
 				apiContext = {
 					serialize = function()
-						return Promise.resolve({ modelContents = contents })
+						return Promise.resolve({ instances = contents })
 					end,
 					refPatch = function()
 						return Promise.resolve({ patch = PatchSet.newEmpty() })
@@ -3041,19 +3357,15 @@ return function()
 		instanceMap:insert("CHILD", child)
 
 		local model = Instance.new("Folder")
-		local pointer = Instance.new("ObjectValue")
-		pointer.Name = "PARENT"
-		pointer.Parent = model
 		local serializedParent = Instance.new("Folder")
 		serializedParent.Name = "Parent"
-		serializedParent.Parent = pointer
-		pointer.Value = serializedParent
-		local contents = game:GetService("SerializationService"):SerializeInstancesAsync({ model })
+		serializedParent.Parent = model
+		local contents = game:GetService("SerializationService"):SerializeInstancesAsync({ serializedParent })
 		local session = sessionState({
 			__instanceMap = instanceMap,
 			__apiContext = {
 				serialize = function()
-					return Promise.resolve({ modelContents = contents })
+					return Promise.resolve({ instances = { PARENT = { modelContents = contents } } })
 				end,
 				refPatch = function()
 					return Promise.resolve({ patch = PatchSet.newEmpty() })

@@ -211,7 +211,7 @@ return function()
 		-- to the payload sentinel. Notifications are delivered explicitly below.
 		map.__connectSignals = function() end
 		map.forwardSyncPolicy = Policy.new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = {
 				excludedChildren = { { service = "ServerStorage", child = "Private" } },

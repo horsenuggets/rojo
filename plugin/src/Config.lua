@@ -22,9 +22,9 @@ return strict("Config", {
 	version = realVersion,
 	expectedServerVersionString = ("%d.%d or newer"):format(realVersion[1], realVersion[2]),
 	-- Must match the server's ordinary and explicit-direction protocol constants.
-	protocolVersion = 12,
-	directionalProtocolVersion = 13,
-	forwardSyncProtocolVersion = 15,
+	protocolVersion = 16,
+	directionalProtocolVersion = 17,
+	forwardSyncProtocolVersion = 18,
 	-- Capture peers must enforce exclusions before inspecting service children.
 	syncbackProtocolVersion = 14,
 	defaultHost = "localhost",

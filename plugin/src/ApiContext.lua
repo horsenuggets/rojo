@@ -17,7 +17,7 @@ local CONNECTION_CLOSED = "The connection is closed."
 local validateApiInfo = Types.ifEnabled(Types.ApiInfoResponse)
 local validateApiRead = Types.ifEnabled(Types.ApiReadResponse)
 local validateApiSocketPacket = Types.ifEnabled(Types.ApiSocketPacket)
-local validateApiSerialize = Types.ifEnabled(Types.ApiSerializeResponse)
+local validateApiSerialize = Types.ApiSerializeResponse
 local validateApiRefPatch = Types.ifEnabled(Types.ApiRefPatchResponse)
 -- Acknowledgement ordering is a wire contract, not an optional debug check.
 local validateApiWrite = Types.ApiWriteResponse
@@ -608,11 +608,19 @@ function ApiContext:serialize(ids: { string })
 		:andThen(rejectFailedRequests)
 		:andThen(Http.Response.msgpack)
 		:andThen(function(response_body)
+			assert(validateApiSerialize(response_body))
 			if response_body.sessionId ~= self.__sessionId then
 				return Promise.reject("Server changed ID")
 			end
 
-			assert(validateApiSerialize(response_body))
+			local requested = {}
+			for _, id in ids do
+				requested[id] = true
+				assert(response_body.instances[id] ~= nil, "The serialize response omitted a requested instance.")
+			end
+			for id in response_body.instances do
+				assert(requested[id], "The serialize response included an unrequested instance.")
+			end
 
 			return response_body
 		end)

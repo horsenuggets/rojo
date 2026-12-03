@@ -38,21 +38,21 @@ pub(crate) const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Studio-created subtrees as `InstanceAddition`s. Version 10 adds live Studio export jobs.
 /// Version 11 adds capture-relative service reference targets to export manifests.
 /// Version 12 requires publication cursors in write acknowledgements so delayed
-/// announcements cannot overwrite newer Studio property edits.
-pub const PROTOCOL_VERSION: u64 = 12;
+/// announcements cannot overwrite newer Studio property edits. Version 16 replaces native
+/// fallback carriers with ID-keyed per-instance buffers.
+pub const PROTOCOL_VERSION: u64 = 16;
 
 /// Explicit-direction sessions require peers that enforce the immutable sync policy.
-/// Keep ordinary sessions on version 12 so legacy sync and export remain compatible.
-/// Version 13 makes older peers reject directional sessions before reading the tree.
-pub const DIRECTIONAL_PROTOCOL_VERSION: u64 = 13;
+/// Version 17 also requires carrier-free native fallback responses.
+pub const DIRECTIONAL_PROTOCOL_VERSION: u64 = 17;
 
 /// Studio capture requires pre-serialization direct-child exclusion support.
 /// Older plugins reject this revision before collecting any instances.
 pub const SYNCBACK_PROTOCOL_VERSION: u64 = 14;
 
 /// Protected forward sessions require exclusion and explicit-confirmation enforcement.
-/// Older peers reject this revision before hydration or automatic acceptance.
-pub const FORWARD_SYNC_PROTOCOL_VERSION: u64 = 15;
+/// Version 18 also rejects peers using the old native serialization response.
+pub const FORWARD_SYNC_PROTOCOL_VERSION: u64 = 18;
 
 /// Message returned by Rojo API when a change has occurred.
 #[derive(Debug, Serialize, Deserialize)]
@@ -677,8 +677,16 @@ pub struct SerializeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SerializeResponse {
     pub session_id: SessionId,
+    pub instances: HashMap<Ref, SerializedInstance>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SerializedInstance {
     #[serde(with = "serde_bytes")]
     pub model_contents: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_class: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1154,9 +1162,9 @@ mod tests {
 
     #[test]
     fn acknowledgement_protocol_requires_cursor_capable_peers() {
-        assert_eq!(PROTOCOL_VERSION, 12);
+        assert_eq!(PROTOCOL_VERSION, 16);
         let config = include_str!("../../plugin/src/Config.lua");
-        assert!(config.contains("protocolVersion = 12,"));
+        assert!(config.contains("protocolVersion = 16,"));
     }
 
     #[test]
@@ -1205,7 +1213,7 @@ mod tests {
 
     #[test]
     fn structural_protocol_round_trips_json_and_messagepack() {
-        assert_eq!(PROTOCOL_VERSION, 12);
+        assert_eq!(PROTOCOL_VERSION, 16);
         let id = Ref::new();
         let parent = Ref::new();
         let update = InstanceUpdate {

@@ -106,7 +106,7 @@ return function()
 		private.Parent = root
 		table.insert(instances, root)
 		local policy = ForwardSyncPolicy.new({
-			protocolVersion = 15,
+			protocolVersion = 18,
 			syncDirection = "fs-to-studio",
 			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 		}, root)

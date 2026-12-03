@@ -2740,6 +2740,10 @@ function ServeSession:__onActiveScriptChanged(activeScript)
 	self.__apiContext:open(scriptId)
 end
 
+function ServeSession:__deserializeInstances(contents)
+	return SerializationService:DeserializeInstancesAsync(contents)
+end
+
 function ServeSession:__replaceInstances(idList, checkCurrent)
 	local apiContext = self.__apiContext
 	local budgetStep = self:__syncStep(yieldBudget())
@@ -2770,205 +2774,244 @@ function ServeSession:__replaceInstances(idList, checkCurrent)
 		selectionMap[instance] = i
 	end
 
-	-- TODO: Should we do this in multiple requests so we can more granularly mark failures?
-	local modelSuccess, replacements = apiContext
-		:serialize(idList)
-		:andThen(function(response)
-			check()
-			Log.debug("Deserializing results from serialize endpoint")
-			local objects = SerializationService:DeserializeInstancesAsync(response.modelContents)
-			check()
-			if not objects[1] then
-				return Promise.reject("Serialize endpoint did not deserialize into any Instances")
-			end
-			if #objects[1]:GetChildren() ~= #idList then
-				return Promise.reject("Serialize endpoint did not return the correct number of Instances")
-			end
+	local decodedRoots = {}
+	local wrapperRoots = {}
+	local rootsByReplacement = {}
+	local adoptedRoots = {}
+	local completed, replacementResult, unappliedResult = pcall(function()
+		local modelSuccess, replacements = apiContext
+			:serialize(idList)
+			:andThen(function(response)
+				check()
+				Log.debug("Deserializing results from serialize endpoint")
+				local instanceMap = {}
+				for _, id in idList do
+					if instanceMap[id] ~= nil then
+						continue
+					end
+					local entry = response.instances[id]
+					check()
+					local objects = self:__deserializeInstances(entry.modelContents)
+					-- Register outputs before checking a cancellation that arrived in the native yield.
+					for _, object in objects do
+						table.insert(decodedRoots, object)
+					end
+					check()
+					assert(#objects == 1, "The serialize entry must deserialize into exactly one root.")
+					local replacement = objects[1]
+					if entry.parentClass ~= nil then
+						assert(
+							replacement.ClassName == entry.parentClass,
+							"The serialize entry has an unexpected parent class."
+						)
+						local children = replacement:GetChildren()
+						assert(#children == 1, "The serialize parent must contain exactly one replacement.")
+						wrapperRoots[replacement] = true
+						replacement = children[1]
+					end
+					rootsByReplacement[replacement] = objects[1]
+					instanceMap[id] = replacement
+				end
+				return instanceMap
+			end)
+			:await()
 
-			local instanceMap = {}
-			for _, item in objects[1]:GetChildren() do
-				instanceMap[item.Name] = item.Value
-			end
-			return instanceMap
-		end)
-		:await()
+		check()
+		if not modelSuccess then
+			return false
+		end
+		local refSuccess, refPatch = apiContext
+			:refPatch(idList)
+			:andThen(function(response)
+				return response.patch
+			end)
+			:await()
 
-	check()
-	local refSuccess, refPatch = apiContext
-		:refPatch(idList)
-		:andThen(function(response)
-			return response.patch
-		end)
-		:await()
-
-	check()
-	if not (modelSuccess and refSuccess) then
-		return false
-	end
-
-	-- Roblox appends to GetChildren() on every reparent, so the order in which
-	-- we re-parent replacements determines their final sibling order.
-	-- We process ancestors before descendants (so each replacement's
-	-- parent already exists when we re-parent it) and siblings in their original
-	-- GetChildren() order. Because the loop below moves the old instance's
-	-- children into the replacement *before* re-parenting the replacement, this
-	-- rebuilds GetChildren() exactly as it was before the swap.
-	local swaps = {}
-	for id, replacement in replacements do
-		local oldInstance = self.__instanceMap.fromIds[id]
-		if not oldInstance then
-			-- A failed addition may have no original to swap. Keep the batch unapplied
-			-- rather than reporting success for an object that still does not exist.
-			Log.warn("Instance {} not found in InstanceMap during sync replacement", id)
+		check()
+		if not refSuccess then
 			return false
 		end
 
-		table.insert(swaps, {
-			id = id,
-			replacement = replacement,
-			oldInstance = oldInstance,
-		})
-	end
+		-- Roblox appends to GetChildren() on every reparent, so the order in which
+		-- we re-parent replacements determines their final sibling order.
+		-- We process ancestors before descendants (so each replacement's
+		-- parent already exists when we re-parent it) and siblings in their original
+		-- GetChildren() order. Because the loop below moves the old instance's
+		-- children into the replacement *before* re-parenting the replacement, this
+		-- rebuilds GetChildren() exactly as it was before the swap.
+		local swaps = {}
+		for id, replacement in replacements do
+			local oldInstance = self.__instanceMap.fromIds[id]
+			if not oldInstance then
+				-- A failed addition may have no original to swap. Keep the batch unapplied
+				-- rather than reporting success for an object that still does not exist.
+				Log.warn("Instance {} not found in InstanceMap during sync replacement", id)
+				return false
+			end
 
-	-- Only the instances being swapped get re-appended, so untouched siblings
-	-- stay put and replaced siblings land at the end. Record each affected
-	-- parent's original order so we can restore it after the swaps, including
-	-- when only some of a parent's children are replaced.
-	local originalOrders = {}
-	local replacementByOld = {}
-	for _, swap in swaps do
-		replacementByOld[swap.oldInstance] = swap.replacement
-
-		local parent = swap.oldInstance.Parent
-		if parent ~= nil and originalOrders[parent] == nil then
-			originalOrders[parent] = parent:GetChildren()
+			table.insert(swaps, {
+				id = id,
+				replacement = replacement,
+				oldInstance = oldInstance,
+			})
 		end
-	end
 
-	local replacementsSucceeded = true
-	for _, swap in orderSwaps(swaps) do
-		check()
-		local id, replacement, oldInstance = swap.id, swap.replacement, swap.oldInstance
-		self:__validateForwardPatch({ removed = { id }, added = {}, updated = {} })
+		-- Only the instances being swapped get re-appended, so untouched siblings
+		-- stay put and replaced siblings land at the end. Record each affected
+		-- parent's original order so we can restore it after the swaps, including
+		-- when only some of a parent's children are replaced.
+		local originalOrders = {}
+		local replacementByOld = {}
+		for _, swap in swaps do
+			replacementByOld[swap.oldInstance] = swap.replacement
 
-		self.__instanceMap:insert(id, replacement)
-		self.__instanceMap:pauseInstance(replacement)
-		Log.trace("Swapping Instance {} out via api/models/ endpoint", id)
-		local oldParent = oldInstance.Parent
-		local childrenTransferred = true
-		for _, child in oldInstance:GetChildren() do
+			local parent = swap.oldInstance.Parent
+			if parent ~= nil and originalOrders[parent] == nil then
+				originalOrders[parent] = parent:GetChildren()
+			end
+		end
+
+		local replacementsSucceeded = true
+		for _, swap in orderSwaps(swaps) do
+			check()
+			local id, replacement, oldInstance = swap.id, swap.replacement, swap.oldInstance
+			self:__validateForwardPatch({ removed = { id }, added = {}, updated = {} })
+
+			adoptedRoots[rootsByReplacement[replacement]] = true
+			self.__instanceMap:insert(id, replacement)
+			self.__instanceMap:pauseInstance(replacement)
+			Log.trace("Swapping Instance {} out via api/models/ endpoint", id)
+			local oldParent = oldInstance.Parent
+			local childrenTransferred = true
+			for _, child in oldInstance:GetChildren() do
+				check()
+				assert(
+					not ForwardSyncPolicy.excludesInstance(self.__forwardSyncPolicy, oldInstance),
+					"A replacement entered a protected Studio-only subtree."
+				)
+				assert(
+					not ForwardSyncPolicy.excludesChild(self.__forwardSyncPolicy, oldInstance, child),
+					"A replacement would move a protected Studio-only child."
+				)
+				self.__instanceMap:pauseInstance(child)
+				-- Some children cannot be reparented, such as a TouchTransmitter
+				local reparentSuccess, reparentError = attemptReparent(self.__instanceMap, child, replacement)
+				if not reparentSuccess then
+					childrenTransferred = false
+					Log.warn(
+						"Could not reparent child {} of instance {} during sync replacement: {}",
+						child.Name,
+						oldInstance.Name,
+						reparentError
+					)
+				end
+			end
+
+			-- ChangeHistoryService doesn't like it if an Instance has been
+			-- Destroyed. So, we have to accept the potential memory hit and
+			-- just set the parent to `nil`.
 			check()
 			assert(
 				not ForwardSyncPolicy.excludesInstance(self.__forwardSyncPolicy, oldInstance),
 				"A replacement entered a protected Studio-only subtree."
 			)
-			assert(
-				not ForwardSyncPolicy.excludesChild(self.__forwardSyncPolicy, oldInstance, child),
-				"A replacement would move a protected Studio-only child."
-			)
-			self.__instanceMap:pauseInstance(child)
-			-- Some children cannot be reparented, such as a TouchTransmitter
-			local reparentSuccess, reparentError = attemptReparent(self.__instanceMap, child, replacement)
-			if not reparentSuccess then
-				childrenTransferred = false
+			local deleteSuccess, deleteError
+			local replaceSuccess, replaceError
+			if childrenTransferred then
+				deleteSuccess, deleteError = attemptReparent(self.__instanceMap, oldInstance, nil)
+				replaceSuccess, replaceError = attemptReparent(self.__instanceMap, replacement, oldParent)
+			end
+
+			if not (childrenTransferred and deleteSuccess and replaceSuccess) then
+				replacementsSucceeded = false
+				replacementByOld[oldInstance] = nil
 				Log.warn(
-					"Could not reparent child {} of instance {} during sync replacement: {}",
-					child.Name,
+					"Could not swap instances {} and {} during sync replacement: {}",
 					oldInstance.Name,
-					reparentError
+					replacement.Name,
+					(deleteError or "") .. "\n" .. (replaceError or "")
 				)
-			end
-		end
 
-		-- ChangeHistoryService doesn't like it if an Instance has been
-		-- Destroyed. So, we have to accept the potential memory hit and
-		-- just set the parent to `nil`.
-		check()
-		assert(
-			not ForwardSyncPolicy.excludesInstance(self.__forwardSyncPolicy, oldInstance),
-			"A replacement entered a protected Studio-only subtree."
-		)
-		local deleteSuccess, deleteError
-		local replaceSuccess, replaceError
-		if childrenTransferred then
-			deleteSuccess, deleteError = attemptReparent(self.__instanceMap, oldInstance, nil)
-			replaceSuccess, replaceError = attemptReparent(self.__instanceMap, replacement, oldParent)
-		end
+				-- We need to revert the failed swap to avoid losing the old instance and children.
+				for _, child in replacement:GetChildren() do
+					attemptReparent(self.__instanceMap, child, oldInstance)
+				end
+				attemptReparent(self.__instanceMap, oldInstance, oldParent)
+				self.__instanceMap:insert(id, oldInstance)
 
-		if not (childrenTransferred and deleteSuccess and replaceSuccess) then
-			replacementsSucceeded = false
-			replacementByOld[oldInstance] = nil
-			Log.warn(
-				"Could not swap instances {} and {} during sync replacement: {}",
-				oldInstance.Name,
-				replacement.Name,
-				(deleteError or "") .. "\n" .. (replaceError or "")
-			)
-
-			-- We need to revert the failed swap to avoid losing the old instance and children.
-			for _, child in replacement:GetChildren() do
-				attemptReparent(self.__instanceMap, child, oldInstance)
-			end
-			attemptReparent(self.__instanceMap, oldInstance, oldParent)
-			self.__instanceMap:insert(id, oldInstance)
-
-			-- Do not destroy retained children if their restoration also failed.
-			if #replacement:GetChildren() == 0 then
-				replacement:Destroy()
-			else
-				attemptReparent(self.__instanceMap, replacement, nil)
-				Log.warn("Could not restore all children of instance {} after a failed replacement.", oldInstance.Name)
-			end
-			continue
-		end
-
-		if selectionMap[oldInstance] then
-			-- This is a bit funky, but it saves the order of Selection
-			-- which might matter for some use cases.
-			selection[selectionMap[oldInstance]] = replacement
-		end
-	end
-
-	-- Re-append the affected parents' children in their original order. This
-	-- includes untouched siblings, which the swap loop never moved but that the
-	-- replacements now sit after.
-	for parent, originalChildren in originalOrders do
-		-- If the parent itself was replaced, its children now live under the
-		-- replacement, so restore order there instead.
-		local targetParent = replacementByOld[parent] or parent
-		for _, oldChild in originalChildren do
-			check()
-			local child = replacementByOld[oldChild] or oldChild
-			if ForwardSyncPolicy.excludesChild(self.__forwardSyncPolicy, targetParent, child) then
+				-- Do not destroy retained children if their restoration also failed.
+				if #replacement:GetChildren() == 0 then
+					replacement:Destroy()
+				else
+					attemptReparent(self.__instanceMap, replacement, nil)
+					Log.warn(
+						"Could not restore all children of instance {} after a failed replacement.",
+						oldInstance.Name
+					)
+				end
 				continue
 			end
-			if child.Parent == targetParent then
-				-- Assigning the same Parent is a no-op. Detach and restore each child
-				-- to append it in the captured order, without yielding between assignments.
-				local detached = attemptReparent(self.__instanceMap, child, nil)
-				local orderSuccess = detached and attemptReparent(self.__instanceMap, child, targetParent)
-				if not orderSuccess then
-					replacementsSucceeded = false
-					-- A failed append must not silently strand an otherwise retained child.
-					if child.Parent ~= targetParent then
-						attemptReparent(self.__instanceMap, child, targetParent)
-					end
-				end
-			else
-				replacementsSucceeded = false
+
+			if selectionMap[oldInstance] then
+				-- This is a bit funky, but it saves the order of Selection
+				-- which might matter for some use cases.
+				selection[selectionMap[oldInstance]] = replacement
 			end
 		end
-	end
 
-	self:__validateForwardPatch(refPatch, check)
-	local patchApplySuccess, unappliedPatch = pcall(self.__reconciler.applyPatch, self.__reconciler, refPatch, check)
-	if patchApplySuccess then
-		Selection:Set(selection)
-		-- A partial swap must not clear the caller's original unapplied entries.
-		return replacementsSucceeded, unappliedPatch
-	else
-		error(unappliedPatch)
+		-- Re-append the affected parents' children in their original order. This
+		-- includes untouched siblings, which the swap loop never moved but that the
+		-- replacements now sit after.
+		for parent, originalChildren in originalOrders do
+			-- If the parent itself was replaced, its children now live under the
+			-- replacement, so restore order there instead.
+			local targetParent = replacementByOld[parent] or parent
+			for _, oldChild in originalChildren do
+				check()
+				local child = replacementByOld[oldChild] or oldChild
+				if ForwardSyncPolicy.excludesChild(self.__forwardSyncPolicy, targetParent, child) then
+					continue
+				end
+				if child.Parent == targetParent then
+					-- Assigning the same Parent is a no-op. Detach and restore each child
+					-- to append it in the captured order, without yielding between assignments.
+					local detached = attemptReparent(self.__instanceMap, child, nil)
+					local orderSuccess = detached and attemptReparent(self.__instanceMap, child, targetParent)
+					if not orderSuccess then
+						replacementsSucceeded = false
+						-- A failed append must not silently strand an otherwise retained child.
+						if child.Parent ~= targetParent then
+							attemptReparent(self.__instanceMap, child, targetParent)
+						end
+					end
+				else
+					replacementsSucceeded = false
+				end
+			end
+		end
+
+		self:__validateForwardPatch(refPatch, check)
+		local patchApplySuccess, unappliedPatch =
+			pcall(self.__reconciler.applyPatch, self.__reconciler, refPatch, check)
+		if patchApplySuccess then
+			Selection:Set(selection)
+			-- A partial swap must not clear the caller's original unapplied entries.
+			return replacementsSucceeded, unappliedPatch
+		else
+			error(unappliedPatch)
+		end
+	end)
+	for _, root in decodedRoots do
+		-- Adopted replacements may contain retained original children. Other decoded roots
+		-- remain disposable even when a previous replacement started mutating the session.
+		if not adoptedRoots[root] or (wrapperRoots[root] and #root:GetChildren() == 0) then
+			root:Destroy()
+		end
 	end
+	if not completed then
+		error(replacementResult, 0)
+	end
+	return replacementResult, unappliedResult
 end
 
 function ServeSession:__notifySourceRecovery(id, checkpointId)
