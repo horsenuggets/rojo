@@ -697,7 +697,7 @@ return function()
 				local root = Instance.new("Folder")
 				table.insert(instances, root)
 				local policy = require(Plugin.ForwardSyncPolicy).new({
-					protocolVersion = 15,
+					protocolVersion = 18,
 					syncDirection = "fs-to-studio",
 					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 				}, root)

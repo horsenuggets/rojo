@@ -36,7 +36,7 @@ return function()
 				map:insert("ROOT", holder)
 				if protected then
 					map.forwardSyncPolicy = ForwardSyncPolicy.new({
-						protocolVersion = 15,
+						protocolVersion = 18,
 						syncDirection = "fs-to-studio",
 						forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
 					}, root)

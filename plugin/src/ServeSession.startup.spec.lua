@@ -436,7 +436,7 @@ return function()
 		control.answer(1)
 		expect(type(answerModels)).to.equal("function")
 		control.replace()
-		answerModels({ modelContents = "Must not be deserialized" })
+		answerModels({ instances = { SCRIPT = { modelContents = "Must not be deserialized" } } })
 		expect(refReads).to.equal(0)
 		expect(session:getStatus()).to.equal(ServeSession.Status.Connecting)
 		session.__applyPatch = function() end
