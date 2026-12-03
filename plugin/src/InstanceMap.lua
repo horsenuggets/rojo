@@ -221,16 +221,27 @@ function InstanceMap:removeSubtree(instance, step, keepRoot)
 		end
 		ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, instance)
 	end
+	local function validateMember(current)
+		ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, current)
+		assert(
+			current == instance or current:IsDescendantOf(instance),
+			"The removal hierarchy changed during cleanup. Detachment was refused."
+		)
+	end
 	local pending = { instance }
+	local visited = {}
 	while #pending > 0 do
 		cleanupStep()
 		local current = table.remove(pending)
-		ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, current)
+		validateMember(current)
+		table.insert(visited, current)
 		for _, child in current:GetChildren() do
 			cleanupStep()
-			ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, current)
+			validateMember(current)
+			validateMember(child)
 			table.insert(pending, child)
 		end
+		validateMember(current)
 		if current ~= instance or not keepRoot then
 			self:removeInstance(current)
 		end
@@ -251,6 +262,14 @@ function InstanceMap:removeSubtree(instance, step, keepRoot)
 		keepRoot or self.fromInstances[instance] == nil,
 		"The removal hierarchy changed during cleanup. Live mappings were retained; detachment was refused."
 	)
+	-- Nodes already untracked can escape during a later yield and disappear from the final
+	-- descendant query. Their original removal membership must still hold before detachment.
+	for index, current in visited do
+		if index % 256 == 0 then
+			checkFenceBudget()
+		end
+		validateMember(current)
+	end
 	for index, descendant in descendants do
 		if index % 256 == 0 then
 			checkFenceBudget()

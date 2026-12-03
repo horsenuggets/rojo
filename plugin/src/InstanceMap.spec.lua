@@ -545,6 +545,104 @@ return function()
 		tree.Container:Destroy()
 	end)
 
+	for _, boundary in
+		{
+			{ Name = "during enumeration", Step = 2 },
+			{ Name = "before queued cleanup", Step = 3 },
+		}
+	do
+		it(`should retain a child moved outside removal {boundary.Name}`, function()
+			const tree = createTree("Folder")
+			const map = tree.InstanceMap
+			const signals = map.instancesToSignal[tree.Leaf]
+			local steps = 0
+			local moved = false
+			const success, problem = pcall(map.destroyInstance, map, tree.Ancestor, function()
+				steps += 1
+				if steps == boundary.Step then
+					tree.Leaf.Parent = tree.Other
+					moved = true
+				end
+			end)
+			expect(moved).to.equal(true)
+			expect(success).to.equal(false)
+			expect(tostring(problem):find("removal hierarchy changed", 1, true) ~= nil).to.equal(true)
+			expect(tree.Ancestor.Parent).to.equal(tree.Container)
+			expect(tree.Leaf.Parent).to.equal(tree.Other)
+			expect(map.fromIds.ANCESTOR).to.equal(tree.Ancestor)
+			expect(map.fromIds.LEAF).to.equal(tree.Leaf)
+			expect(map.fromInstances[tree.Leaf]).to.equal("LEAF")
+			expect(map.instancesToSignal[tree.Leaf]).to.equal(signals)
+			for _, signal in signals do
+				expect(signal.Connected).to.equal(true)
+			end
+			map:stop()
+			tree.Container:Destroy()
+		end)
+	end
+
+	it("should retain a nested current node that escapes during child enumeration", function()
+		const tree = createTree("Folder")
+		const map = tree.InstanceMap
+		const nested = Instance.new("Folder")
+		nested.Parent = tree.Leaf
+		map:insert("NESTED", nested)
+		const leafSignals = map.instancesToSignal[tree.Leaf]
+		const nestedSignals = map.instancesToSignal[nested]
+		local steps = 0
+		local moved = false
+		const success, problem = pcall(map.destroyInstance, map, tree.Ancestor, function()
+			steps += 1
+			if steps == 4 then
+				tree.Leaf.Parent = tree.Other
+				moved = true
+			end
+		end)
+		expect(moved).to.equal(true)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("removal hierarchy changed", 1, true) ~= nil).to.equal(true)
+		expect(tree.Ancestor.Parent).to.equal(tree.Container)
+		expect(tree.Leaf.Parent).to.equal(tree.Other)
+		expect(nested.Parent).to.equal(tree.Leaf)
+		expect(map.fromIds.LEAF).to.equal(tree.Leaf)
+		expect(map.fromInstances[tree.Leaf]).to.equal("LEAF")
+		expect(map.fromIds.NESTED).to.equal(nested)
+		expect(map.fromInstances[nested]).to.equal("NESTED")
+		expect(map.instancesToSignal[tree.Leaf]).to.equal(leafSignals)
+		expect(map.instancesToSignal[nested]).to.equal(nestedSignals)
+		for _, signals in { leafSignals, nestedSignals } do
+			for _, signal in signals do
+				expect(signal.Connected).to.equal(true)
+			end
+		end
+		map:stop()
+		tree.Container:Destroy()
+	end)
+
+	it("should refuse detachment if an already cleaned child escapes at a later yield", function()
+		const tree = createTree("Folder")
+		const map = tree.InstanceMap
+		local moved = false
+		const success, problem = pcall(map.destroyInstance, map, tree.Ancestor, function()
+			if map.fromIds.LEAF == nil then
+				tree.Leaf.Parent = tree.Other
+				moved = true
+			end
+		end)
+		expect(moved).to.equal(true)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("removal hierarchy changed", 1, true) ~= nil).to.equal(true)
+		expect(tree.Ancestor.Parent).to.equal(tree.Container)
+		expect(tree.Leaf.Parent).to.equal(tree.Other)
+		expect(map.fromIds.ANCESTOR).to.equal(tree.Ancestor)
+		-- A refused partial cleanup ends the session; completed untracking is not undone.
+		expect(map.fromIds.LEAF).to.equal(nil)
+		expect(map.fromInstances[tree.Leaf]).to.equal(nil)
+		expect(map.instancesToSignal[tree.Leaf]).to.equal(nil)
+		map:stop()
+		tree.Container:Destroy()
+	end)
+
 	it("should refuse detachment when a managed instance enters behind the cleanup cursor", function()
 		for _, boundary in { "AfterEnumeration", "BeforeDetach" } do
 			const tree = createTree("Folder")
