@@ -355,9 +355,16 @@ impl ServeSession {
             )
             .into());
         }
-        if policy.is_none() {
+        let Some(mut policy) = policy else {
             return Self::new_with_sync_direction(vfs, start_path, sync_direction);
+        };
+        let mut excluded_children = Vec::new();
+        for exclusion in policy.excluded_children {
+            if !excluded_children.contains(&exclusion) {
+                excluded_children.push(exclusion);
+            }
         }
+        policy.excluded_children = excluded_children;
         Self::new_with_options(
             vfs,
             start_path,
@@ -365,7 +372,7 @@ impl ServeSession {
             sync_direction,
             false,
             StartupRecovery::Recover,
-            policy,
+            Some(policy),
         )
     }
 
@@ -993,6 +1000,49 @@ mod test {
         }
         .validate_tree(&tree)
         .unwrap();
+    }
+
+    #[test]
+    fn forward_policy_deduplicates_exclusions_in_first_occurrence_order() {
+        use memofs::{InMemoryFs, VfsSnapshot};
+
+        let first: ExcludedStudioChild = "ServerStorage/PrivateSettings".parse().unwrap();
+        let second: ExcludedStudioChild = "ServerStorage/Cache".parse().unwrap();
+        let mut backend = InMemoryFs::new();
+        backend
+            .load_snapshot(
+                "/root/serve.project.json",
+                VfsSnapshot::file(
+                    serde_json::json!({
+                        "name": "Protected",
+                        "tree": {
+                            "$className": "DataModel",
+                            "ServerStorage": { "$className": "ServerStorage" }
+                        }
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+        let session = ServeSession::new_with_forward_sync_policy(
+            Vfs::new(backend),
+            "/root/serve.project.json",
+            Some(SyncDirection::FsToStudio),
+            Some(ForwardSyncPolicy {
+                excluded_children: vec![first.clone(), second.clone(), first.clone()],
+                require_initial_confirmation: true,
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(
+            session.forward_sync_policy(),
+            Some(&ForwardSyncPolicy {
+                excluded_children: vec![first, second],
+                require_initial_confirmation: true,
+            })
+        );
+        assert_eq!(session.sync_direction(), Some(SyncDirection::FsToStudio));
     }
 
     #[test]
