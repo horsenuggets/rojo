@@ -31,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.23`
+
 * Added exact direct-child preservation boundaries for explicit filesystem-to-Studio
   sessions, with mandatory initial confirmation and protocol negotiation that rejects
   incompatible clients. Protected sessions refuse overlapping filesystem content and
