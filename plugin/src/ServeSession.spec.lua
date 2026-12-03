@@ -1560,6 +1560,61 @@ return function()
 		end
 	end)
 
+	it("should reconcile unchanged acknowledgements without opening a history recording", function()
+		local session, instance, control = sourceRecoverySession()
+		local history = game:GetService("ChangeHistoryService")
+		local recordings = 0
+		local connection = history.OnRecordingStarted:Connect(function(name)
+			if string.sub(name, 1, #ServeSession.PATCH_RECORDING_PREFIX) == ServeSession.PATCH_RECORDING_PREFIX then
+				recordings += 1
+			end
+		end)
+		local success, problem = pcall(function()
+			session.__sourceBaselines[instance] = { Cursor = 2, Revision = 0 }
+			session:__applyPatchNow({ added = {}, removed = {}, updated = {} }, 3)
+			session:__applyPatchNow(sourcePublication(control.text), 4)
+			local nan = 0 / 0
+			instance:SetAttribute("Special", Vector3.new(nan, 1, 2))
+			local collectionService = game:GetService("CollectionService")
+			collectionService:AddTag(instance, "A")
+			collectionService:AddTag(instance, "B")
+			local tags = collectionService:GetTags(instance)
+			local sourceOnlyApply = session.__reconciler.applyPatch
+			-- Exercise the real setters for these non-Source acknowledgements.
+			session.__reconciler.applyPatch = nil
+			session:__applyPatchNow({
+				added = {},
+				removed = {},
+				updated = {
+					{
+						id = "EDITED",
+						changedProperties = {
+							Attributes = { Attributes = { Special = { Vector3 = { nan, 1, 2 } } } },
+							Tags = { Tags = { tags[2], tags[1], tags[2] } },
+							UnknownProperty = { String = "ignored" },
+						},
+					},
+				},
+			}, 7)
+			session.__reconciler.applyPatch = sourceOnlyApply
+			session:__applyPatchNow({
+				added = {},
+				removed = {},
+				updated = {
+					{ id = "EDITED", changedProperties = {}, changedMetadata = { ignoreUnknownInstances = true } },
+				},
+			}, 8)
+			task.wait()
+			expect(recordings).to.equal(0)
+			expect(control.text).to.equal("return 'draft'")
+			expect(session.__sourceBaselines[instance].Cursor).to.equal(8)
+		end)
+		connection:Disconnect()
+		session:stop()
+		instance:Destroy()
+		assert(success, problem)
+	end)
+
 	it("should advance metadata-only context only for unchanged consumed documents", function()
 		for _, edited in { false, true } do
 			local session, instance, control = sourceRecoverySession()

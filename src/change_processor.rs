@@ -52,6 +52,7 @@ thread_local! {
     static AFTER_RELOCATION_COMMIT: std::cell::RefCell<Option<CommitHook>> = Default::default();
     static AFTER_ADDITION_COMMIT: std::cell::RefCell<Option<CommitHook>> = Default::default();
     static DEPENDENCY_CANONICALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static KEEP_DIRECTORY_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RENAME_DIRECTORY_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BEFORE_DEPENDENCY_FILE_SHORTCUT: std::cell::RefCell<Option<CommitHook>> = Default::default();
 }
@@ -1112,6 +1113,11 @@ impl JobThreadContext {
             {
                 // Writes to intermediate spellings may no longer resolve to a watched
                 // instance. A proven round trip must refresh its final endpoint.
+                let _ = self.vfs.commit_event(&VfsEvent::Rename {
+                    from: from.clone(),
+                    to: to.clone(),
+                    identity: *identity,
+                });
                 ordinary.push(VfsEvent::Write(to.clone()));
                 continue;
             }
@@ -1127,10 +1133,135 @@ impl JobThreadContext {
                 ordinary.push(VfsEvent::Create(to.clone()));
             }
         }
+        // A copy can span watcher batches. Publish independent observed additions
+        // together, without rereading existing siblings or rebuilding all mappings
+        // for every script. Keep original events for aliases and dependencies.
+        let mut creation_parents: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+        for event in &ordinary {
+            if let VfsEvent::Create(path) | VfsEvent::Write(path) = event {
+                if !self.is_in_state_directory(event) && !is_keep_file(path) {
+                    if let Some(parent) = path.parent() {
+                        creation_parents
+                            .entry(parent.to_path_buf())
+                            .or_default()
+                            .insert(path.clone());
+                    }
+                }
+            }
+        }
+        creation_parents.retain(|_, children| children.len() > 1);
         // Descendant echoes must not remove children before their folder is moved.
         let mut ordinary = ordinary.into_iter();
         let mut native_lookahead_done = false;
         while let Some(event) = ordinary.next() {
+            if let VfsEvent::Create(path) | VfsEvent::Write(path) = &event {
+                if let Some(parent) = path.parent() {
+                    if let Some(children) = creation_parents.get(parent) {
+                        let directory = canonicalize_or_original(&self.vfs, parent.to_path_buf());
+                        let (mapped, batch) = {
+                            let tree = self.tree.lock().unwrap();
+                            let owners = tree.get_ids_at_path(&directory);
+                            let mut batch = PreparedPatchSet::default();
+                            if let [owner] = owners {
+                                let ordinary_directory = tree.get_metadata(*owner).is_some_and(|metadata| {
+                                    metadata.middleware.is_some_and(|middleware| middleware.is_dir())
+                                        && matches!(metadata.instigating_source.as_ref(),
+                                            Some(InstigatingSource::Path(source)) if source == &directory)
+                                });
+                                let changes_owner = children.iter().any(|child| {
+                                    child
+                                        .file_name()
+                                        .and_then(|name| name.to_str())
+                                        .is_some_and(|name| {
+                                            changes_folder(name) || name == ".luaurc"
+                                        })
+                                });
+                                if ordinary_directory && !changes_owner {
+                                    let mut entries = children
+                                        .iter()
+                                        .filter_map(|child| {
+                                            child.file_name().map(|name| directory.join(name))
+                                        })
+                                        .filter(|entry| tree.get_ids_at_path(entry).is_empty())
+                                        .collect::<Vec<_>>();
+                                    entries.sort_unstable();
+                                    if entries.len() > 1 {
+                                        for entry in entries {
+                                            let Some(prepared) = self.prepare_new_entry_patch(
+                                                &tree, *owner, &directory, &entry,
+                                            ) else {
+                                                continue;
+                                            };
+                                            if !prepared.patch.removed_instances.is_empty()
+                                                || !prepared.patch.updated_instances.is_empty()
+                                                || prepared.patch.added_instances.len() != 1
+                                                || prepared.patch.added_instances.iter().any(|addition| {
+                                                    addition.parent_id != *owner || !matches!(
+                                                        addition.instance.metadata.instigating_source.as_ref(),
+                                                        Some(InstigatingSource::Path(source)) if source == &entry
+                                                    )
+                                                })
+                                            {
+                                                continue;
+                                            }
+                                            // Held native moves need the ordinary identity-recovery path,
+                                            // not an early addition with a fresh instance ID.
+                                            let claimed = {
+                                                let mut pending = prepared
+                                                    .patch
+                                                    .added_instances
+                                                    .iter()
+                                                    .map(|addition| &addition.instance)
+                                                    .collect::<Vec<_>>();
+                                                let mut claimed = false;
+                                                while let Some(snapshot) = pending.pop() {
+                                                    if snapshot.source_identity.is_some_and(
+                                                        |identity| {
+                                                            !tree
+                                                                .source_identity_owners(&identity)
+                                                                .is_empty()
+                                                        },
+                                                    ) {
+                                                        claimed = true;
+                                                        break;
+                                                    }
+                                                    pending.extend(&snapshot.children);
+                                                }
+                                                claimed
+                                            };
+                                            if !claimed {
+                                                batch.append_additions(prepared);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            (
+                                !owners.is_empty(),
+                                (batch.patch.added_instances.len() > 1).then_some(batch),
+                            )
+                        };
+                        // The first child can create this directory. Retry on its next
+                        // sibling instead of losing the group's only refresh opportunity.
+                        if mapped {
+                            creation_parents.remove(parent);
+                        }
+                        if let Some(batch) = batch {
+                            let mut tree = self.tree.lock().unwrap();
+                            // Every addition has the same single directory owner.
+                            if let Err(error) = self.publish_filesystem_patches(
+                                &mut tree,
+                                vec![batch],
+                                1,
+                                None,
+                                |_, _| {},
+                            ) {
+                                log::error!("Cannot refresh project import mappings. {error:#}");
+                            }
+                        }
+                    }
+                }
+            }
             self.handle_vfs_event_with_pending(
                 event,
                 ordinary.as_slice(),
@@ -1205,14 +1336,21 @@ impl JobThreadContext {
         renames: &[ObservedRename],
         listings: &mut RenameDirectoryListings,
     ) -> bool {
-        if identity.is_some() && self.vfs.file_identity(created).ok().flatten() != identity {
-            return false;
-        }
         if [removed, created].iter().any(|path| {
             is_keep_file(path)
                 || self.is_in_state_directory(&VfsEvent::Remove(path.to_path_buf()))
                 || self.is_project_file(path)
         }) {
+            return false;
+        }
+        // Even refused identity recovery falls back to reading this destination.
+        // Native coverage must follow the move before an ancestor can mask rewatching.
+        let _ = self.vfs.commit_event(&VfsEvent::Rename {
+            from: removed.to_path_buf(),
+            to: created.to_path_buf(),
+            identity,
+        });
+        if identity.is_some() && self.vfs.file_identity(created).ok().flatten() != identity {
             return false;
         }
         let (Some(removed_parent), Some(removed_name)) = (removed.parent(), removed.file_name())
@@ -1283,7 +1421,6 @@ impl JobThreadContext {
             return false;
         }
         let context = tree.get_metadata(parent).unwrap().context.clone();
-        let _ = self.vfs.commit_event(&VfsEvent::Remove(removed.clone()));
         let Ok(Some(mut snapshot)) = snapshot_from_vfs(&context, &self.vfs, &created) else {
             return false;
         };
@@ -2439,16 +2576,18 @@ impl JobThreadContext {
                 break;
             }
             let keep = current.join(EMPTY_DIR_KEEP_NAME);
-            // The event can be late, so the folder must still hold something
-            // other than its marker, or the marker is still needed.
-            let has_contents = self.vfs.read_dir(current).is_ok_and(|mut entries| {
-                entries.any(|entry| entry.is_ok_and(|entry| !is_keep_file(entry.path())))
-            });
-            if !has_contents {
-                break;
-            }
             match self.vfs.read(&keep).with_not_found() {
                 Ok(Some(contents)) if contents.is_empty() => {
+                    // Most directories have no marker. Only enumerate when removal is
+                    // possible, and retain the marker if a late event finds it empty.
+                    #[cfg(test)]
+                    KEEP_DIRECTORY_LISTINGS.with(|count| count.set(count.get() + 1));
+                    let has_contents = self.vfs.read_dir(current).is_ok_and(|mut entries| {
+                        entries.any(|entry| entry.is_ok_and(|entry| !is_keep_file(entry.path())))
+                    });
+                    if !has_contents {
+                        break;
+                    }
                     if let Err(error) = self.vfs.remove_file(&keep).with_not_found() {
                         log::warn!("Could not remove \"{}\" ({error}).", keep.display());
                     }
@@ -10940,6 +11079,149 @@ mod tests {
             project: Arc::new(project).into(),
             sync_direction: None,
         }
+    }
+
+    #[test]
+    fn sibling_creation_batch_publishes_additions_together_and_retains_alias_events() {
+        for alias in [false, true] {
+            let project = serde_json::json!({"name":"Test", "tree": {
+                "$className":"Folder", "$path":"src",
+                "Alias": if alias { serde_json::json!({"$path":"src/Copied/Kept.luau"}) }
+                    else { serde_json::json!({"$className":"Folder"}) }
+            }})
+            .to_string();
+            let job = project_job(
+                "default.project.json",
+                &project,
+                vec![(
+                    "src",
+                    VfsSnapshot::dir([(
+                        "Copied",
+                        VfsSnapshot::dir([("Kept.luau", VfsSnapshot::file("return 0"))]),
+                    )]),
+                )],
+            );
+            let copied = find(&job, &["Copied"]);
+            let kept = find(&job, &["Copied", "Kept"]);
+            let alias_id = find(&job, &["Alias"]);
+            let cursor = job.message_queue.cursor();
+            let mut events = Vec::new();
+            for index in 0..32 {
+                let path = PathBuf::from(format!("/project/src/Copied/New{index}.luau"));
+                job.vfs.write(&path, format!("return {index}")).unwrap();
+                events.push(if alias {
+                    VfsEvent::Write(path)
+                } else {
+                    VfsEvent::Create(path)
+                });
+            }
+            job.vfs
+                .write("/project/src/Copied/Kept.luau", "return 99")
+                .unwrap();
+            let listings = KEEP_DIRECTORY_LISTINGS.with(|count| count.get());
+            job.handle_vfs_events(vec![VfsEvent::Batch(events)]);
+            assert_eq!(
+                KEEP_DIRECTORY_LISTINGS.with(|count| count.get()),
+                listings,
+                "Directories without markers must not be enumerated for marker cleanup"
+            );
+            let (_, messages) =
+                futures::executor::block_on(job.message_queue.subscribe(cursor)).unwrap();
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|patch| !patch.added.is_empty())
+                    .count(),
+                1
+            );
+            assert_eq!(
+                messages
+                    .iter()
+                    .map(|patch| patch.added.len())
+                    .sum::<usize>(),
+                32
+            );
+            {
+                let tree = job.tree.lock().unwrap();
+                for id in std::iter::once(kept).chain(alias.then_some(alias_id)) {
+                    assert_eq!(
+                        tree.get_instance(id)
+                            .unwrap()
+                            .properties()
+                            .get(&ustr("Source")),
+                        Some(&Variant::String("return 0".into())),
+                        "Grouped additions must not import unannounced sibling edits"
+                    );
+                }
+            }
+            job.handle_vfs_event(VfsEvent::Write("/project/src/Copied/Kept.luau".into()));
+            let tree = job.tree.lock().unwrap();
+            assert_eq!(tree.get_instance(copied).unwrap().children().len(), 33);
+            for id in std::iter::once(kept).chain(alias.then_some(alias_id)) {
+                assert_eq!(
+                    tree.get_instance(id)
+                        .unwrap()
+                        .properties()
+                        .get(&ustr("Source")),
+                    Some(&Variant::String("return 99".into()))
+                );
+            }
+            for index in 0..32 {
+                let id = tree
+                    .get_instance(copied)
+                    .unwrap()
+                    .children()
+                    .iter()
+                    .copied()
+                    .find(|id| tree.get_instance(*id).unwrap().name() == format!("New{index}"))
+                    .unwrap();
+                assert_eq!(
+                    tree.get_instance(id)
+                        .unwrap()
+                        .properties()
+                        .get(&ustr("Source")),
+                    Some(&Variant::String(format!("return {index}")))
+                );
+            }
+            let fresh = compute_changes(&tree, &job.vfs, tree.root().children()[0], false).unwrap();
+            assert_eq!(fresh, PatchSet::new());
+        }
+    }
+
+    #[test]
+    fn grouped_additions_leave_held_native_moves_on_identity_recovery_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src/Target")).unwrap();
+        std::fs::write(root.join("src/Original.luau"), "return 1").unwrap();
+        std::fs::write(root.join("src/Target/Kept.luau"), "return 2").unwrap();
+        std::fs::write(
+            root.join("default.project.json"),
+            r#"{"name":"Test","tree":{"$className":"Folder","$path":"src"}}"#,
+        )
+        .unwrap();
+        let job = disk_job_with_watch(root, true);
+        let original = find(&job, &["Original"]);
+        let target = find(&job, &["Target"]);
+        std::fs::rename(
+            root.join("src/Original.luau"),
+            root.join("src/Target/Moved.luau"),
+        )
+        .unwrap();
+        std::fs::write(root.join("src/Target/NewA.luau"), "return 3").unwrap();
+        std::fs::write(root.join("src/Target/NewB.luau"), "return 4").unwrap();
+        job.handle_vfs_events(
+            ["Moved", "NewA", "NewB"]
+                .into_iter()
+                .map(|name| VfsEvent::Create(root.join(format!("src/Target/{name}.luau"))))
+                .collect(),
+        );
+        assert_eq!(find(&job, &["Target", "Moved"]), original);
+        let tree = job.tree.lock().unwrap();
+        assert_eq!(tree.get_instance(original).unwrap().parent(), target);
+        assert_eq!(tree.get_instance(target).unwrap().children().len(), 4);
+        let fresh = compute_changes(&tree, &job.vfs, tree.root().children()[0], false).unwrap();
+        assert_eq!(fresh, PatchSet::new());
     }
 
     #[test]
@@ -25039,7 +25321,12 @@ mod tests {
                     "/project/src/Outer/New.luau"
                 };
                 job.vfs.write(created, "return 1").unwrap();
+                let listings = KEEP_DIRECTORY_LISTINGS.with(|count| count.get());
                 job.handle_vfs_event(VfsEvent::Create(created.into()));
+                assert_eq!(
+                    KEEP_DIRECTORY_LISTINGS.with(|count| count.get()) - listings,
+                    usize::from(deep) + usize::from(outer.is_empty())
+                );
 
                 let case = format!("deep {deep} outer {outer:?}");
                 assert_eq!(

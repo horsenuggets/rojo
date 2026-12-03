@@ -42,6 +42,19 @@ Making a new release? Simply add the new header with the version and date undern
   CLI now use the same pinned maintained DOM source, with per-access guards for custom
   properties and no instance reads when reporting unsupported property access.
 
+## `7.7.1-horse.2.22`
+
+* Preserved Studio redo after synced undo by avoiding empty history recordings for
+  metadata and unchanged acknowledgements, including NaN values, reordered tags, and skipped
+  properties, without skipping Source-context updates or replacement history.
+* Batched sibling script additions during large filesystem copies and checked for empty
+  `.gitkeep` markers before enumerating directories, preserving alias refreshes and markers
+  that are still needed.
+* Rearmed direct filesystem watches after atomic replacements and moved-subtree watches
+  after renames so subsequent edits remain observable without incidental parent scans.
+* Extended the live latency runner with filesystem-patch and instance-creation undo/redo
+  checks, and rejected destination checks that finish after their observation deadline.
+
 ## `7.7.1-horse.2.21`
 
 * Coalesced filesystem subtree deletion notifications into their containing directory
