@@ -36,6 +36,18 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 	step = step or noStep
 	ForwardSyncPolicy.validateVirtual(instanceMap.forwardSyncPolicy, virtualInstances, rootId, step)
 
+	-- Authorizing the property owner does not authorize its referents. Do not let
+	-- logging stringify references, nested tables, or their metamethods in this mode.
+	local function logValue(value)
+		if instanceMap.forwardSyncPolicy then
+			local kind = typeof(value)
+			if kind == "Instance" or type(value) == "table" or kind == "userdata" then
+				return "[Redacted value]"
+			end
+		end
+		return value
+	end
+
 	local patch = {
 		removed = {},
 		added = {},
@@ -142,8 +154,8 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 							"{}.{} changed from '{}' to '{}'",
 							instance:GetFullName(),
 							propertyName,
-							existingValue,
-							decodedValue
+							logValue(existingValue),
+							logValue(decodedValue)
 						)
 						changedProperties[propertyName] = virtualValue
 					end
@@ -152,7 +164,7 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 						"Failed to decode property {}.{}. Encoded property was: {:#?}",
 						virtualInstance.ClassName,
 						propertyName,
-						virtualValue
+						logValue(virtualValue)
 					)
 				end
 			else

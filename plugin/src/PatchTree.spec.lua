@@ -7,6 +7,9 @@ return function()
 	local ForwardSyncPolicy = require(Plugin.ForwardSyncPolicy)
 	local ServeSession = require(Plugin.ServeSession)
 	local RbxDom = require(Plugin.Parent.Packages.RbxDom)
+	local DisplayValue = require(Plugin.App.Components.PatchVisualizer.DisplayValue)
+	local Theme = require(Plugin.App.Theme)
+	local originalThemeWith, displayEnvironment, originalToString
 	local originalDescriptor
 	local createSourceSetter = require(Plugin.Reconciler.setSource)
 
@@ -16,12 +19,17 @@ return function()
 	beforeEach(function()
 		maps, instances = {}, {}
 		originalDescriptor = RbxDom.findCanonicalPropertyDescriptor
+		originalThemeWith = Theme.with
+		displayEnvironment = getfenv(DisplayValue)
+		originalToString = displayEnvironment.tostring
 		environment = getfenv(PatchTree.build)
 		originalOs, originalTask = environment.os, environment.task
 	end)
 
 	afterEach(function()
 		RbxDom.findCanonicalPropertyDescriptor = originalDescriptor
+		Theme.with = originalThemeWith
+		displayEnvironment.tostring = originalToString
 		environment.os, environment.task = originalOs, originalTask
 		for _, map in maps do
 			map:stop()
@@ -48,7 +56,7 @@ return function()
 				for _, entry in entries or {} do
 					expect(entry.Profiled).to.equal(false)
 				end
-				if waits == boundary then
+				if waits == boundary or (type(boundary) == "function" and boundary(waits)) then
 					coroutine.yield("building")
 				end
 			end,
@@ -107,7 +115,7 @@ return function()
 		private.Name = "Renamed exclusion"
 		local preview = { Changed = false, RemovedParents = {} }
 		local session = setmetatable({ __forwardSyncPolicy = policy, __forwardPreview = preview }, ServeSession)
-		return session:__patchTreeGuard(preview), private
+		return session:__patchTreeGuard(preview), private, preview
 	end
 
 	for _, drift in { false, true } do
@@ -242,6 +250,225 @@ return function()
 			expect(Timer._entries[coroutine.running()]).to.equal(nil)
 		end)
 	end
+
+	local function display(value)
+		-- Exercise the real deferred formatter without mounting a Studio UI.
+		Theme.with = function(callback)
+			return callback({
+				Font = {},
+				TextSize = { Body = 14 },
+				BorderedContainer = { BorderColor = Color3.new() },
+			})
+		end
+		return DisplayValue({ value = value, transparency = 0, textColor = Color3.new() })
+	end
+
+	for _, location in { "current", "incoming", "added", "metadata fallback" } do
+		it(`should freeze a public {location} referent before delayed display after a private move`, function()
+			local map, _, parent = fixture()
+			map:insert("PARENT", parent)
+			local guard, private = protectedGuard()
+			local referent = Instance.new("Folder")
+			referent.Name = "Public referent"
+			table.insert(instances, referent)
+			map:insert("REFERENCE", referent)
+			RbxDom.findCanonicalPropertyDescriptor = function()
+				return {
+					read = function()
+						return true, if location == "current" then referent else "Before"
+					end,
+				}
+			end
+			local patch = PatchSet.newEmpty()
+			local incoming = if location == "current" then { String = "After" } else { Ref = "REFERENCE" }
+			if location == "added" then
+				patch.added.NEW =
+					{ Id = "NEW", ClassName = "ObjectValue", Name = "Added", Properties = { Value = incoming } }
+			else
+				table.insert(patch.updated, { id = "SCRIPT", changedProperties = { Value = incoming } })
+			end
+			local tree = if location == "metadata fallback"
+				then PatchTree.updateMetadata(nil, patch, map, PatchSet.newEmpty(), nil, guard)
+				else PatchTree.build(patch, map, { "Property", "Current", "Incoming" }, nil, guard)
+			local row = tree:getNode(if location == "added" then "NEW" else "SCRIPT").changeList[2]
+			local value = row[if location == "current" then 2 else 3]
+			referent.Parent = private
+			referent.Name = "Private renamed referent"
+			local liveFormats = 0
+			displayEnvironment.tostring = function(item)
+				if typeof(item) == "Instance" then
+					liveFormats += 1
+					error("Deferred display must not stringify live Instances.")
+				end
+				return originalToString(item)
+			end
+			expect(display(value).props.Text).to.equal("Public referent")
+			expect(liveFormats).to.equal(0)
+			expect(table.isfrozen(value)).to.equal(true)
+		end)
+	end
+
+	it("should snapshot nested reference values and keys without retaining table metamethods", function()
+		local map, _, parent = fixture()
+		map:insert("PARENT", parent)
+		local guard, private = protectedGuard()
+		local referent = Instance.new("Folder")
+		referent.Name = "Public key"
+		table.insert(instances, referent)
+		local metamethods = 0
+		local nested = setmetatable({ [referent] = { referent } }, {
+			__tostring = function()
+				metamethods += 1
+				return tostring(referent)
+			end,
+			__iter = function()
+				metamethods += 1
+				error("Display snapshots must use raw iteration.")
+			end,
+		})
+		local current = { nested, "Primitive", false, Color3.new(1, 0, 0) }
+		RbxDom.findCanonicalPropertyDescriptor = function()
+			return {
+				read = function()
+					return true, current
+				end,
+			}
+		end
+		local patch = PatchSet.newEmpty()
+		table.insert(patch.updated, { id = "SCRIPT", changedProperties = { Value = { String = "After" } } })
+		local tree = PatchTree.build(patch, map, { "Property", "Current", "Incoming" }, nil, guard)
+		local captured = tree:getNode("SCRIPT").changeList[2][2]
+		referent.Parent = private
+		referent.Name = "Private key"
+		current[2] = "Later edit"
+		local key, array = next(captured[1])
+		expect(typeof(key)).to.equal("table")
+		expect(tostring(key)).to.equal("Public key")
+		expect(display(array).props.Text).to.equal("{ Public key }")
+		expect(captured[2]).to.equal("Primitive")
+		expect(captured[3]).to.equal(false)
+		expect(typeof(captured[4])).to.equal("Color3")
+		expect(display(captured[4]).elements.Blot.props.BackgroundColor3).to.equal(current[4])
+		expect(table.isfrozen(captured)).to.equal(true)
+		expect(table.isfrozen(captured[1])).to.equal(true)
+		expect(table.isfrozen(array)).to.equal(true)
+		expect(getmetatable(captured[1])).to.equal(nil)
+		expect(metamethods).to.equal(0)
+	end)
+
+	it("should refuse a protected referent hidden in a nested table key", function()
+		local map, _, parent = fixture()
+		map:insert("PARENT", parent)
+		local guard, private = protectedGuard()
+		local reference = Instance.new("Folder")
+		reference.Parent = private
+		RbxDom.findCanonicalPropertyDescriptor = function()
+			return {
+				read = function()
+					return true, { [{ reference }] = "Value" }
+				end,
+			}
+		end
+		local patch = PatchSet.newEmpty()
+		table.insert(patch.updated, { id = "SCRIPT", changedProperties = { Value = { String = "After" } } })
+		expect(function()
+			PatchTree.build(patch, map, nil, nil, guard)
+		end).to.throw()
+		expect(Timer._entries[coroutine.running()]).to.equal(nil)
+	end)
+
+	for _, invalidation in { "private referent", "stale preview" } do
+		it(`should reject the whole snapshot after a yield with a {invalidation}`, function()
+			local map, _, parent = fixture()
+			map:insert("PARENT", parent)
+			local guard, private, preview = protectedGuard()
+			local reference = Instance.new("Folder")
+			table.insert(instances, reference)
+			RbxDom.findCanonicalPropertyDescriptor = function()
+				return {
+					read = function()
+						return true, reference
+					end,
+				}
+			end
+			local checks, paused = 0, false
+			local function capturedGuard(item)
+				guard(item)
+				if item == reference then
+					checks += 1
+				end
+			end
+			controlClock(function()
+				if checks >= 3 and not paused then
+					paused = true
+					return true
+				end
+				return false
+			end)
+			local patch = PatchSet.newEmpty()
+			table.insert(patch.updated, { id = "SCRIPT", changedProperties = { Value = { String = "After" } } })
+			local success, tree
+			local thread = coroutine.create(function()
+				success, tree = pcall(PatchTree.build, patch, map, nil, nil, capturedGuard)
+			end)
+			expect(resume(thread)).to.equal("building")
+			if invalidation == "private referent" then
+				reference.Parent = private
+			else
+				preview.Changed = true
+			end
+			resume(thread)
+			expect(success).to.equal(false)
+			expect(typeof(tree)).to.equal("string")
+			expect(Timer._entries[thread]).to.equal(nil)
+		end)
+	end
+
+	it("should refuse oversized display tables without returning partial data", function()
+		local map, _, parent = fixture()
+		map:insert("PARENT", parent)
+		local guard = protectedGuard()
+		RbxDom.findCanonicalPropertyDescriptor = function()
+			return {
+				read = function()
+					return true, table.create(10001, false)
+				end,
+			}
+		end
+		local patch = PatchSet.newEmpty()
+		table.insert(patch.updated, { id = "SCRIPT", changedProperties = { Value = { String = "After" } } })
+		expect(function()
+			PatchTree.build(patch, map, nil, nil, guard)
+		end).to.throw()
+		expect(Timer._entries[coroutine.running()]).to.equal(nil)
+	end)
+
+	it("should preserve ordinary live reference display and primitive visualizations", function()
+		local map, _, parent = fixture()
+		map:insert("PARENT", parent)
+		local reference = Instance.new("Folder")
+		reference.Name = "Ordinary referent"
+		table.insert(instances, reference)
+		RbxDom.findCanonicalPropertyDescriptor = function()
+			return {
+				read = function()
+					return true, reference
+				end,
+			}
+		end
+		local patch = PatchSet.newEmpty()
+		table.insert(patch.updated, { id = "SCRIPT", changedProperties = { Value = { String = "After" } } })
+		local tree = PatchTree.build(patch, map, { "Property", "Current", "Incoming" })
+		expect(tree:getNode("SCRIPT").changeList[2][2]).to.equal(reference)
+		expect(display(reference).props.Text).to.equal("Ordinary referent")
+		expect(display("Words\nmore").props.Text).to.equal('"Words more"')
+		expect(display(false).props.Text).to.equal("false")
+		expect(display({ "Words", 2 }).props.Text).to.equal('{ "Words", 2 }')
+		local color = Color3.new(1, 0, 0)
+		local fragment = display(color)
+		expect(fragment.elements.Blot.props.BackgroundColor3).to.equal(color)
+		expect(fragment.elements.Label.props.Text).to.equal("255, 0, 0")
+	end)
 
 	for _, phase in { "updated", "removed", "added" } do
 		for _, boundary in { 1, 2 } do

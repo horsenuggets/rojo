@@ -15,6 +15,8 @@ local Timer = require(Plugin.Timer)
 local Types = require(Plugin.Types)
 local decodeValue = require(Plugin.Reconciler.decodeValue)
 local getProperty = require(Plugin.Reconciler.getProperty)
+local MAX_VALUE_DEPTH = 64
+local MAX_VALUE_ITEMS = 10000
 
 local function yieldIfNeeded(clock)
 	if os.clock() - clock > 1 / 20 then
@@ -218,24 +220,27 @@ local function render(isCurrent, checkAccess, callback)
 				observed[value] = true
 			elseif type(value) == "table" then
 				-- Property values can contain references, not just scalar Instances.
-				local seen = {}
-				local function visit(items)
-					if seen[items] then
-						return
-					end
-					seen[items] = true
-					for key, item in items do
-						if typeof(key) == "Instance" then
-							check(key)
-						end
-						if typeof(item) == "Instance" then
-							check(item)
-						elseif type(item) == "table" then
-							visit(item)
+				local seen, count, clock = {}, 0, os.clock()
+				local function visit(item, valueDepth)
+					clock = yieldIfNeeded(clock)
+					check()
+					count += 1
+					assert(
+						count <= MAX_VALUE_ITEMS and valueDepth <= MAX_VALUE_DEPTH,
+						"Patch value exceeds display limits."
+					)
+					if typeof(item) == "Instance" then
+						check(item)
+					elseif type(item) == "table" and not seen[item] then
+						seen[item] = true
+						-- Raw iteration never invokes a supplied __iter or __index.
+						for key, child in next, item do
+							visit(key, valueDepth + 1)
+							visit(child, valueDepth + 1)
 						end
 					end
 				end
-				visit(value)
+				visit(value, 0)
 			end
 		end
 	end
@@ -268,7 +273,7 @@ end
 
 -- Builds a new tree from a patch and instanceMap. The optional access guard is tied
 -- to the original preview, independently of the App's ownership predicate.
-local function build(patch, instanceMap, changeListHeaders, check, fence, start, stop)
+local function build(patch, instanceMap, changeListHeaders, check, fence, start, stop, snapshotValues)
 	check()
 	start("PatchTree.build")
 	local clock = os.clock()
@@ -277,6 +282,53 @@ local function build(patch, instanceMap, changeListHeaders, check, fence, start,
 		local value = instance[property]
 		check(value)
 		return value
+	end
+	local function snapshot(value)
+		if not snapshotValues then
+			return value
+		end
+		local seen, count = {}, 0
+		local function textValue(text)
+			-- DisplayValue already supports table text representations. This immutable
+			-- wrapper captures only text, never the referent or a caller's metamethod.
+			return table.freeze(setmetatable(
+				{},
+				table.freeze({
+					__tostring = function()
+						return text
+					end,
+				})
+			))
+		end
+		local function copy(item, depth)
+			clock = yieldIfNeeded(clock)
+			check()
+			count += 1
+			assert(count <= MAX_VALUE_ITEMS and depth <= MAX_VALUE_DEPTH, "Patch value exceeds display limits.")
+			local kind = typeof(item)
+			if kind == "Instance" then
+				check(item)
+				local name = item.Name
+				check(item)
+				return textValue((string.gsub(name, "%s", " ")))
+			elseif type(item) == "table" then
+				if seen[item] then
+					return seen[item]
+				end
+				local result = {}
+				seen[item] = result
+				for key, child in next, item do
+					result[copy(key, depth + 1)] = copy(child, depth + 1)
+				end
+				return table.freeze(result)
+			elseif kind == "userdata" or kind == "function" or kind == "thread" then
+				return textValue("[Unsupported value]")
+			end
+			-- Roblox value datatypes are immutable. Retain Color3 in particular so
+			-- the existing color blot and other scalar visualizations still work.
+			return item
+		end
+		return copy(value, 0)
 	end
 	local pending = {}
 	local renderMap = {
@@ -389,7 +441,7 @@ local function build(patch, instanceMap, changeListHeaders, check, fence, start,
 			local changeIndex = 0
 			local function addProp(prop: string, current: any?, incoming: any?, metadata: any?)
 				changeIndex += 1
-				changeList[changeIndex] = { prop, current, incoming, metadata }
+				changeList[changeIndex] = { prop, snapshot(current), snapshot(incoming), metadata }
 			end
 
 			-- Gather the changes
@@ -522,7 +574,7 @@ local function build(patch, instanceMap, changeListHeaders, check, fence, start,
 			local changeIndex = 0
 			local function addProp(prop: string, incoming: any)
 				changeIndex += 1
-				changeList[changeIndex] = { prop, "N/A", incoming }
+				changeList[changeIndex] = { prop, "N/A", snapshot(incoming) }
 			end
 
 			for prop, incoming in change.Properties do
@@ -578,14 +630,14 @@ end
 
 function PatchTree.build(patch, instanceMap, changeListHeaders, isCurrent, checkAccess)
 	return render(isCurrent, checkAccess, function(check, fence, start, stop)
-		return build(patch, instanceMap, changeListHeaders, check, fence, start, stop)
+		return build(patch, instanceMap, changeListHeaders, check, fence, start, stop, checkAccess ~= nil)
 	end)
 end
 
 -- Updates the metadata of a tree with the unapplied patch and currently existing instances
 -- Builds a new tree from the data if one isn't provided
 -- Always returns a new tree for immutability purposes in Roact
-local function updateMetadata(tree, patch, instanceMap, unappliedPatch, check, fence, start, stop)
+local function updateMetadata(tree, patch, instanceMap, unappliedPatch, check, fence, start, stop, snapshotValues)
 	check()
 	start("PatchTree.updateMetadata")
 	if tree then
@@ -593,7 +645,7 @@ local function updateMetadata(tree, patch, instanceMap, unappliedPatch, check, f
 		-- for immutable comparison checks in Roact
 		tree = table.clone(tree)
 	else
-		tree = build(patch, instanceMap, nil, check, fence, start, stop)
+		tree = build(patch, instanceMap, nil, check, fence, start, stop, snapshotValues)
 	end
 	-- Cached values may have become private since the precommit render too.
 	tree:forEach(function(node)
@@ -721,7 +773,7 @@ end
 
 function PatchTree.updateMetadata(tree, patch, instanceMap, unappliedPatch, isCurrent, checkAccess)
 	return render(isCurrent, checkAccess, function(check, fence, start, stop)
-		return updateMetadata(tree, patch, instanceMap, unappliedPatch, check, fence, start, stop)
+		return updateMetadata(tree, patch, instanceMap, unappliedPatch, check, fence, start, stop, checkAccess ~= nil)
 	end)
 end
 
