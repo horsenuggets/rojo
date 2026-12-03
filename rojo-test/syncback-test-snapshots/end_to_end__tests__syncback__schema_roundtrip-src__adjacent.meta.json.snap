@@ -5,7 +5,14 @@ expression: src/adjacent.meta.json
 {
     "$schema": "rojo/adjacent-meta",
     "properties": {
-        "ScriptGuid": "{97D3C9B3-7013-42B1-9C04-8BEE81272E94}"
+        "Capabilities": {
+            "SecurityCapabilities": 0
+        },
+        "LinkedSource": "",
+        "Sandboxed": false,
+        "ScriptGuid": "{97D3C9B3-7013-42B1-9C04-8BEE81272E94}",
+        "SourceAssetId": -1,
+        "Tags": []
     },
     "attributes": {
         "trigger_reserialization": true

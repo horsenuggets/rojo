@@ -16,7 +16,14 @@ use std::{
 
 use futures::{sink::SinkExt, stream::StreamExt};
 use hyper::{body, Body, Method, Request, Response, StatusCode};
-use hyper_tungstenite::{is_upgrade_request, tungstenite::Message, upgrade, HyperWebsocket};
+use hyper_tungstenite::{
+    is_upgrade_request,
+    tungstenite::{
+        protocol::{frame::coding::CloseCode, CloseFrame},
+        Message,
+    },
+    upgrade, HyperWebsocket,
+};
 use opener::OpenError;
 use rbx_dom_weak::{
     types::{Ref, Variant},
@@ -759,7 +766,12 @@ impl ApiService {
             );
         }
 
-        let mut response_dom = WeakDom::new(InstanceBuilder::new("Folder"));
+        // Transport-owned carriers intentionally have empty attributes, independent of
+        // any requested instance's authored column. No reflection default is inferred.
+        let mut response_dom = WeakDom::new(
+            InstanceBuilder::new("Folder")
+                .with_property("Attributes", rbx_dom_weak::types::Attributes::new()),
+        );
 
         let tree = self.serve_session.tree();
         if let Err(error) = self.serve_session.validate_forward_tree(&tree) {
@@ -780,6 +792,7 @@ impl ApiService {
                     response_dom.root_ref(),
                     InstanceBuilder::new("ObjectValue")
                         .with_name(id.to_string())
+                        .with_property("Attributes", rbx_dom_weak::types::Attributes::new())
                         .with_property("Value", clone),
                 );
 
@@ -801,7 +814,16 @@ impl ApiService {
         drop(tree);
 
         let mut source = Vec::new();
-        rbx_binary::to_writer(&mut source, &response_dom, &[response_dom.root_ref()]).unwrap();
+        if let Err(error) =
+            rbx_binary::to_writer(&mut source, &response_dom, &[response_dom.root_ref()])
+        {
+            return msgpack(
+                ErrorResponse::internal_error(format!(
+                    "Cannot serialize requested instances. {error}"
+                )),
+                StatusCode::INTERNAL_SERVER_ERROR,
+            );
+        }
 
         msgpack_ok(SerializeResponse {
             session_id: self.serve_session.session_id(),
@@ -1049,13 +1071,13 @@ async fn handle_websocket_subscription(
                 match result {
                     Ok((new_cursor, messages)) => {
                         if !messages.is_empty() {
-                            let msgpack_message = {
+                            let msgpack_message = (|| -> anyhow::Result<Vec<u8>> {
                                 let tree = tree_handle.lock().unwrap();
                                 serve_session.validate_forward_tree(&tree)?;
                                 let api_messages = messages
                                     .into_iter()
-                                    .map(|patch| SubscribeMessage::from_patch_update(&tree, patch))
-                                    .collect();
+                                    .map(|patch| SubscribeMessage::try_from_patch_update(&tree, patch))
+                                    .collect::<anyhow::Result<Vec<_>>>()?;
 
                                 let response = SocketPacket {
                                     session_id,
@@ -1066,7 +1088,17 @@ async fn handle_websocket_subscription(
                                     }),
                                 };
 
-                                serialize_msgpack(response)?
+                                serialize_msgpack(response)
+                            })();
+                            let msgpack_message = match msgpack_message {
+                                Ok(message) => message,
+                                Err(error) => {
+                                    let _ = websocket.send(Message::Close(Some(CloseFrame {
+                                        code: CloseCode::Error,
+                                        reason: "Subscription cannot represent a requested change.".into(),
+                                    }))).await;
+                                    return Err(error);
+                                }
                             };
 
                             log::debug!("Sending batch of messages over WebSocket subscription");
@@ -1226,6 +1258,77 @@ mod tests {
             Some(Variant::Ref(ids["B"]))
         );
         assert!(!updates.contains_key(&ids["Unrelated"]));
+    }
+
+    #[tokio::test]
+    async fn binary_serialization_refuses_unknown_cells_without_mutating_or_stopping_session() {
+        use memofs::{InMemoryFs, Vfs, VfsSnapshot};
+
+        let mut backend = InMemoryFs::new();
+        backend
+            .load_snapshot(
+                "/project",
+                VfsSnapshot::dir([(
+                    "default.project.json",
+                    VfsSnapshot::file(
+                        r#"{"name":"Incomplete","tree":{"$className":"Folder",
+                            "Authored":{"$className":"NumberValue","$properties":{"Value":7}},
+                            "Unknown":{"$className":"NumberValue"}}}"#,
+                    ),
+                )]),
+            )
+            .unwrap();
+        let session = Arc::new(ServeSession::new(Vfs::new(backend), "/project").unwrap());
+        let ids: Vec<_> = {
+            let tree = session.tree();
+            tree.descendants(tree.get_root_id())
+                .filter(|instance| instance.class_name() == ustr("NumberValue"))
+                .map(|instance| instance.id())
+                .collect()
+        };
+        assert_eq!(ids.len(), 2);
+        for (ids, expected) in [
+            (ids, StatusCode::INTERNAL_SERVER_ERROR),
+            (Vec::new(), StatusCode::OK),
+        ] {
+            let request = SerializeRequest {
+                session_id: session.session_id(),
+                ids: ids.into_iter().collect(),
+            };
+            let response = call(
+                session.clone(),
+                "127.0.0.1:1".parse().unwrap(),
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/serialize")
+                    .body(Body::from(serialize_msgpack(&request).unwrap()))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), expected);
+            let bytes = body::to_bytes(response.into_body()).await.unwrap();
+            if expected == StatusCode::INTERNAL_SERVER_ERROR {
+                let error: serde_json::Value = deserialize_msgpack(&bytes).unwrap();
+                assert_eq!(error["kind"], "InternalError");
+                assert!(
+                    error["details"]
+                        .as_str()
+                        .unwrap()
+                        .contains("NumberValue.Value"),
+                    "{error}"
+                );
+            } else {
+                let response: SerializeResponse = deserialize_msgpack(&bytes).unwrap();
+                assert_eq!(response.session_id, session.session_id());
+                rbx_binary::from_reader(response.model_contents.as_slice()).unwrap();
+            }
+        }
+        let tree = session.tree();
+        let unknown = tree
+            .descendants(tree.get_root_id())
+            .find(|instance| instance.name() == "Unknown")
+            .unwrap();
+        assert!(!unknown.properties().contains_key(&ustr("Value")));
     }
 
     fn recovery_session() -> (tempfile::TempDir, Arc<ServeSession>, Ref) {

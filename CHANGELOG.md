@@ -37,10 +37,12 @@ Making a new release? Simply add the new header with the version and date undern
   attached exports instead of treating capture exclusions as forward-sync protection.
   A rejected intermediate filesystem revision invalidates its session even after repair,
   preventing lagging subscribers from receiving its queued transitions.
-* Preserved authored native property values with established concrete defaults, including
-  mixed particle-emitter schemas and marker-backed external references. The plugin and
-  CLI now use the same pinned maintained DOM source, with per-access guards for custom
-  properties and no instance reads when reporting unsupported property access.
+* Preserved authored native property values without inferring unavailable defaults,
+  including mixed particle-emitter schemas, explicit empty attribute maps, and marker-backed
+  external references. Unsupported property resets fail visibly rather than disappearing
+  from successful acknowledgements. The plugin and CLI use the same pinned maintained DOM
+  source, with per-access guards for custom properties and no instance reads when reporting
+  unsupported property access.
 
 ## `7.7.1-horse.2.22`
 

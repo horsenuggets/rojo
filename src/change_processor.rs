@@ -175,7 +175,7 @@ impl ChangeProcessor {
                         },
                         recv(tree_mutation_receiver) -> mutation => {
                             let mutation = mutation?;
-                            let (mut result, acknowledgement) = task.handle_write_with_operation(
+                            let (result, acknowledgement) = task.handle_write_with_operation(
                                 mutation.patch_set,
                                 &mutation.additions,
                                 mutation.message_cursor,
@@ -186,10 +186,8 @@ impl ChangeProcessor {
                                     source_baselines: Some(&mutation.source_baselines),
                                 },
                             );
-                            // Freeze wire defaults and stamp completion before this worker
-                            // handles another disk event or write. Later publications are not
-                            // this result's echoes.
-                            materialize_accepted_properties(&task.tree.lock().unwrap(), &mut result.0);
+                            // Stamp completion before this worker handles another disk event
+                            // or write. Later publications are not this result's echoes.
                             let cursor = task.message_queue.cursor();
                             let _ = mutation.result_sender.send((result, cursor, acknowledgement));
                         },
@@ -3070,17 +3068,18 @@ impl JobThreadContext {
                         let database = rbx_reflection_database::get().unwrap();
                         for mut update in local_updates {
                             let instance = tree.get_instance(update.id);
-                            let defaults = instance
-                                .and_then(|instance| {
-                                    database.classes.get(instance.class_name().as_str())
-                                })
-                                .map(|class| &class.default_properties);
+                            let class = instance.and_then(|instance| {
+                                database.classes.get(instance.class_name().as_str())
+                            });
                             // Successful serialization can still omit a path or an
                             // unsupported property. Acknowledge only the refreshed
                             // durable value, never merely a successful batch.
                             let mut corrections = UstrMap::new();
                             update.changed_properties.retain(|property, requested| {
-                                let default = defaults.and_then(|values| values.get(property.as_str()));
+                                let default = class.and_then(|class| match class.concrete_default(property.as_str()) {
+                                    rbx_reflection::DefaultPropertyEvidence::Captured(value) => Some(value),
+                                    _ => None,
+                                });
                                 let saved_property = instance.and_then(|instance| instance.properties().get(property));
                                 let saved = saved_property.or(default);
                                 let intended = requested.clone().map(normalize_json_variant).map(|value| {
@@ -3486,6 +3485,7 @@ impl JobThreadContext {
         }
         messages.release_hidden_properties(&tree, &mut conflicts);
         conflicts.added_instances.extend(deletion_conflicts);
+        errors.extend(materialize_accepted_properties(&tree, &mut accepted));
         if let Some(operation_id) = context.causal.operation_id {
             crate::message_queue::attribute_source_operations(
                 &mut messages.entries,
@@ -6278,10 +6278,13 @@ impl JobThreadContext {
             return;
         }
         let database = rbx_reflection_database::get().unwrap();
-        let defaults = database
-            .classes
-            .get(instance.class_name().as_str())
-            .map(|class| &class.default_properties);
+        let class = database.classes.get(instance.class_name().as_str());
+        let captured_default = |key: &Ustr| {
+            class.and_then(|class| match class.concrete_default(key.as_str()) {
+                rbx_reflection::DefaultPropertyEvidence::Captured(value) => Some(value),
+                _ => None,
+            })
+        };
         let payload_property =
             file_payload_property(owner.class_name().as_str(), owner.metadata().middleware);
         let requested_update = update;
@@ -6289,7 +6292,7 @@ impl JobThreadContext {
         for (key, value) in &mut normalized_update.changed_properties {
             if let Some(original) = value {
                 let normalized = normalize_json_variant(original.clone());
-                let default = defaults.and_then(|values| values.get(key.as_str()));
+                let default = captured_default(key);
                 *value = if same_value(Some(&normalized), default)
                     && key != "Source"
                     && Some(*key) != payload_property
@@ -6334,7 +6337,7 @@ impl JobThreadContext {
         // Syncback omits only exact native defaults. An omitted default and its
         // explicit value must compare identically, but nonzero neighbors must persist.
         for (key, studio_value) in &update.changed_properties {
-            let default = defaults.and_then(|values| values.get(key.as_str()));
+            let default = captured_default(key);
             let baseline_value = instance.properties().get(key).or(default);
             let disk_value = disk_properties.get(key).or(default);
             match decide_property_write(
@@ -6405,7 +6408,7 @@ impl JobThreadContext {
             });
         }
         for (key, studio_value) in &update.changed_properties {
-            let default = defaults.and_then(|values| values.get(key.as_str()));
+            let default = captured_default(key);
             let disk_value = disk_properties.get(key);
             if !accepted_properties.contains_key(key)
                 && !same_value(disk_value.or(default), studio_value.as_ref().or(default))
@@ -14795,18 +14798,18 @@ mod tests {
             assert_eq!(accepted.updated_instances.len(), 1);
             assert_eq!(
                 accepted.updated_instances[0].changed_properties[&ustr("Archivable")],
-                None
+                Some(Variant::Bool(true))
             );
             let disk: serde_json::Value =
                 serde_json::from_str(&job.vfs.read_to_string(&project_path).unwrap()).unwrap();
-            assert_ne!(disk["tree"]["Child"]["$properties"]["Archivable"], false);
+            assert_eq!(disk["tree"]["Child"]["$properties"]["Archivable"], true);
             let tree = job.tree.lock().unwrap();
-            assert_ne!(
+            assert_eq!(
                 tree.get_instance(id)
                     .unwrap()
                     .properties()
                     .get(&ustr("Archivable")),
-                Some(&Variant::Bool(false))
+                Some(&Variant::Bool(true))
             );
             let owner = tree
                 .get_instance(tree.get_instance(id).unwrap().parent())
@@ -23061,11 +23064,10 @@ mod tests {
         assert_eq!(read_text(&job.vfs, "/project/Saver/init.server.luau"), None);
     }
 
-    /// Adjacent JSONC metadata is named after the script's stem, so edits go to
-    /// `Foo.meta.jsonc` rather than a competing `Foo.meta.json`. Clearing its
-    /// last value rewrites it instead of writing nothing and reporting Saved.
+    /// Clearing the last JSONC value still rewrites its exact sidecar. An unknown
+    /// native reset must report the completed disk effect without acknowledging it.
     #[test]
-    fn adjacent_jsonc_metadata_is_rewritten_when_its_last_value_clears() {
+    fn adjacent_jsonc_metadata_is_rewritten_when_its_reset_cannot_be_acknowledged() {
         let (job, id) = script_job(
             vec![
                 ("Foo.server.luau", VfsSnapshot::file("print('foo')")),
@@ -23090,9 +23092,14 @@ mod tests {
             }],
             ..PatchSet::new()
         });
-        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].property.as_deref(), Some("Disabled"));
+        assert!(errors[0].message.contains("not acknowledged"));
         assert_eq!(conflicts, PatchSet::new());
         assert_eq!(accepted.updated_instances.len(), 1);
+        assert!(!accepted.updated_instances[0]
+            .changed_properties
+            .contains_key(&ustr("Disabled")));
         let meta = read_text(&job.vfs, "/project/Foo.meta.jsonc").unwrap();
         assert!(!meta.contains("Disabled"), "{meta}");
         assert_eq!(read_text(&job.vfs, "/project/Foo.meta.json"), None);

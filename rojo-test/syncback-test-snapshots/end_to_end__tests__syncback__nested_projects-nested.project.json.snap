@@ -9,11 +9,27 @@ expression: nested.project.json
         "BoolValue": {
             "$className": "BoolValue",
             "$properties": {
+                "Capabilities": {
+                    "SecurityCapabilities": 0
+                },
+                "Sandboxed": false,
+                "SourceAssetId": -1,
+                "Tags": [],
                 "Value": true
-            }
+            },
+            "$attributes": {}
         },
         "StringValue": {
             "$path": "string_value.txt"
-        }
+        },
+        "$properties": {
+            "Capabilities": {
+                "SecurityCapabilities": 0
+            },
+            "Sandboxed": false,
+            "SourceAssetId": -1,
+            "Tags": []
+        },
+        "$attributes": {}
     }
 }

@@ -8,6 +8,7 @@ use rbx_dom_weak::{
     types::{Ref, Variant},
     Instance, Ustr, WeakDom,
 };
+use rbx_reflection::DefaultPropertyEvidence;
 use std::collections::HashMap;
 
 use crate::{variant_eq::variant_eq_exact, Project};
@@ -137,7 +138,9 @@ fn hash_inst_prefilled<'inst>(
     if let Some(descriptor) = descriptor {
         for (name, value) in prop_list.drain(..) {
             hasher.update(name.as_bytes());
-            if let Some(default) = descriptor.default_properties.get(name.as_str()) {
+            if let DefaultPropertyEvidence::Captured(default) =
+                descriptor.concrete_default(name.as_str())
+            {
                 if !variant_eq_exact(default, value) {
                     hash_value(&mut hasher, value)
                 }

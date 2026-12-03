@@ -7,10 +7,17 @@ expression: default.project.json
     "tree": {
         "$className": "BinaryStringValue",
         "$properties": {
+            "Capabilities": {
+                "SecurityCapabilities": 0
+            },
+            "Sandboxed": false,
+            "SourceAssetId": -1,
+            "Tags": [],
             "Value": {
                 "BinaryString": "Rojo/is/cool"
             }
-        }
+        },
+        "$attributes": {}
     },
     "syncbackRules": {
         "syncUnscriptable": true

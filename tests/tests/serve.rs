@@ -1878,18 +1878,13 @@ fn canonical_sound_writes_replace_authored_aliases_on_disk() {
             } else {
                 &json["properties"]
             };
-            if value == 10.0 {
-                assert!(properties.get("RollOffMinDistance").is_none(), "{contents}");
-            } else {
-                assert_eq!(properties["RollOffMinDistance"], value, "{contents}");
-            }
+            assert_eq!(properties["RollOffMinDistance"], value, "{contents}");
             let readback = session.get_api_read(id).unwrap();
-            let actual = readback.instances[&id]
-                .properties
-                .get(&ustr("RollOffMinDistance"))
-                .map(|value| value.as_ref().clone())
-                .unwrap_or(Variant::Float32(10.0));
-            assert_eq!(actual, Variant::Float32(value), "{storage}");
+            assert_eq!(
+                readback.instances[&id].properties[&ustr("RollOffMinDistance")].as_ref(),
+                &Variant::Float32(value),
+                "{storage}"
+            );
         }
     }
 }

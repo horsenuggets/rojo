@@ -5,8 +5,14 @@ expression: src/dir_with_meta/init.meta.json
 {
     "className": "Configuration",
     "properties": {
+        "Capabilities": {
+            "SecurityCapabilities": 0
+        },
+        "Sandboxed": false,
+        "SourceAssetId": -1,
         "Tags": [
             "This tag on dir_with_meta"
         ]
-    }
+    },
+    "attributes": {}
 }

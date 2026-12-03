@@ -8,13 +8,38 @@ expression: default.project.json
     "tree": {
         "$className": "Folder",
         "src": {
+            "$properties": {
+                "Capabilities": {
+                    "SecurityCapabilities": 0
+                },
+                "Sandboxed": false,
+                "SourceAssetId": -1,
+                "Tags": []
+            },
+            "$attributes": {},
             "$path": "src"
         },
         "trigger_reserialization": {
             "$className": "BoolValue",
             "$properties": {
+                "Capabilities": {
+                    "SecurityCapabilities": 0
+                },
+                "Sandboxed": false,
+                "SourceAssetId": -1,
+                "Tags": [],
                 "Value": true
-            }
-        }
+            },
+            "$attributes": {}
+        },
+        "$properties": {
+            "Capabilities": {
+                "SecurityCapabilities": 0
+            },
+            "Sandboxed": false,
+            "SourceAssetId": -1,
+            "Tags": []
+        },
+        "$attributes": {}
     }
 }

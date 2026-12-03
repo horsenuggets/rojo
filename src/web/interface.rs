@@ -70,7 +70,10 @@ pub struct SubscribeMessage<'a> {
 }
 
 impl<'a> SubscribeMessage<'a> {
-    pub(crate) fn from_patch_update(tree: &'a RojoTree, patch: AppliedPatchSet) -> Self {
+    pub(crate) fn try_from_patch_update(
+        tree: &'a RojoTree,
+        patch: AppliedPatchSet,
+    ) -> anyhow::Result<Self> {
         let removed = patch.removed;
 
         let mut added = HashMap::new();
@@ -109,35 +112,40 @@ impl<'a> SubscribeMessage<'a> {
                     .as_ref()
                     .map(InstanceMetadata::from_rojo_metadata);
 
-                let changed_properties = update
-                    .changed_properties
-                    .into_iter()
-                    .map(|(key, value)| {
-                        let value = value.or_else(|| property_default(tree, update.id, key));
-                        let value = value.map(|value| without_link_attributes(&value).into_owned());
-                        (key, value)
-                    })
-                    .filter(|(_key, value)| property_filter(value.as_ref()))
-                    .collect();
+                let mut changed_properties = UstrMap::default();
+                for (key, value) in update.changed_properties {
+                    let value = value
+                        .or_else(|| property_default(tree, update.id, key))
+                        .ok_or_else(|| unsupported_property_reset(tree, update.id, key))?;
+                    if property_filter(Some(&value)) {
+                        changed_properties
+                            .insert(key, Some(without_link_attributes(&value).into_owned()));
+                    }
+                }
 
-                InstanceUpdate {
+                Ok(InstanceUpdate {
                     id: update.id,
                     changed_name: update.changed_name,
                     changed_class_name: update.changed_class_name,
                     changed_parent: update.changed_parent,
                     changed_properties,
                     changed_metadata,
-                }
+                })
             })
-            .collect();
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
-        Self {
+        Ok(Self {
             origin: patch.origin,
             removed,
             added,
             updated,
             source_operations: patch.source_operations,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_patch_update(tree: &'a RojoTree, patch: AppliedPatchSet) -> Self {
+        Self::try_from_patch_update(tree, patch).expect("Test publication must be representable.")
     }
 }
 
@@ -363,24 +371,55 @@ fn property_default(tree: &RojoTree, id: Ref, key: Ustr) -> Option<Variant> {
         return Some(Variant::Ref(Ref::none()));
     }
     let database = rbx_reflection_database::get().unwrap();
-    database
+    match database
         .classes
         .get(class_name.as_str())?
-        .default_properties
-        .get(key.as_str())
-        .cloned()
+        .concrete_default(key.as_str())
+    {
+        rbx_reflection::DefaultPropertyEvidence::Captured(value) => Some(value.clone()),
+        _ => None,
+    }
 }
 
-/// Freeze only omitted accepted properties at worker completion, before later tree changes.
-/// Existing response values and all non-property fields retain their original meaning.
-pub(crate) fn materialize_accepted_properties(tree: &RojoTree, accepted: &mut PatchSet) {
+fn unsupported_property_reset(tree: &RojoTree, id: Ref, key: Ustr) -> anyhow::Error {
+    let class = tree
+        .get_instance(id)
+        .map(|instance| instance.class_name().to_string())
+        .unwrap_or_else(|| "missing instance".into());
+    anyhow::anyhow!(
+        "Cannot reset {class}.{key} on instance {id} because no captured concrete default is available."
+    )
+}
+
+/// Freeze omitted accepted properties before publishing write success. Unsupported resets
+/// remain errors even when earlier disk changes have already completed.
+pub(crate) fn materialize_accepted_properties(
+    tree: &RojoTree,
+    accepted: &mut PatchSet,
+) -> Vec<WriteError> {
+    let mut errors = Vec::new();
     for update in &mut accepted.updated_instances {
-        for (key, value) in &mut update.changed_properties {
-            if value.is_none() {
-                *value = property_default(tree, update.id, *key);
+        update.changed_properties.retain(|key, value| {
+            if value.is_some() {
+                return true;
             }
-        }
+            if let Some(default) = property_default(tree, update.id, *key) {
+                *value = Some(default);
+                return true;
+            }
+            errors.push(WriteError {
+                kind: None,
+                id: update.id,
+                property: Some(key.to_string()),
+                message: format!(
+                    "{} Earlier disk changes may remain; this reset was not acknowledged.",
+                    unsupported_property_reset(tree, update.id, *key)
+                ),
+            });
+            false
+        });
     }
+    errors
 }
 
 /// Returns whether `class_name.prop_name` holds a reference, checking the
@@ -759,48 +798,36 @@ mod tests {
     use rbx_dom_weak::ustr;
 
     #[test]
-    fn legacy_ack_shared_defaults_preserve_publication_filtering_and_missing_instance_semantics() {
+    fn captured_defaults_preserve_publication_filtering() {
         use rbx_dom_weak::types::{Attributes, SharedString};
 
         let tree = RojoTree::new(InstanceSnapshot::new().class_name("Part"));
         let id = tree.get_root_id();
-        let missing = Ref::new();
         let message = SubscribeMessage::from_patch_update(
             &tree,
             AppliedPatchSet {
-                updated: vec![
-                    crate::snapshot::AppliedPatchUpdate {
-                        id,
-                        changed_name: None,
-                        changed_class_name: None,
-                        changed_parent: None,
-                        changed_metadata: None,
-                        changed_properties: UstrMap::from_iter([
-                            (ustr("Shape"), None),
-                            (ustr("Source"), Some(Variant::String("retained".into()))),
-                            (ustr("UnknownProperty"), None),
-                            (
-                                ustr("Shared"),
-                                Some(Variant::SharedString(SharedString::new(vec![1]))),
-                            ),
-                            (
-                                ustr("Attributes"),
-                                Some(Variant::Attributes(Attributes::from_iter([
-                                    ("Rojo_Id".into(), Variant::String("private-link".into())),
-                                    ("Visible".into(), Variant::Bool(true)),
-                                ]))),
-                            ),
-                        ]),
-                    },
-                    crate::snapshot::AppliedPatchUpdate {
-                        id: missing,
-                        changed_name: None,
-                        changed_class_name: None,
-                        changed_parent: None,
-                        changed_metadata: None,
-                        changed_properties: UstrMap::from_iter([(ustr("Shape"), None)]),
-                    },
-                ],
+                updated: vec![crate::snapshot::AppliedPatchUpdate {
+                    id,
+                    changed_name: None,
+                    changed_class_name: None,
+                    changed_parent: None,
+                    changed_metadata: None,
+                    changed_properties: UstrMap::from_iter([
+                        (ustr("Shape"), None),
+                        (ustr("Source"), Some(Variant::String("retained".into()))),
+                        (
+                            ustr("Shared"),
+                            Some(Variant::SharedString(SharedString::new(vec![1]))),
+                        ),
+                        (
+                            ustr("Attributes"),
+                            Some(Variant::Attributes(Attributes::from_iter([
+                                ("Rojo_Id".into(), Variant::String("private-link".into())),
+                                ("Visible".into(), Variant::Bool(true)),
+                            ]))),
+                        ),
+                    ]),
+                }],
                 ..AppliedPatchSet::new()
             },
         );
@@ -813,7 +840,6 @@ mod tests {
             properties[&ustr("Source")],
             Some(Variant::String("retained".into()))
         );
-        assert_eq!(properties[&ustr("UnknownProperty")], None);
         assert!(!properties.contains_key(&ustr("Shared")));
         assert_eq!(
             properties[&ustr("Attributes")],
@@ -822,8 +848,45 @@ mod tests {
                 Variant::Bool(true)
             ),])))
         );
-        assert_eq!(message.updated[1].changed_properties[&ustr("Shape")], None);
         assert!(tree.root().properties().is_empty());
+    }
+
+    #[test]
+    fn unknown_resets_fail_publication_and_are_not_acknowledged() {
+        for (class, property) in [
+            ("NumberValue", "Value"),
+            ("Sound", "Volume"),
+            ("Script", "RunContext"),
+            ("Folder", "Archivable"),
+            ("Part", "UnknownProperty"),
+        ] {
+            let mut tree = RojoTree::new(InstanceSnapshot::new().class_name(class));
+            let id = tree.get_root_id();
+            let mut accepted = PatchSet {
+                updated_instances: vec![PatchUpdate {
+                    id,
+                    changed_name: Some("OtherCompletedChange".into()),
+                    changed_class_name: None,
+                    changed_parent: None,
+                    changed_metadata: None,
+                    changed_properties: UstrMap::from_iter([(ustr(property), None)]),
+                }],
+                ..PatchSet::new()
+            };
+            let applied = apply_patch_set(&mut tree, accepted.clone());
+            let error = SubscribeMessage::try_from_patch_update(&tree, applied).unwrap_err();
+            assert!(error.to_string().contains(&format!("{class}.{property}")));
+            let errors = materialize_accepted_properties(&tree, &mut accepted);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].id, id);
+            assert_eq!(errors[0].property.as_deref(), Some(property));
+            assert!(errors[0].message.contains("not acknowledged"));
+            assert!(accepted.updated_instances[0].changed_properties.is_empty());
+            assert_eq!(
+                accepted.updated_instances[0].changed_name.as_deref(),
+                Some("OtherCompletedChange")
+            );
+        }
     }
 
     #[test]
@@ -1167,19 +1230,22 @@ mod tests {
     fn removed_references_are_sent_as_explicit_null_refs() {
         let mut tree = RojoTree::new(InstanceSnapshot::new().class_name("ObjectValue"));
         let id = tree.get_root_id();
-        let applied = apply_patch_set(
-            &mut tree,
-            PatchSet {
-                updated_instances: vec![PatchUpdate {
-                    id,
-                    changed_name: None,
-                    changed_class_name: None,
-                    changed_parent: None,
-                    changed_properties: UstrMap::from_iter([(ustr("Value"), None)]),
-                    changed_metadata: None,
-                }],
-                ..PatchSet::new()
-            },
+        let mut accepted = PatchSet {
+            updated_instances: vec![PatchUpdate {
+                id,
+                changed_name: None,
+                changed_class_name: None,
+                changed_parent: None,
+                changed_properties: UstrMap::from_iter([(ustr("Value"), None)]),
+                changed_metadata: None,
+            }],
+            ..PatchSet::new()
+        };
+        let applied = apply_patch_set(&mut tree, accepted.clone());
+        assert!(materialize_accepted_properties(&tree, &mut accepted).is_empty());
+        assert_eq!(
+            accepted.updated_instances[0].changed_properties[&ustr("Value")],
+            Some(Variant::Ref(Ref::none()))
         );
         let message = SubscribeMessage::from_patch_update(&tree, applied);
         assert_eq!(
@@ -1197,19 +1263,22 @@ mod tests {
     fn absent_properties_have_explicit_wire_defaults_without_mutating_the_tree() {
         let mut tree = RojoTree::new(InstanceSnapshot::new().class_name("Part"));
         let id = tree.get_root_id();
-        let applied = apply_patch_set(
-            &mut tree,
-            PatchSet {
-                updated_instances: vec![PatchUpdate {
-                    id,
-                    changed_name: None,
-                    changed_class_name: None,
-                    changed_parent: None,
-                    changed_properties: UstrMap::from_iter([(ustr("Transparency"), None)]),
-                    changed_metadata: None,
-                }],
-                ..PatchSet::new()
-            },
+        let mut accepted = PatchSet {
+            updated_instances: vec![PatchUpdate {
+                id,
+                changed_name: None,
+                changed_class_name: None,
+                changed_parent: None,
+                changed_properties: UstrMap::from_iter([(ustr("Transparency"), None)]),
+                changed_metadata: None,
+            }],
+            ..PatchSet::new()
+        };
+        let applied = apply_patch_set(&mut tree, accepted.clone());
+        assert!(materialize_accepted_properties(&tree, &mut accepted).is_empty());
+        assert_eq!(
+            accepted.updated_instances[0].changed_properties[&ustr("Transparency")],
+            Some(Variant::Float32(0.0))
         );
         let message = SubscribeMessage::from_patch_update(&tree, applied);
         assert_eq!(

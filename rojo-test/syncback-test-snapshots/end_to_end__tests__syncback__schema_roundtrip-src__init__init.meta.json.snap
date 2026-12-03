@@ -4,6 +4,14 @@ expression: src/init/init.meta.json
 ---
 {
     "$schema": "rojo/init-meta",
+    "properties": {
+        "Capabilities": {
+            "SecurityCapabilities": 0
+        },
+        "Sandboxed": false,
+        "SourceAssetId": -1,
+        "Tags": []
+    },
     "attributes": {
         "trigger_reserialization": true
     }

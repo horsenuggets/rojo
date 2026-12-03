@@ -2,7 +2,7 @@ use rbx_dom_weak::{
     types::{ContentType, Variant},
     Instance, Ustr, UstrMap,
 };
-use rbx_reflection::{PropertyKind, PropertySerialization, Scriptability};
+use rbx_reflection::{DefaultPropertyEvidence, PropertyKind, PropertySerialization, Scriptability};
 
 use crate::{variant_eq::variant_eq_exact, Project};
 
@@ -57,17 +57,16 @@ pub fn filter_properties_preallocated<'inst>(
     };
 
     if let Some(class_data) = class_data {
-        let defaults = &class_data.default_properties;
         for (name, value) in &inst.properties {
             if predicate(name, value) {
                 continue;
             }
             let is_explicit_null = matches!(value, Variant::Ref(target) if target.is_none());
-            if is_explicit_null
-                || !defaults
-                    .get(name.as_str())
-                    .is_some_and(|default| variant_eq_exact(value, default))
-            {
+            let is_captured_default = matches!(
+                class_data.concrete_default(name.as_str()),
+                DefaultPropertyEvidence::Captured(default) if variant_eq_exact(value, default)
+            );
+            if is_explicit_null || !is_captured_default {
                 allocation.push((*name, value));
             }
         }
@@ -269,6 +268,16 @@ mod test {
                 assert_eq!(!raw.is_empty(), kept);
             }
         }
+        for class in ["Folder", "ModuleScript", "Part"] {
+            let name = ustr("Archivable");
+            let value = Variant::Bool(true);
+            let dom = WeakDom::new(InstanceBuilder::new(class).with_property(name, value.clone()));
+            assert_eq!(
+                filter_properties(&project, dom.root()).get(&name),
+                Some(&&value),
+                "A policy value does not establish a native default for {class}.{name}."
+            );
+        }
     }
 
     /// Unknown defaults are not evidence that captured empty values may be omitted.
@@ -404,14 +413,17 @@ mod test {
     }
 
     #[test]
-    fn captured_script_guids_survive_without_synthesizing_absent_guids() {
+    fn authored_script_guids_survive_without_synthesizing_absent_guids() {
         let (_temp, project) = load_project();
         let name = ustr("ScriptGuid");
         for class in ["Script", "LocalScript", "ModuleScript"] {
             let dom = WeakDom::new(InstanceBuilder::new(class));
             assert!(!filter_properties(&project, dom.root()).contains_key(&name));
             let dom = WeakDom::new(InstanceBuilder::new(class).with_property(name, ""));
-            assert!(!filter_properties(&project, dom.root()).contains_key(&name));
+            assert_eq!(
+                filter_properties(&project, dom.root()).get(&name),
+                Some(&&Variant::String(String::new()))
+            );
             let guid = Variant::String("{12345678-1234-1234-1234-123456789abc}".into());
             let dom = WeakDom::new(InstanceBuilder::new(class).with_property(name, guid.clone()));
             assert_eq!(

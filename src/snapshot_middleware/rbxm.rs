@@ -116,7 +116,7 @@ pub(super) fn syncback_model_name(
         &meta_path,
         snapshot.name_override(),
         snapshot.old_metadata(),
-        &attributes,
+        attributes.as_ref(),
     )?;
     let meta_path = crate::syncback::reused_model_metadata_path(snapshot, &meta_path)?;
     match updated {

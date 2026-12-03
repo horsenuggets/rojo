@@ -22,13 +22,108 @@ expression: default.project.json
                 }
             },
             "$properties": {
+                "AirDensity": 0.0012,
+                "AirTurbulenceIntensity": 0,
+                "AllowThirdPartySales": false,
+                "AuthorityMode": "Automatic",
+                "AvatarUnificationMode": "Default",
+                "Capabilities": {
+                    "SecurityCapabilities": 0
+                },
+                "ClientAnimatorThrottling": "Default",
+                "CollisionGroupData": {
+                    "BinaryString": "AQEABP////8HRGVmYXVsdA=="
+                },
+                "DistributedGameTime": 0,
+                "EnableSLIMAvatars": "Default",
+                "ExplicitAutoJoints": true,
+                "FallHeightEnabled": true,
+                "FallenPartsDestroyHeight": -500,
+                "FluidForces": "Default",
+                "GlobalWind": [
+                    0,
+                    0,
+                    0
+                ],
+                "Gravity": 196.2,
+                "IKControlConstraintSupport": "Default",
+                "ImprovedAnimationConstraint": {
+                    "Enum": 0
+                },
+                "ImprovedPhysicsReplication": "Default",
+                "LayeredClothingCacheOptimizations": "Default",
+                "LevelOfDetail": "Automatic",
+                "LuauTypeCheckMode": "Default",
+                "MeshPartHeadsAndAccessories": "Default",
+                "MeshStreamingAndImprovedLods": "Default",
+                "ModelMeshCFrame": [
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    1
+                ],
+                "ModelMeshData": {
+                    "SharedString": ""
+                },
+                "ModelMeshSize": [
+                    0,
+                    0,
+                    0
+                ],
+                "ModelStreamingBehavior": "Default",
+                "ModelStreamingMode": "Default",
+                "NeedsPivotMigration": false,
+                "NextGenerationReplication": "Default",
+                "PathfindingUseImprovedSearch": "Default",
                 "PhysicsImprovedSleep": {
+                    "Enum": 0
+                },
+                "PhysicsSteppingMethod": "Default",
+                "PlayerCharacterDestroyBehavior": "Default",
+                "PlayerScriptsUseInputActionSystem": "Default",
+                "PrimalPhysicsSolver": {
                     "Enum": 0
                 },
                 "PrimaryPart": {
                     "Ref": "00000000000000000000000000000000"
                 },
-                "UseNewLuauTypeSolver": "Disabled"
+                "RejectCharacterDeletions": "Default",
+                "RenderingCacheOptimizations": "Default",
+                "ReplicateInstanceDestroySetting": {
+                    "Enum": 0
+                },
+                "Retargeting": "Default",
+                "Sandboxed": false,
+                "SandboxedInstanceMode": "Default",
+                "Scale": 1,
+                "SignalBehavior": "Default",
+                "SlimHash": {
+                    "SharedString": ""
+                },
+                "SourceAssetId": -1,
+                "StreamOutBehavior": "Default",
+                "StreamingEnabled": false,
+                "StreamingIntegrityMode": "Default",
+                "StreamingMinRadius": 64,
+                "StreamingTargetRadius": 1024,
+                "Tags": [],
+                "TerrainWeldsFixed": true,
+                "TouchEventsUseCollisionGroups": "Default",
+                "TouchesUseCollisionGroups": false,
+                "UseFixedSimulation": "Default",
+                "UseNewLuauTypeSolver": "Disabled",
+                "ValidateEnabledProximityPrompt": "Default",
+                "WorldPivotData": {
+                    "OptionalCFrame": null
+                }
             },
             "$attributes": {
                 "Rojo_Target_CurrentCamera": "302d573157260ee80a3baa32000003b5"
