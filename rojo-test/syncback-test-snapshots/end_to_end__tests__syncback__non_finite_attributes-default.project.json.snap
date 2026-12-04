@@ -28,7 +28,9 @@ expression: default.project.json
             }
         },
         "src": {
+            "$attributes": {},
             "$path": "src"
-        }
+        },
+        "$attributes": {}
     }
 }

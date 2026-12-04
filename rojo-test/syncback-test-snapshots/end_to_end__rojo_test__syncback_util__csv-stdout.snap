@@ -2,6 +2,10 @@
 source: tests/rojo_test/syncback_util.rs
 expression: "String::from_utf8_lossy(&output.stdout)"
 ---
+Writing default.project.json
 Writing src/csv.csv
+Writing src/csv.meta.json
 Writing src/csv_init/init.csv
+Writing src/csv_init/init.meta.json
+Writing src
 Writing src/csv_init

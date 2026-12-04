@@ -417,9 +417,10 @@ pub struct ProjectNode {
     #[serde(
         rename = "$attributes",
         default,
-        skip_serializing_if = "BTreeMap::is_empty"
+        deserialize_with = "crate::json::deserialize_present",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub attributes: BTreeMap<String, UnresolvedValue>,
+    pub attributes: Option<BTreeMap<String, UnresolvedValue>>,
 
     /// Defines the behavior when Rojo encounters unknown instances in Roblox
     /// Studio during live sync. `$ignoreUnknownInstances` should be considered

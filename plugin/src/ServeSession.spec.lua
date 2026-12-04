@@ -73,6 +73,555 @@ return function()
 		return session, control
 	end
 
+	it("should refuse a protected preview after managed edits or a moved removal target", function()
+		local root = Instance.new("Folder")
+		local child = Instance.new("Folder")
+		child.Parent = root
+		local policy = require(script.Parent.ForwardSyncPolicy).new({
+			protocolVersion = 18,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		local session = sessionState({
+			__twoWaySync = false,
+			__forwardSyncPolicy = policy,
+			__instanceMap = { fromIds = {}, fromInstances = {} },
+			__connections = {},
+		}, ServeSession)
+		local patch = { added = {}, updated = {}, removed = { child } }
+		local preview = session:__beginForwardPreview(patch)
+		session:__checkForwardPreview(preview)
+		session:__onInstanceChanged(root, "Name")
+		expect(function()
+			session:__checkForwardPreview(preview)
+		end).to.throw()
+		session:__clearForwardPreview(preview)
+		preview = session:__beginForwardPreview(patch)
+		child.Parent = nil
+		expect(function()
+			session:__checkForwardPreview(preview)
+		end).to.throw()
+		session:__clearForwardPreview(preview)
+		child:Destroy()
+		root:Destroy()
+	end)
+
+	it("should pass original preview evidence into confirmation without recapturing it", function()
+		local root = Instance.new("Folder")
+		local policy = require(script.Parent.ForwardSyncPolicy).new({
+			protocolVersion = 18,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		local session = sessionState({
+			__connections = {},
+			__syncDirection = "fs-to-studio",
+			__forwardSyncPolicy = policy,
+			__instanceMap = { fromIds = {}, fromInstances = {} },
+			__updateLoadingText = function() end,
+			__reconciler = {
+				hydrate = function() end,
+				diff = function()
+					return true, { added = {}, updated = {}, removed = {} }
+				end,
+			},
+			__apiContext = {
+				read = function()
+					return Promise.resolve({ messageCursor = 1, instances = {} })
+				end,
+				setMessageCursor = function() end,
+			},
+		}, ServeSession)
+		local called = false
+		session:setConfirmCallback(function(_, _, _, checkAccess)
+			called = true
+			expect(type(checkAccess)).to.equal("function")
+			local preview = session.__forwardPreview
+			checkAccess(root)
+			checkAccess()
+			expect(session.__forwardPreview).to.equal(preview)
+			preview.Changed = true
+			expect(function()
+				checkAccess(root)
+			end).to.throw()
+			preview.Changed = false
+			session:__clearForwardPreview(preview)
+			session:__beginForwardPreview({ added = {}, updated = {}, removed = {} })
+			expect(function()
+				checkAccess(root)
+			end).to.throw()
+			return "Abort"
+		end)
+		local success, problem = pcall(function()
+			expect(session:__initialSync({ rootInstanceId = "ROOT" }):await()).to.equal(false)
+			expect(called).to.equal(true)
+		end)
+		session:__clearForwardPreview(session.__forwardPreview)
+		root:Destroy()
+		assert(success, problem)
+	end)
+
+	for _, replacement in { false, true } do
+		it(
+			`should observe untracked descendants of {if replacement then "class replacements" else "removals"} until confirmation ends`,
+			function()
+				local root = Instance.new("Folder")
+				local removed = Instance.new("Folder")
+				removed.Parent = root
+				local source = Instance.new("ModuleScript")
+				source.Parent = removed
+				local policy = require(script.Parent.ForwardSyncPolicy).new({
+					protocolVersion = 18,
+					syncDirection = "fs-to-studio",
+					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+				}, root)
+				local session = sessionState({
+					__forwardSyncPolicy = policy,
+					__instanceMap = { fromIds = if replacement then { REPLACED = removed } else {}, fromInstances = {} },
+					__connections = {},
+				}, ServeSession)
+				local changes = {
+					function()
+						removed.Name = "RenamedWhileReviewing"
+					end,
+					function()
+						source.Source = 'return "Edited while reviewing, never executed."'
+					end,
+					function()
+						local added = Instance.new("Folder")
+						added.Parent = removed
+					end,
+				}
+				for _, change in changes do
+					local preview = session:__beginForwardPreview({
+						added = {},
+						updated = if replacement then { { id = "REPLACED", changedClassName = "Model" } } else {},
+						removed = if replacement then {} else { removed },
+					})
+					session:__checkForwardPreview(preview)
+					expect(preview.Observed[removed].Values.Parent).to.equal(root)
+					expect(preview.Observed[source].Values.Source).to.equal(source.Source)
+					change()
+					task.wait()
+					expect(function()
+						session:__checkForwardPreview(preview)
+					end).to.throw()
+					session:__clearForwardPreview(preview)
+					expect(#preview.Connections).to.equal(0)
+					expect(#session.__connections).to.equal(0)
+				end
+				removed.Name = "ChangedAfterCleanup"
+				root:Destroy()
+			end
+		)
+	end
+
+	for _, drift in { "public parent", "Source", "attribute", "descendant", "Color", "replacement Source" } do
+		it(`should retain the accepted preview across the first reconciler step before a {drift} edit`, function()
+			local Reconciler = require(script.Parent.Reconciler)
+			local root = Instance.new("Folder")
+			local firstParent = Instance.new("Folder")
+			firstParent.Parent = root
+			local secondParent = Instance.new("Folder")
+			secondParent.Parent = root
+			local removed = Instance.new("Folder")
+			removed.Parent = firstParent
+			local source = Instance.new("ModuleScript")
+			source.Source = "return 1"
+			source.Parent = removed
+			local part
+			if drift == "Color" then
+				part = Instance.new("Part")
+				part.Color = Color3.new(1, 0, 0)
+				part.Parent = removed
+			end
+			local session = ServeSession.new({ apiContext = { disconnect = function() end }, twoWaySync = false })
+			local preview
+			local success, problem = pcall(function()
+				session:__negotiateDirection({
+					protocolVersion = 18,
+					sessionId = "reviewed-removal-session",
+					syncDirection = "fs-to-studio",
+					supportedSyncDirections = { "fs-to-studio", "studio-to-fs", "bidirectional" },
+					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+				})
+				session.__syncStep = function()
+					return function() end
+				end
+				session.__instanceMap:insert("ROOT", root)
+				if drift == "replacement Source" then
+					session.__instanceMap:insert("REPLACED", removed)
+				end
+				local patch = {
+					added = {},
+					updated = if drift == "replacement Source"
+						then { { id = "REPLACED", changedClassName = "Model", changedProperties = {} } }
+						else {},
+					removed = if drift == "replacement Source" then {} else { removed },
+				}
+				preview = session:__beginForwardPreview(patch)
+				expect(preview.Observed[source].Values.Source).to.equal("return 1")
+				session:__checkForwardPreview(preview)
+				if part ~= nil then
+					expect(preview.Observed[part].Values.Color).to.equal(Color3.new(1, 0, 0))
+				end
+				local stepped = false
+				local renderGuard
+				session:hookPrecommit(function(_, _, checkAccess)
+					renderGuard = checkAccess
+					expect(type(renderGuard)).to.equal("function")
+					renderGuard(source)
+					expect(session.__forwardPreview).to.equal(preview)
+				end)
+				session.__reconciler.applyPatch = function(
+					reconciler,
+					acceptedPatch,
+					step,
+					beginMutation,
+					acceptedRemovals
+				)
+					return Reconciler.applyPatch(reconciler, acceptedPatch, function()
+						if not stepped then
+							stepped = true
+							expect(session.__forwardPreview).to.equal(preview)
+							if drift == "public parent" then
+								removed.Parent = secondParent
+							elseif drift == "Source" or drift == "replacement Source" then
+								source.Source = "return 2"
+							elseif drift == "attribute" then
+								source:SetAttribute("EditedAfterReview", true)
+							elseif drift == "Color" then
+								part.Color = Color3.new(0, 0, 1)
+							else
+								Instance.new("Folder").Parent = removed
+							end
+						end
+						step()
+					end, beginMutation, acceptedRemovals)
+				end
+				local applied = pcall(session.__applyPatchNow, session, patch)
+				expect(applied).to.equal(false)
+				expect(type(renderGuard)).to.equal("function")
+				expect(stepped).to.equal(true)
+				expect(removed.Parent).to.equal(if drift == "public parent" then secondParent else firstParent)
+				expect(source.Parent).to.equal(removed)
+				if drift == "Source" or drift == "replacement Source" then
+					expect(source.Source).to.equal("return 2")
+				elseif drift == "attribute" then
+					expect(source:GetAttribute("EditedAfterReview")).to.equal(true)
+				elseif drift == "descendant" then
+					expect(#removed:GetChildren()).to.equal(2)
+				elseif drift == "Color" then
+					expect(part.Color).to.equal(Color3.new(0, 0, 1))
+				end
+				local results = session:getSyncResults()
+				expect(#results).to.equal(1)
+				expect(results[1].status).to.equal("Failed")
+				expect(results[1].result.partial).to.equal(true)
+			end)
+			session:__clearForwardPreview(preview)
+			session:destroy()
+			root:Destroy()
+			assert(success, problem)
+		end)
+	end
+
+	it("should reject a protected source-removal request before looking for open documents", function()
+		local privateReads = 0
+		local root = { Name = "Root" }
+		local storage = { Name = "ServerStorage", Parent = root }
+		local private = setmetatable({ Name = "Private", Parent = storage }, {
+			__index = function()
+				privateReads += 1
+				error("Protected descendants and properties must not be inspected.")
+			end,
+		})
+		local policy = require(script.Parent.ForwardSyncPolicy).new({
+			protocolVersion = 18,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = {
+				excludedChildren = { { service = "ServerStorage", child = "Private" } },
+				requireInitialConfirmation = true,
+			},
+		}, root)
+		local session = sessionState({
+			__syncDirection = "fs-to-studio",
+			__forwardSyncPolicy = policy,
+			__initialSourceRecovery = true,
+			__instanceMap = { fromIds = { PRIVATE = private }, fromInstances = {} },
+			__hasOpenScriptDocument = function()
+				privateReads += 1
+				error("A rejected protected patch must not inspect documents.")
+			end,
+		}, ServeSession)
+		expect(function()
+			session:__checkpointDisplacedSources({ added = {}, updated = {}, removed = { "PRIVATE" } })
+		end).to.throw()
+		expect(privateReads).to.equal(0)
+	end)
+
+	it("should scan removal parents only once per preview stage, never per walked node", function()
+		local root = Instance.new("Folder")
+		local removed = {}
+		for _ = 1, 8 do
+			local target = Instance.new("Folder")
+			target.Parent = root
+			for _ = 1, 2 do
+				local child = Instance.new("Folder")
+				child.Parent = target
+			end
+			table.insert(removed, target)
+		end
+		local policy = require(script.Parent.ForwardSyncPolicy).new({
+			protocolVersion = 18,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+		}, root)
+		local session = sessionState({
+			__forwardSyncPolicy = policy,
+			__instanceMap = { fromIds = {}, fromInstances = {} },
+			__connections = {},
+		}, ServeSession)
+		local function step() end
+		local preview = session:__beginForwardPreview({ added = {}, updated = {}, removed = {} }, step)
+		local scans, parentChecks = 0, 0
+		setmetatable(preview.RemovedParents, {
+			__iter = function(parents)
+				scans += 1
+				return function(_, previous)
+					local instance, parent = next(parents, previous)
+					if instance ~= nil then
+						parentChecks += 1
+					end
+					return instance, parent
+				end
+			end,
+		})
+		session:__beginForwardPreview({ added = {}, updated = {}, removed = removed }, step)
+		expect(scans).to.equal(0)
+		expect(parentChecks).to.equal(0)
+		session:__checkForwardPreview(preview, function()
+			return 0
+		end)
+		expect(scans).to.equal(1)
+		expect(parentChecks).to.equal(#removed)
+		session:__clearForwardPreview(preview)
+		expect(#preview.Connections).to.equal(0)
+		expect(#session.__connections).to.equal(0)
+		root:Destroy()
+	end)
+
+	it("should refuse an oversized final parent fence without reading the remaining targets", function()
+		local parent = {}
+		local parentReads = 0
+		local preview = { Changed = false, RemovedParents = {} }
+		for _ = 1, 4 do
+			local target = setmetatable({}, {
+				__index = function(_, key)
+					expect(key).to.equal("Parent")
+					parentReads += 1
+					return parent
+				end,
+			})
+			preview.RemovedParents[target] = parent
+		end
+		local session = sessionState({ __forwardPreview = preview }, ServeSession)
+		local success, problem = pcall(function()
+			session:__checkForwardPreview(preview, function()
+				-- Two completed engine reads consume the entire non-yielding budget.
+				return if parentReads >= 2 then 0.1 else 0
+			end)
+		end)
+		expect(success).to.equal(false)
+		expect(string.find(tostring(problem), "verification exceeded its budget", 1, true) ~= nil).to.equal(true)
+		expect(parentReads).to.equal(2)
+	end)
+
+	for _, boundary in { "walk step", "document lookup", "editor Source", "replacement preview" } do
+		it(`should refuse Source discovery after an untracked script becomes private at the {boundary}`, function()
+			local privateReads, documentReads, sourceReads = 0, 0, 0
+			local moved = false
+			local root = { Name = "Root" }
+			local storage = { Name = "ServerStorage", Parent = root }
+			local private = setmetatable({ Name = "Private", Parent = storage }, {
+				__index = function()
+					privateReads += 1
+					error("Private descendants must not be inspected.")
+				end,
+			})
+			local removed = { Name = "Archive", Parent = storage }
+			local source = setmetatable({ Name = "Untracked", Parent = removed }, {
+				__index = function(_, key)
+					if moved then
+						privateReads += 1
+						error("Private IsA and Source access is forbidden.")
+					end
+					assert(key == "Source", "Unexpected script inspection.")
+					return "return 1"
+				end,
+			})
+			function removed:IsA()
+				return false
+			end
+			function removed:GetChildren()
+				return { source }
+			end
+			function source:IsA(className)
+				if moved then
+					privateReads += 1
+					error("Private IsA inspection is forbidden.")
+				end
+				return className == "LuaSourceContainer"
+			end
+			local policy = require(script.Parent.ForwardSyncPolicy).new({
+				protocolVersion = 18,
+				syncDirection = "fs-to-studio",
+				forwardSyncPolicy = {
+					excludedChildren = { { service = "ServerStorage", child = "Private" } },
+					requireInitialConfirmation = true,
+				},
+			}, root)
+			local parentScans = 0
+			local preview = {
+				Changed = false,
+				RemovedParents = setmetatable({ [removed] = storage }, {
+					__iter = function()
+						parentScans += 1
+						error("Source discovery must not rescan removal parents.")
+					end,
+				}),
+			}
+			local function move()
+				source.Parent = private
+				moved = true
+			end
+			local stepFactories = 0
+			local session = sessionState({
+				__syncDirection = "fs-to-studio",
+				__forwardSyncPolicy = policy,
+				__forwardPreview = preview,
+				__initialSourceRecovery = true,
+				__instanceMap = { fromIds = { REMOVED = removed }, fromInstances = {} },
+				__syncStep = function(self)
+					stepFactories += 1
+					local discovery = stepFactories == 2
+					local steps = 0
+					return function()
+						steps += 1
+						-- The fourth discovery step is inside displacesDocument(child),
+						-- after the walk has already admitted the public child.
+						if discovery and steps == 4 then
+							if boundary == "walk step" then
+								move()
+								preview.Changed = true
+							elseif boundary == "replacement preview" then
+								move()
+								self.__forwardPreview = { Changed = false }
+							end
+						end
+					end
+				end,
+				__hasOpenScriptDocument = function(_, instance)
+					if moved then
+						privateReads += 1
+						error("Private document lookup is forbidden.")
+					end
+					expect(instance).to.equal(source)
+					documentReads += 1
+					if boundary == "document lookup" then
+						move()
+					end
+					return true
+				end,
+				__readEditorSource = function(_, instance)
+					sourceReads += 1
+					local text = instance.Source
+					if boundary == "editor Source" then
+						move()
+					end
+					return text
+				end,
+			}, ServeSession)
+			local success = pcall(function()
+				session:__checkpointDisplacedSources({ added = {}, updated = {}, removed = { "REMOVED" } })
+			end)
+			expect(success).to.equal(false)
+			expect(moved).to.equal(true)
+			expect(privateReads).to.equal(0)
+			expect(parentScans).to.equal(0)
+			expect(documentReads).to.equal(
+				if boundary == "walk step" or boundary == "replacement preview" then 0 else 1
+			)
+			expect(sourceReads).to.equal(if boundary == "editor Source" then 1 else 0)
+		end)
+	end
+
+	it("should fully tear down protected sessions instead of retaining hidden resume state", function()
+		for _, staleKey in { false, true } do
+			local disconnected = 0
+			local session = ServeSession.new({
+				apiContext = {
+					getBaseUrl = function()
+						return "http://localhost:12345"
+					end,
+					disconnect = function()
+						disconnected += 1
+					end,
+				},
+				twoWaySync = false,
+				liveEditMarker = {
+					host = "localhost",
+					port = "12345",
+					sessionId = "protected-session",
+					direction = "fs-to-studio",
+				},
+			})
+			local root = Instance.new("Folder")
+			local document = Instance.new("ModuleScript")
+			document.Source = "return 'retained draft'"
+			document.Parent = root
+			local success, problem = pcall(function()
+				session:__negotiateDirection({
+					protocolVersion = 18,
+					sessionId = "protected-session",
+					syncDirection = "fs-to-studio",
+					supportedSyncDirections = { "fs-to-studio", "studio-to-fs", "bidirectional" },
+					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+				})
+				expect(session.__resumeKey).to.equal(nil)
+				expect(session:getResumeKey()).to.equal(nil)
+				session.__instanceMap:insert("DOCUMENT", document)
+				expect(session.__instanceMap:getSourceRevision(document) ~= nil).to.equal(true)
+				local connections = table.clone(session.__connections)
+				if staleKey then
+					-- Teardown must also reject internal state left by older negotiation.
+					session.__resumeKey = "hidden-resume-key"
+				end
+				session:stop()
+				expect(session:getStatus()).to.equal(ServeSession.Status.Disconnected)
+				expect(session.__resumeKey).to.equal(nil)
+				expect(session.__suspended).to.equal(nil)
+				expect(session.__changeBatcher.__stopped).to.equal(true)
+				expect(session.__changeBatcher.__renderSteppedConnection.Connected).to.equal(false)
+				expect(next(session.__instanceMap.fromIds)).to.equal(nil)
+				expect(session.__instanceMap:getSourceRevision(document)).to.equal(nil)
+				expect(#session.__connections).to.equal(0)
+				for _, connection in connections do
+					expect(connection.Connected).to.equal(false)
+				end
+				expect(disconnected).to.equal(1)
+				expect(document.Parent).to.equal(root)
+				expect(document.Source).to.equal("return 'retained draft'")
+				expect(function()
+					session:resume(session.__apiContext, session.__liveEditMarker)
+				end).to.throw()
+			end)
+			session:destroy()
+			root:Destroy()
+			assert(success, problem)
+		end
+	end)
+
 	it("should preserve healthy startup through initial sync and the socket", function()
 		local session, control = startupSession()
 		session:start()
@@ -2159,6 +2708,632 @@ return function()
 		assert(success, err)
 	end)
 
+	it("should ignore external script opening in protected sessions before reading settings or identities", function()
+		local Settings = require(script.Parent.Settings)
+		local originalGet = Settings.get
+		local accesses = 0
+		local function refuseAccess()
+			accesses += 1
+			error("Protected external opening must not inspect expired identities.")
+		end
+		local expired = setmetatable({}, {
+			__index = refuseAccess,
+			__newindex = refuseAccess,
+			__tostring = refuseAccess,
+		})
+		local session = sessionState({ __forwardSyncPolicy = {} }, ServeSession)
+		local success, problem = pcall(function()
+			Settings.get = refuseAccess
+			session:__onActiveScriptChanged(expired)
+			expect(accesses).to.equal(0)
+		end)
+		Settings.get = originalGet
+		assert(success, problem)
+	end)
+
+	it("should report protected unapplied work without reading expired identities regardless of fallback", function()
+		local PatchSet = require(script.Parent.PatchSet)
+		local Settings = require(script.Parent.Settings)
+		local originalGet = Settings.get
+		for _, fallback in { false, true } do
+			local accesses = 0
+			local expired = setmetatable({}, {
+				__index = function()
+					accesses += 1
+					error("Unapplied identities no longer permit reads.")
+				end,
+			})
+			local patch = PatchSet.newEmpty()
+			patch.updated = { { id = "EXPIRED", changedProperties = { Name = { String = "Unapplied" } } } }
+			local recorded
+			local session = sessionState({
+				__forwardSyncPolicy = {},
+				__syncDirection = "fs-to-studio",
+				__precommitCallbacks = {},
+				__instanceMap = { fromIds = { EXPIRED = expired }, fromInstances = {} },
+				__syncStep = function()
+					return function() end
+				end,
+				__checkForwardPreview = function() end,
+				__checkForwardPreviewFresh = function() end,
+				__clearForwardPreview = function() end,
+				__validateForwardPatch = function() end,
+				__keepUndoneDeletions = function() end,
+				__protectLocalProperties = function(_self, accepted)
+					return accepted
+				end,
+				__checkpointDisplacedSources = function() end,
+				__reconciler = {
+					applyPatch = function()
+						return patch
+					end,
+				},
+				__recordForwardApply = function(_self, status, _message, unapplied)
+					recorded = { status = status, unapplied = unapplied }
+				end,
+			}, ServeSession)
+			local success, problem = pcall(function()
+				Settings.get = function(self, name)
+					return if name == "enableSyncFallback" then fallback else originalGet(self, name)
+				end
+				local applied, failure = pcall(session.__applyPatchNow, session, patch)
+				expect(applied).to.equal(false)
+				expect(tostring(failure):find("not completely applied", 1, true) ~= nil).to.equal(true)
+				expect(accesses).to.equal(0)
+				expect(recorded.status).to.equal("Failed")
+				expect(recorded.unapplied).to.equal(patch)
+			end)
+			Settings.get = originalGet
+			assert(success, problem)
+		end
+	end)
+
+	it("should fail protected fallback without fetching current state or replacing mapped instances", function()
+		local PatchSet = require(script.Parent.PatchSet)
+		local Settings = require(script.Parent.Settings)
+		local originalGet = Settings.get
+		local root = Instance.new("Folder")
+		local requests = 0
+		local function unexpectedRequest()
+			requests += 1
+			error("Protected fallback must not request current filesystem state.")
+		end
+		local session = ServeSession.new({
+			apiContext = {
+				serialize = unexpectedRequest,
+				refPatch = unexpectedRequest,
+				read = unexpectedRequest,
+				write = unexpectedRequest,
+				disconnect = function() end,
+			},
+			twoWaySync = false,
+		})
+		local notification
+		session:setSyncResultCallback(function(status, result)
+			notification = { status = status, result = result }
+		end)
+		local success, problem = pcall(function()
+			Settings.get = function(self, name)
+				return if name == "enableSyncFallback" then true else originalGet(self, name)
+			end
+			session:__negotiateDirection({
+				protocolVersion = 18,
+				sessionId = "protected-session",
+				syncDirection = "fs-to-studio",
+				supportedSyncDirections = { "fs-to-studio", "studio-to-fs", "bidirectional" },
+				forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+			})
+			session.__instanceMap:insert("ROOT", root)
+			local emptySuccess, emptyUnapplied = session:__replaceInstances({})
+			expect(emptySuccess).to.equal(true)
+			expect(PatchSet.isEmpty(emptyUnapplied)).to.equal(true)
+			expect(session:__replaceInstances({ "ROOT" })).to.equal(false)
+			expect(session.__instanceMap.fromIds.ROOT).to.equal(root)
+			expect(#root:GetChildren()).to.equal(0)
+			expect(requests).to.equal(0)
+			local patch = PatchSet.newEmpty()
+			patch.added = {
+				MISSING = {
+					Id = "MISSING",
+					Parent = "ROOT",
+					ClassName = "RojoUncreatableClass",
+					Name = "MissingAddition",
+					Properties = {},
+					Children = {},
+				},
+				APPLIED = {
+					Id = "APPLIED",
+					Parent = "ROOT",
+					ClassName = "Folder",
+					Name = "AppliedSibling",
+					Properties = {},
+					Children = {},
+				},
+			}
+			local applied, failure = session:__applyPatch(patch):await()
+			expect(applied).to.equal(false)
+			expect(tostring(failure):find("not completely applied", 1, true) ~= nil).to.equal(true)
+			expect(tostring(failure):find("not bound to the reviewed revision", 1, true) ~= nil).to.equal(true)
+			expect(session:getStatus()).to.equal(ServeSession.Status.Disconnected)
+			expect(root:FindFirstChild("MissingAddition")).to.equal(nil)
+			expect(session.__instanceMap.fromIds.MISSING).to.equal(nil)
+			-- Cancellation is not a transaction. Earlier successful work stays visible.
+			expect(root:FindFirstChild("AppliedSibling") ~= nil).to.equal(true)
+			local results = session:getSyncResults()
+			expect(#results).to.equal(1)
+			expect(results[1].status).to.equal("Failed")
+			expect(results[1].result.partial).to.equal(true)
+			expect(results[1].result.unappliedCounts.added).to.equal(1)
+			expect(results[1].result.errors[1].kind).to.equal("forwardApplyIncomplete")
+			expect(notification.status).to.equal("Failed")
+			expect(notification.result).to.equal(results[1].result)
+			expect(requests).to.equal(0)
+			expect(session:getResumeKey()).to.equal(nil)
+		end)
+		Settings.get = originalGet
+		session:destroy()
+		root:Destroy()
+		assert(success, problem)
+	end)
+
+	it("should unwrap native required parents and restore references without ID carriers", function()
+		local PatchSet = require(script.Parent.PatchSet)
+		local serialization = game:GetService("SerializationService")
+		local root = Instance.new("Folder")
+		local parent = Instance.new("Part")
+		parent.Parent = root
+		local before = Instance.new("Folder")
+		before.Parent = parent
+		local original = Instance.new("Attachment")
+		original.Name = "OldAttachment"
+		original.Parent = parent
+		local after = Instance.new("Folder")
+		after.Parent = parent
+		local retained = Instance.new("Folder")
+		retained.Parent = original
+		local target = Instance.new("Part")
+		target.Parent = root
+		local pointer = Instance.new("ObjectValue")
+		pointer.Value = target
+		pointer.Parent = root
+		local incoming = Instance.new("ObjectValue")
+		incoming.Value = original
+		incoming.Parent = root
+		local templateParent = Instance.new("Part")
+		local template = Instance.new("Attachment")
+		template.Name = "AuthoredAttachment"
+		template.CFrame = CFrame.new(2, 3, 4)
+		template:SetAttribute("Authored", true)
+		template.Parent = templateParent
+		local templatePointer = Instance.new("ObjectValue")
+		templatePointer.Name = "AuthoredLink"
+		local entries = {
+			ATTACHMENT = {
+				modelContents = serialization:SerializeInstancesAsync({ templateParent }),
+				parentClass = "Part",
+			},
+			POINTER = { modelContents = serialization:SerializeInstancesAsync({ templatePointer }) },
+		}
+		local session = ServeSession.new({
+			apiContext = {
+				serialize = function()
+					return Promise.resolve({ instances = entries })
+				end,
+				refPatch = function()
+					local patch = PatchSet.newEmpty()
+					patch.updated = {
+						{ id = "POINTER", changedProperties = { Value = { Ref = "TARGET" } } },
+						{ id = "INCOMING", changedProperties = { Value = { Ref = "ATTACHMENT" } } },
+					}
+					return Promise.resolve({ patch = patch })
+				end,
+				disconnect = function() end,
+			},
+			twoWaySync = false,
+		})
+		local map = session.__instanceMap
+		for id, instance in
+			{
+				ROOT = root,
+				PARENT = parent,
+				ATTACHMENT = original,
+				POINTER = pointer,
+				TARGET = target,
+				INCOMING = incoming,
+				RETAINED = retained,
+			}
+		do
+			map:insert(id, instance)
+		end
+		local decodedRoots = {}
+		local deserialize = session.__deserializeInstances
+		session.__deserializeInstances = function(self, contents)
+			local objects = deserialize(self, contents)
+			table.insert(decodedRoots, objects[1])
+			return objects
+		end
+		local success, problem = pcall(function()
+			local applied, unapplied = session:__replaceInstances({ "ATTACHMENT", "POINTER", "ATTACHMENT" })
+			expect(applied).to.equal(true)
+			expect(PatchSet.isEmpty(unapplied)).to.equal(true)
+			local replacement = map.fromIds.ATTACHMENT
+			local link = map.fromIds.POINTER
+			expect(replacement ~= original).to.equal(true)
+			expect(replacement.Name).to.equal("AuthoredAttachment")
+			expect(replacement.CFrame).to.equal(template.CFrame)
+			expect(replacement:GetAttribute("Authored")).to.equal(true)
+			expect(replacement.Parent).to.equal(parent)
+			expect(retained.Parent).to.equal(replacement)
+			expect(link.Name).to.equal("AuthoredLink")
+			expect(link.Parent).to.equal(root)
+			expect(link.Value).to.equal(target)
+			expect(incoming.Value).to.equal(replacement)
+			local children = parent:GetChildren()
+			expect(children[1]).to.equal(before)
+			expect(children[2]).to.equal(replacement)
+			expect(children[3]).to.equal(after)
+			expect(#decodedRoots).to.equal(2)
+			expect(decodedRoots[2]).to.equal(link)
+			expect(pcall(function()
+				decodedRoots[1].Parent = root
+			end)).to.equal(false)
+		end)
+		session:destroy()
+		root:Destroy()
+		original:Destroy()
+		pointer:Destroy()
+		templateParent:Destroy()
+		templatePointer:Destroy()
+		for _, object in decodedRoots do
+			object:Destroy()
+		end
+		assert(success, problem)
+	end)
+
+	for _, kind in { "multiple roots", "wrong wrapper class", "missing wrapper child", "extra wrapper children" } do
+		it(`should refuse malformed native replacements and destroy decoded roots for {kind}`, function()
+			local PatchSet = require(script.Parent.PatchSet)
+			local serialization = game:GetService("SerializationService")
+			local root = Instance.new("Folder")
+			local original = Instance.new("Folder")
+			original.Parent = root
+			local retained = Instance.new("Folder")
+			retained.Parent = original
+			local template =
+				Instance.new(if kind == "multiple roots" or kind == "wrong wrapper class" then "Folder" else "Part")
+			local templates = { template }
+			if kind == "multiple roots" then
+				table.insert(templates, Instance.new("Folder"))
+			elseif kind == "extra wrapper children" then
+				for _ = 1, 2 do
+					Instance.new("Folder").Parent = template
+				end
+			end
+			local decodedRoots = {}
+			local refReads = 0
+			local session = ServeSession.new({
+				apiContext = {
+					serialize = function()
+						return Promise.resolve({
+							instances = {
+								ORIGINAL = {
+									modelContents = serialization:SerializeInstancesAsync(templates),
+									parentClass = if kind == "multiple roots" then nil else "Part",
+								},
+							},
+						})
+					end,
+					refPatch = function()
+						refReads += 1
+						return Promise.resolve({ patch = PatchSet.newEmpty() })
+					end,
+					disconnect = function() end,
+				},
+				twoWaySync = false,
+			})
+			session.__instanceMap:insert("ROOT", root)
+			session.__instanceMap:insert("ORIGINAL", original)
+			local deserialize = session.__deserializeInstances
+			session.__deserializeInstances = function(self, contents)
+				local objects = deserialize(self, contents)
+				for _, object in objects do
+					table.insert(decodedRoots, object)
+				end
+				return objects
+			end
+			local success, problem = pcall(function()
+				local applied = session:__replaceInstances({ "ORIGINAL" })
+				expect(applied).to.equal(false)
+				expect(refReads).to.equal(0)
+				expect(session.__instanceMap.fromIds.ORIGINAL).to.equal(original)
+				expect(original.Parent).to.equal(root)
+				expect(retained.Parent).to.equal(original)
+				expect(#decodedRoots).to.equal(#templates)
+				for _, decoded in decodedRoots do
+					expect(pcall(function()
+						decoded.Parent = root
+					end)).to.equal(false)
+				end
+			end)
+			session:destroy()
+			root:Destroy()
+			for _, object in templates do
+				object:Destroy()
+			end
+			for _, object in decodedRoots do
+				object:Destroy()
+			end
+			assert(success, problem)
+		end)
+	end
+
+	for _, boundary in { "native cancellation", "reference failure" } do
+		it(`should discard decoded replacements before mutation after {boundary}`, function()
+			local serialization = game:GetService("SerializationService")
+			local root = Instance.new("Folder")
+			local original = Instance.new("Folder")
+			original.Parent = root
+			local retained = Instance.new("Folder")
+			retained.Parent = original
+			local template = Instance.new("Folder")
+			local contents = serialization:SerializeInstancesAsync({ template })
+			local decodedRoots = {}
+			local cancelled = false
+			local refReads = 0
+			local session = ServeSession.new({
+				apiContext = {
+					serialize = function()
+						return Promise.resolve({ instances = { ORIGINAL = { modelContents = contents } } })
+					end,
+					refPatch = function()
+						refReads += 1
+						return Promise.reject("Injected reference request failure.")
+					end,
+					disconnect = function() end,
+				},
+				twoWaySync = false,
+			})
+			session.__instanceMap:insert("ROOT", root)
+			session.__instanceMap:insert("ORIGINAL", original)
+			local deserialize = session.__deserializeInstances
+			session.__deserializeInstances = function(self, encoded)
+				local objects = deserialize(self, encoded)
+				for _, object in objects do
+					table.insert(decodedRoots, object)
+				end
+				cancelled = boundary == "native cancellation"
+				return objects
+			end
+			local success, problem = pcall(function()
+				local returned, applied = pcall(session.__replaceInstances, session, { "ORIGINAL" }, function()
+					assert(not cancelled, "Injected native cancellation.")
+				end)
+				expect(returned).to.equal(not cancelled)
+				if returned then
+					expect(applied).to.equal(false)
+				end
+				expect(refReads).to.equal(if cancelled then 0 else 1)
+				expect(session.__instanceMap.fromIds.ORIGINAL).to.equal(original)
+				expect(original.Parent).to.equal(root)
+				expect(retained.Parent).to.equal(original)
+				expect(#decodedRoots).to.equal(1)
+				expect(pcall(function()
+					decodedRoots[1].Parent = root
+				end)).to.equal(false)
+			end)
+			session:destroy()
+			root:Destroy()
+			template:Destroy()
+			for _, object in decodedRoots do
+				object:Destroy()
+			end
+			assert(success, problem)
+		end)
+	end
+
+	it("should discard unused decoded roots after a partial replacement is cancelled", function()
+		local PatchSet = require(script.Parent.PatchSet)
+		local serialization = game:GetService("SerializationService")
+		local root = Instance.new("Folder")
+		local first = Instance.new("Folder")
+		first.Parent = root
+		local second = Instance.new("Folder")
+		second.Parent = root
+		local retained = Instance.new("Folder")
+		retained.Parent = first
+		local template = Instance.new("Folder")
+		local contents = serialization:SerializeInstancesAsync({ template })
+		local session = ServeSession.new({
+			apiContext = {
+				serialize = function()
+					return Promise.resolve({
+						instances = { FIRST = { modelContents = contents }, SECOND = { modelContents = contents } },
+					})
+				end,
+				refPatch = function()
+					return Promise.resolve({ patch = PatchSet.newEmpty() })
+				end,
+				disconnect = function() end,
+			},
+			twoWaySync = false,
+		})
+		local map = session.__instanceMap
+		map:insert("ROOT", root)
+		map:insert("FIRST", first)
+		map:insert("SECOND", second)
+		local decodedRoots = {}
+		local deserialize = session.__deserializeInstances
+		session.__deserializeInstances = function(self, encoded)
+			local objects = deserialize(self, encoded)
+			table.insert(decodedRoots, objects[1])
+			return objects
+		end
+		local success, problem = pcall(function()
+			local returned, failure = pcall(session.__replaceInstances, session, { "FIRST", "SECOND" }, function()
+				assert(retained.Parent == first, "Injected partial replacement cancellation.")
+			end)
+			expect(returned).to.equal(false)
+			expect(tostring(failure):find("Injected partial replacement cancellation", 1, true) ~= nil).to.equal(true)
+			expect(#decodedRoots).to.equal(2)
+			expect(map.fromIds.FIRST).to.equal(decodedRoots[1])
+			expect(retained.Parent).to.equal(decodedRoots[1])
+			expect(first.Parent).to.equal(root)
+			expect(map.fromIds.SECOND).to.equal(second)
+			expect(second.Parent).to.equal(root)
+			expect(pcall(function()
+				decodedRoots[2].Parent = root
+			end)).to.equal(false)
+		end)
+		session:destroy()
+		root:Destroy()
+		template:Destroy()
+		for _, decoded in decodedRoots do
+			decoded:Destroy()
+		end
+		assert(success, problem)
+	end)
+
+	for _, failureBoundary in { "child transfer", "swap", "order restoration" } do
+		it(`should retain unapplied fallback work after failed {failureBoundary}`, function()
+			local PatchSet = require(script.Parent.PatchSet)
+			local Selection = game:GetService("Selection")
+			local Settings = require(script.Parent.Settings)
+			local originalGet = Settings.get
+			local originalSelection = Selection:Get()
+			local root = Instance.new("Folder")
+			root.Parent = workspace
+			local before = Instance.new("Folder")
+			before.Parent = root
+			local original = Instance.new("Folder")
+			original.Name = "Parent"
+			original.Parent = root
+			local after = Instance.new("Folder")
+			after.Parent = root
+			local child = Instance.new("Folder")
+			child.Name = "Child"
+			child.Parent = original
+			local retained = Instance.new("Folder")
+			retained.Parent = original
+			local model = Instance.new("Folder")
+			local contents = {}
+			for id, instance in { PARENT = original, CHILD = child } do
+				local serialized = Instance.new("Folder")
+				serialized.Name = instance.Name
+				serialized.Parent = model
+				contents[id] = {
+					modelContents = game:GetService("SerializationService"):SerializeInstancesAsync({ serialized }),
+				}
+			end
+			local session = ServeSession.new({
+				apiContext = {
+					serialize = function()
+						return Promise.resolve({ instances = contents })
+					end,
+					refPatch = function()
+						return Promise.resolve({ patch = PatchSet.newEmpty() })
+					end,
+					disconnect = function() end,
+				},
+				twoWaySync = false,
+			})
+			-- Ordinary forward sync has no protected policy or confirmation revision.
+			session.__syncDirection = "fs-to-studio"
+			local instanceMap = session.__instanceMap
+			instanceMap:insert("ROOT", root)
+			instanceMap:insert("PARENT", original)
+			instanceMap:insert("CHILD", child)
+			instanceMap:insert("BEFORE", before)
+			local reparent = instanceMap.applyStructuralProperty
+			local failedReplacement
+			local injected = false
+			instanceMap.applyStructuralProperty = function(self, instance, property, parent)
+				if not injected and property == "Parent" then
+					local replacement = self.fromIds.PARENT
+					if
+						(failureBoundary == "child transfer" and instance == child and parent == replacement)
+						or (failureBoundary == "swap" and instance == replacement and parent == root)
+						or (failureBoundary == "order restoration" and instance == before and parent == root)
+					then
+						injected = true
+						failedReplacement = replacement
+						return false, "Injected reparent failure."
+					end
+				end
+				return reparent(self, instance, property, parent)
+			end
+			local replacementSucceeded
+			local replaceInstances = session.__replaceInstances
+			session.__replaceInstances = function(self, ids, check)
+				local success, unapplied = replaceInstances(self, ids, check)
+				if #ids > 0 then
+					replacementSucceeded = success
+				end
+				return success, unapplied
+			end
+			local observedUnapplied
+			session:hookPostcommit(function(_patch, _map, unapplied)
+				observedUnapplied = unapplied
+			end)
+			local success, problem = pcall(function()
+				Settings.get = function(self, name)
+					return if name == "enableSyncFallback" then true else originalGet(self, name)
+				end
+				Selection:Set({ original, child })
+				local patch = PatchSet.newEmpty()
+				for _, id in { "PARENT", "CHILD" } do
+					table.insert(patch.updated, {
+						id = id,
+						-- Use a reflected read-only property to reach real fallback handling.
+						changedProperties = { ClassName = { String = "Folder" } },
+					})
+				end
+				session:__applyPatch(patch)
+				task.wait()
+				expect(injected).to.equal(true)
+				expect(replacementSucceeded).to.equal(false)
+				expect(#observedUnapplied.updated).to.equal(2)
+				expect(observedUnapplied.updated[1].id).to.equal("PARENT")
+				expect(observedUnapplied.updated[2].id).to.equal("CHILD")
+				local replacement = instanceMap.fromIds.PARENT
+				local replacedChild = instanceMap.fromIds.CHILD
+				expect(replacedChild ~= child).to.equal(true)
+				expect(replacedChild.Parent).to.equal(replacement)
+				expect(retained.Parent).to.equal(replacement)
+				if failureBoundary ~= "order restoration" then
+					expect(replacement).to.equal(original)
+					expect(failedReplacement.Parent).to.equal(nil)
+					expect(instanceMap.fromInstances[failedReplacement]).to.equal(nil)
+					expect(pcall(function()
+						failedReplacement.Parent = root
+					end)).to.equal(false)
+					local children = root:GetChildren()
+					expect(#children).to.equal(3)
+					expect(children[1]).to.equal(before)
+					expect(children[2]).to.equal(original)
+					expect(children[3]).to.equal(after)
+				else
+					expect(replacement ~= original).to.equal(true)
+				end
+				local children = replacement:GetChildren()
+				expect(#children).to.equal(2)
+				expect(children[1]).to.equal(replacedChild)
+				expect(children[2]).to.equal(retained)
+				local selection = Selection:Get()
+				expect(#selection).to.equal(2)
+				expect(selection[1]).to.equal(replacement)
+				expect(selection[2]).to.equal(replacedChild)
+			end)
+			Settings.get = originalGet
+			Selection:Set(originalSelection)
+			session:destroy()
+			root:Destroy()
+			original:Destroy()
+			child:Destroy()
+			model:Destroy()
+			assert(success, problem)
+		end)
+	end
+
 	it("should restore fallback replacements and retained children to their final authoritative parents", function()
 		local InstanceMap = require(script.Parent.InstanceMap)
 		local PatchSet = require(script.Parent.PatchSet)
@@ -2182,19 +3357,15 @@ return function()
 		instanceMap:insert("CHILD", child)
 
 		local model = Instance.new("Folder")
-		local pointer = Instance.new("ObjectValue")
-		pointer.Name = "PARENT"
-		pointer.Parent = model
 		local serializedParent = Instance.new("Folder")
 		serializedParent.Name = "Parent"
-		serializedParent.Parent = pointer
-		pointer.Value = serializedParent
-		local contents = game:GetService("SerializationService"):SerializeInstancesAsync({ model })
+		serializedParent.Parent = model
+		local contents = game:GetService("SerializationService"):SerializeInstancesAsync({ serializedParent })
 		local session = sessionState({
 			__instanceMap = instanceMap,
 			__apiContext = {
 				serialize = function()
-					return Promise.resolve({ modelContents = contents })
+					return Promise.resolve({ instances = { PARENT = { modelContents = contents } } })
 				end,
 				refPatch = function()
 					return Promise.resolve({ patch = PatchSet.newEmpty() })
@@ -5044,10 +6215,9 @@ return function()
 		second:Destroy()
 	end)
 
-	-- Every combination of the budget having yielded and the session having
-	-- stopped. The walk only has to stop when both are true, since a session
-	-- can't be stopped without a yield to stop it in.
-	it("should cancel the initial sync only after a yield in a stopped session", function()
+	-- A stopped session must unwind before another unit of work, whether or
+	-- not its next budget call would yield.
+	it("should cancel a stopped sync before its next budget step", function()
 		for _, yielded in { false, true } do
 			for _, status in { "Connecting", "Connected", "Disconnected" } do
 				local session = sessionState({ __status = status }, ServeSession)
@@ -5055,7 +6225,7 @@ return function()
 					return yielded
 				end)
 				local ok, err = pcall(step)
-				local shouldCancel = yielded and status == "Disconnected"
+				local shouldCancel = status == "Disconnected"
 				expect(ok).to.equal(not shouldCancel)
 				if shouldCancel then
 					expect(err).to.equal(ServeSession.SYNC_CANCELLED)

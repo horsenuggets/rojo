@@ -7,6 +7,7 @@ local Packages = script.Parent.Parent.Parent.Packages
 local Log = require(Packages.Log)
 
 local invariant = require(script.Parent.Parent.invariant)
+local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
 local getProperty = require(script.Parent.getProperty)
 local Error = require(script.Parent.Error)
 local decodeValue = require(script.Parent.decodeValue)
@@ -33,6 +34,19 @@ local function noStep() end
 -- way. Without one, diffing never yields.
 local function diff(instanceMap, virtualInstances, rootId, step)
 	step = step or noStep
+	ForwardSyncPolicy.validateVirtual(instanceMap.forwardSyncPolicy, virtualInstances, rootId, step)
+
+	-- Authorizing the property owner does not authorize its referents. Do not let
+	-- logging stringify references, nested tables, or their metamethods in this mode.
+	local function logValue(value)
+		if instanceMap.forwardSyncPolicy then
+			local kind = typeof(value)
+			if kind == "Instance" or type(value) == "table" or kind == "userdata" then
+				return "[Redacted value]"
+			end
+		end
+		return value
+	end
 
 	local patch = {
 		removed = {},
@@ -75,6 +89,10 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 		if instance == nil then
 			invariant("Cannot diff an instance not present in InstanceMap\nID: {}", id)
 		end
+		assert(
+			not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, instance),
+			"Diffing reached a protected Studio-only subtree."
+		)
 
 		local changedClassName = nil
 		if virtualInstance.ClassName ~= instance.ClassName then
@@ -136,8 +154,8 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 							"{}.{} changed from '{}' to '{}'",
 							instance:GetFullName(),
 							propertyName,
-							existingValue,
-							decodedValue
+							logValue(existingValue),
+							logValue(decodedValue)
 						)
 						changedProperties[propertyName] = virtualValue
 					end
@@ -146,7 +164,7 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 						"Failed to decode property {}.{}. Encoded property was: {:#?}",
 						virtualInstance.ClassName,
 						propertyName,
-						virtualValue
+						logValue(virtualValue)
 					)
 				end
 			else
@@ -178,6 +196,17 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 			-- Unknown children are only recorded here and never recursed into,
 			-- so a wide folder of them needs its own chances to yield.
 			step()
+			assert(
+				not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, instance),
+				"Diffing retained a parent moved into a protected subtree."
+			)
+			if ForwardSyncPolicy.excludesChild(instanceMap.forwardSyncPolicy, instance, childInstance) then
+				continue
+			end
+			assert(
+				not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, childInstance),
+				"Diffing encountered a child moved into a protected subtree."
+			)
 			local childId = instanceMap.fromInstances[childInstance]
 
 			if childId == nil then
@@ -213,6 +242,10 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 		-- Traverse the list of children in the virtual DOM. Any virtual
 		-- instance that has no corresponding real instance should be created.
 		for _, childId in ipairs(virtualInstance.Children) do
+			assert(
+				not ForwardSyncPolicy.excludesInstance(instanceMap.forwardSyncPolicy, instance),
+				"Diffing retained a parent moved into a protected subtree."
+			)
 			local childInstance = instanceMap.fromIds[childId]
 
 			if childInstance == nil then
@@ -245,6 +278,7 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 		return false, err
 	end
 
+	ForwardSyncPolicy.validatePatch(instanceMap.forwardSyncPolicy, patch, instanceMap, step)
 	return true, patch
 end
 

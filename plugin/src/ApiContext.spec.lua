@@ -51,6 +51,61 @@ return function()
 		assert(success, problem)
 	end
 
+	it("requires exact carrier-free serialization entries even with optional checks disabled", function()
+		local Settings = require(script.Parent.Settings)
+		local originalGet, originalPost = Settings.get, Http.post
+		Settings.get = function(_, key)
+			return if key == "typecheckingEnabled" then false else originalGet(Settings, key)
+		end
+		local success, problem = pcall(function()
+			for _, kind in
+				{ "valid", "missing", "extra", "invalid map", "invalid buffer", "invalid parent", "wrong session" }
+			do
+				local context = ApiContext.new("http://localhost")
+				context.__sessionId = "session"
+				Http.post = function(_, encoded)
+					local request = Http.msgpackDecode(encoded)
+					expect(request.sessionId).to.equal("session")
+					expect(#request.ids).to.equal(2)
+					expect(request.ids[1]).to.equal("FIRST")
+					expect(request.ids[2]).to.equal("SECOND")
+					local response = {
+						sessionId = "session",
+						instances = {
+							FIRST = { modelContents = buffer.fromstring("first native payload") },
+							SECOND = {
+								modelContents = buffer.fromstring("second native payload"),
+								parentClass = "Part",
+							},
+						},
+					}
+					if kind == "missing" then
+						response.instances.SECOND = nil
+					elseif kind == "extra" then
+						response.instances.EXTRA = { modelContents = buffer.create(0) }
+					elseif kind == "invalid map" then
+						response.instances = "not a map"
+					elseif kind == "invalid buffer" then
+						response.instances.FIRST.modelContents = "not a buffer"
+					elseif kind == "invalid parent" then
+						response.instances.SECOND.parentClass = false
+					elseif kind == "wrong session" then
+						response.sessionId = "different"
+					end
+					return Promise.resolve({ code = 200, body = Http.msgpackEncode(response) })
+				end
+				local accepted, response = context:serialize({ "FIRST", "SECOND" }):await()
+				expect(accepted).to.equal(kind == "valid")
+				if accepted then
+					expect(buffer.tostring(response.instances.FIRST.modelContents)).to.equal("first native payload")
+					expect(response.instances.SECOND.parentClass).to.equal("Part")
+				end
+			end
+		end)
+		Settings.get, Http.post = originalGet, originalPost
+		assert(success, problem)
+	end)
+
 	it("rejects malformed directional info with optional typechecking disabled", function()
 		local Settings = require(script.Parent.Settings)
 		local originalGet = Settings.get
@@ -63,7 +118,7 @@ return function()
 				local connection = context:connect()
 				control.answer(1, "info", function(body)
 					body.syncDirection = "invalid"
-					body.protocolVersion = 13
+					body.protocolVersion = 17
 				end)
 				expect(connection:await()).to.equal(false)
 				expect(context.__sessionId).to.equal(nil)
@@ -80,7 +135,7 @@ return function()
 			local connection = context:connect()
 			control.answer(1, "info", function(body)
 				body.syncDirection = "fs-to-studio"
-				body.protocolVersion = 13
+				body.protocolVersion = 17
 				body.supportedSyncDirections = { "fs-to-studio", "studio-to-fs", "bidirectional" }
 			end)
 			expect(connection:await()).to.equal(true)
@@ -1364,10 +1419,10 @@ return function()
 		return table.unpack(results, 1, results.n)
 	end
 
-	it("requires directional protocol thirteen while preserving ordinary protocol twelve", function()
+	it("requires current ordinary and directional protocols for carrier-free serialization", function()
 		local HttpService = game:GetService("HttpService")
 		for _, direction in { false, "fs-to-studio", "studio-to-fs", "bidirectional" } do
-			for _, protocol in { 11, 12, 13, 14 } do
+			for _, protocol in { 11, 12, 13, 14, 16, 17 } do
 				for _, encoding in { "json", "msgpack" } do
 					local info = {
 						sessionId = "server-session",
@@ -1382,7 +1437,7 @@ return function()
 					end
 					local body = if encoding == "json" then HttpService:JSONEncode(info) else Http.msgpackEncode(info)
 					local connected, response = connectWithInfoBody(body)
-					local expectedProtocol = if direction then 13 else 12
+					local expectedProtocol = if direction then 17 else 16
 					expect(connected).to.equal(protocol == expectedProtocol)
 					if connected then
 						expect(response.protocolVersion).to.equal(expectedProtocol)
@@ -1392,6 +1447,41 @@ return function()
 					end
 				end
 			end
+		end
+	end)
+
+	it("requires the protected carrier-free protocol before installing a session", function()
+		for _, encoding in { "json", "msgpack" } do
+			local info = {
+				sessionId = "protected-session",
+				serverVersion = "7.7.1",
+				protocolVersion = 18,
+				projectName = "Protected",
+				rootInstanceId = "root",
+				syncDirection = "fs-to-studio",
+				supportedSyncDirections = { "fs-to-studio", "studio-to-fs", "bidirectional" },
+				forwardSyncPolicy = {
+					excludedChildren = { { service = "ServerStorage", child = "Private" } },
+					requireInitialConfirmation = true,
+				},
+			}
+			local function connect()
+				return connectWithInfoBody(
+					if encoding == "json"
+						then game:GetService("HttpService"):JSONEncode(info)
+						else Http.msgpackEncode(info)
+				)
+			end
+			expect(connect()).to.equal(true)
+			for _, oldProtocol in { 13, 15 } do
+				info.protocolVersion = oldProtocol
+				expect(connect()).to.equal(false)
+			end
+			info.protocolVersion = 18
+			info.forwardSyncPolicy.excludedChildren[1].child = "Private/Child"
+			expect(connect()).to.equal(false)
+			info.forwardSyncPolicy = nil
+			expect(connect()).to.equal(false)
 		end
 	end)
 
@@ -1439,8 +1529,8 @@ return function()
 		expect(message:find(`with protocol version {Config.protocolVersion}.`, 1, true)).to.be.ok()
 	end)
 
-	it("should reject protocol eleven peers and require cursor-capable protocol twelve", function()
-		for _, protocol in { 11, 12 } do
+	it("should reject older peers and require carrier-free protocol sixteen", function()
+		for _, protocol in { 11, 12, 16 } do
 			local connected, body = connectWithInfoBody(Http.msgpackEncode({
 				sessionId = "server-session",
 				serverVersion = "7.7.1",
@@ -1448,11 +1538,11 @@ return function()
 				projectName = "Project",
 				rootInstanceId = "root",
 			}))
-			expect(connected).to.equal(protocol == 12)
-			if protocol == 11 then
-				expect(body:find("different protocol version", 1, true)).to.be.ok()
+			expect(connected).to.equal(protocol == 16)
+			if protocol == 16 then
+				expect(body.protocolVersion).to.equal(16)
 			else
-				expect(body.protocolVersion).to.equal(12)
+				expect(body:find("different protocol version", 1, true)).to.be.ok()
 			end
 		end
 	end)

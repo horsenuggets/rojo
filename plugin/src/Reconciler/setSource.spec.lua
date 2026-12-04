@@ -36,7 +36,22 @@ return function()
 		local scripts = {}
 		local resume
 		local editor = {}
-		local test = { Documents = documents, Errors = errors }
+		local test = { Documents = documents, Errors = errors, Calls = {}, ForbiddenCalls = 0 }
+
+		local function access(instance, kind)
+			test.Calls[kind] = (test.Calls[kind] or 0) + 1
+			if test.AccessGuard and not test.AccessGuard(instance) then
+				test.ForbiddenCalls += 1
+				error(`Forbidden editor operation "{kind}".`, 0)
+			end
+		end
+
+		local function returned(instance, kind, value)
+			if test.AfterAccess then
+				test.AfterAccess(instance, kind)
+			end
+			return value
+		end
 
 		local function notify(instance)
 			if serviceBoundary then
@@ -57,11 +72,12 @@ return function()
 		end
 
 		function editor.GetEditorSource(instance)
+			access(instance, "GetEditorSource")
 			assert(not instance.Destroyed, "Script was destroyed.")
 			if instance.ReadError then
 				error(instance.ReadError, 0)
 			end
-			return if instance.Open then instance.Text else instance.Source
+			return returned(instance, "GetEditorSource", if instance.Open then instance.Text else instance.Source)
 		end
 
 		function editor.ConnectChanged(instance, callback)
@@ -83,6 +99,7 @@ return function()
 		end
 
 		function editor.UpdateSourceAsync(instance, callback)
+			access(instance, "UpdateSourceAsync")
 			assert(not instance.Destroyed, "Script was destroyed.")
 			local operation = { Thread = coroutine.running() }
 			instance.Operation = operation
@@ -142,7 +159,8 @@ return function()
 					return editor.GetEditorSource(instance)
 				end,
 				FindScriptDocument = function(_, instance)
-					return if instance.Open then instance.Document else nil
+					access(instance, "FindScriptDocument")
+					return returned(instance, "FindScriptDocument", if instance.Open then instance.Document else nil)
 				end,
 				UpdateSourceAsync = function(_, instance, callback)
 					return editor.UpdateSourceAsync(instance, callback)
@@ -183,7 +201,7 @@ return function()
 			test.Start()
 		end
 
-		function test.Map(instance)
+		function test.Map(instance, policy)
 			local InstanceMap = require(script.Parent.Parent.InstanceMap)
 			local reports, outcomes = {}, {}
 			local map = InstanceMap.new(function(changed, property, observation)
@@ -195,6 +213,7 @@ return function()
 			map.onSourceOutcome = function(changed, outcome)
 				table.insert(outcomes, { Instance = changed, Outcome = outcome })
 			end
+			map.forwardSyncPolicy = policy
 			map:insert("SCRIPT", instance)
 			return map, reports, outcomes
 		end
@@ -226,9 +245,11 @@ return function()
 			local document = {}
 			instance.Document = document
 			function document:GetText()
-				return editor.GetEditorSource(instance)
+				access(instance, "GetText")
+				return returned(instance, "GetText", editor.GetEditorSource(instance))
 			end
 			function document:EditTextAsync(text, startLine, startCharacter, endLine, endCharacter)
+				access(instance, "EditTextAsync")
 				local current = instance.Text
 				local function offset(line, character)
 					local cursor = 1
@@ -316,6 +337,256 @@ return function()
 
 		return test
 	end
+
+	local function protect(test, instance)
+		local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
+		local root = {}
+		local private = { Name = "Private", Parent = root }
+		local ancestor = { Name = "Public", Parent = root }
+		instance.Parent = ancestor
+		local policy = { Root = root, Services = {}, ExcludedRoots = { [private] = true } }
+		test.AccessGuard = function(target)
+			return not ForwardSyncPolicy.excludesInstance(policy, target)
+		end
+		return policy,
+			function()
+				-- No structural signal is fired. The source boundary must check actual ancestry.
+				ancestor.Parent = private
+			end
+	end
+
+	it("refuses protected notifications and initial expected reads before editor access", function()
+		for _, open in { false, true } do
+			local test = fixture(false, true)
+			local instance = test.Script("initial", open)
+			local policy, move = protect(test, instance)
+			local map, reports = test.Map(instance, policy)
+			move()
+			test.Notify(instance)
+			instance.SourceChanged:Fire()
+			expect(pcall(map.setSource, map, instance, "forbidden")).to.equal(false)
+			expect(next(test.Calls)).to.equal(nil)
+			expect(test.ForbiddenCalls).to.equal(0)
+			expect(#reports).to.equal(0)
+			map:stop()
+		end
+	end)
+
+	it("refuses queued source invocations after an ancestor enters a sticky exclusion", function()
+		for _, open in { false, true } do
+			local test = fixture(false, true)
+			local instance = test.Script("initial", open)
+			local policy, move = protect(test, instance)
+			local map, _, outcomes = test.Map(instance, policy)
+			local request = map:setSource(instance, "forbidden")
+			move()
+			test.Start()
+			expect(request.Status).to.equal("locally-cancelled")
+			expect(request.CommitUncertain).to.equal(false)
+			expect(test.Calls.GetEditorSource).to.equal(1)
+			expect(test.Calls.FindScriptDocument).to.equal(nil)
+			expect(test.Calls.UpdateSourceAsync).to.equal(nil)
+			expect(test.Calls.EditTextAsync).to.equal(nil)
+			expect(#outcomes).to.equal(1)
+			expect(test.ForbiddenCalls).to.equal(0)
+			map:stop()
+		end
+	end)
+
+	it("rejects protected retries without reacquiring documents or reading proposal text", function()
+		for _, open in { false, true } do
+			local test = fixture(false, true)
+			local instance = test.Script("initial", open)
+			local policy, move = protect(test, instance)
+			local map = test.Map(instance, policy)
+			local request = map:setSource(instance, "forbidden")
+			test.Start()
+			test.Step(instance, "attempt")
+			local calls = table.clone(test.Calls)
+			move()
+			test.Step(instance, if open then "retry" else "attempt")
+			expect(request.Status).to.equal("locally-cancelled")
+			expect(request.CommitUncertain).to.equal(false)
+			expect(instance.Source).to.equal("initial")
+			for kind, count in calls do
+				expect(test.Calls[kind]).to.equal(count)
+			end
+			expect(test.ForbiddenCalls).to.equal(0)
+			map:stop()
+		end
+	end)
+
+	it("refuses the first closed-script proposal after its native invocation has yielded", function()
+		local test = fixture(false, true)
+		local instance = test.Script("initial", false)
+		local policy, move = protect(test, instance)
+		local map = test.Map(instance, policy)
+		local request = map:setSource(instance, "forbidden")
+		test.Start()
+		expect(request.Status).to.equal("pending")
+		local calls = table.clone(test.Calls)
+		move()
+		test.Step(instance, "attempt")
+		expect(request.Status).to.equal("locally-cancelled")
+		expect(request.CommitUncertain).to.equal(false)
+		for kind, count in calls do
+			expect(test.Calls[kind]).to.equal(count)
+		end
+		expect(test.ForbiddenCalls).to.equal(0)
+		map:stop()
+	end)
+
+	it("discards observations when an ancestor becomes protected while the getter yields", function()
+		local test = fixture(false, true)
+		local instance = test.Script("initial")
+		local policy, move = protect(test, instance)
+		local map, reports = test.Map(instance, policy)
+		test.AfterAccess = function()
+			test.AfterAccess = nil
+			coroutine.yield()
+		end
+		local worker = coroutine.create(function()
+			test.Notify(instance)
+		end)
+		local started, problem = coroutine.resume(worker)
+		assert(started, problem)
+		expect(coroutine.status(worker)).to.equal("suspended")
+		move()
+		local success, err = coroutine.resume(worker)
+		assert(success, err)
+		expect(#reports).to.equal(0)
+		expect(test.ForbiddenCalls).to.equal(0)
+		map:stop()
+	end)
+
+	it("retains the owning privacy guard through cancellation and nil-policy adoption", function()
+		for _, open in { false, true } do
+			for _, protectedSuccessor in { false, true } do
+				local test = fixture(false, true)
+				local instance = test.Script("initial", open)
+				instance.DelayNotification = true
+				local policy, move = protect(test, instance)
+				local oldMap, _, oldOutcomes = test.Map(instance, policy)
+				local request = oldMap:setSource(instance, "issued")
+				test.Start()
+				test.Step(instance, "attempt")
+				oldMap:stop()
+				oldMap.forwardSyncPolicy = nil
+				local freshMap, reports, outcomes = test.Map(instance, if protectedSuccessor then policy else nil)
+				local queued = if protectedSuccessor then freshMap:setSource(instance, "queued") else nil
+				local calls = table.clone(test.Calls)
+				move()
+				test.Notify(instance)
+				-- The engine already owns this proposal. Its successful return is still a
+				-- commit, but gives no permission to perform final or successor reads.
+				test.Step(instance, "commit")
+				expect(request.Status).to.equal("committed")
+				expect(request.CommitUncertain).to.equal(false)
+				expect(request.CommittedRevision).to.equal(nil)
+				if queued then
+					expect(queued.Status).to.equal("locally-cancelled")
+				end
+				expect(#oldOutcomes).to.equal(1)
+				expect(#outcomes).to.equal(if queued then 2 else 1)
+				expect(#reports).to.equal(0)
+				for kind, count in calls do
+					expect(test.Calls[kind]).to.equal(count)
+				end
+				expect(test.ForbiddenCalls).to.equal(0)
+				freshMap:stop()
+			end
+		end
+	end)
+
+	it("retains an unmapped proposal guard when an observer adopts its queued operation", function()
+		local test = fixture(false, true)
+		local instance = test.Script("initial")
+		local _, move = protect(test, instance)
+		local request = test.Set(instance, "forbidden", nil, nil, function()
+			return test.AccessGuard(instance)
+		end)
+		local map, reports, outcomes = test.Map(instance)
+		move()
+		test.Notify(instance)
+		test.Start()
+		expect(request.Status).to.equal("locally-cancelled")
+		expect(request.CommitUncertain).to.equal(false)
+		expect(test.Calls.GetEditorSource).to.equal(1)
+		expect(test.Calls.FindScriptDocument).to.equal(nil)
+		expect(test.Calls.EditTextAsync).to.equal(nil)
+		expect(#reports).to.equal(0)
+		expect(#outcomes).to.equal(1)
+		expect(test.ForbiddenCalls).to.equal(0)
+		map:stop()
+	end)
+
+	it("revalidates privacy after yielding initial, document and proposal getters", function()
+		for _, boundary in { "initial", "FindScriptDocument", "GetText", "proposal" } do
+			local test = fixture(false, true)
+			local instance = test.Script("initial")
+			local policy, move = protect(test, instance)
+			local map = test.Map(instance, policy)
+			local paused
+			test.AfterAccess = function(_, kind)
+				local wanted = if boundary == "initial" or boundary == "proposal" then "GetEditorSource" else boundary
+				if kind == wanted and (boundary ~= "proposal" or test.Calls.GetEditorSource == 3) then
+					test.AfterAccess = nil
+					paused = coroutine.running()
+					coroutine.yield()
+				end
+			end
+			local request
+			if boundary == "initial" then
+				local worker = coroutine.create(function()
+					request = map:setSource(instance, "forbidden")
+				end)
+				local started, problem = coroutine.resume(worker)
+				assert(started, problem)
+			else
+				request = map:setSource(instance, "forbidden")
+				test.Start()
+			end
+			expect(paused ~= nil).to.equal(true)
+			move()
+			local success = coroutine.resume(paused)
+			expect(success).to.equal(boundary ~= "initial")
+			if request then
+				expect(request.Status).to.equal("locally-cancelled")
+				expect(request.CommitUncertain).to.equal(false)
+			end
+			expect(test.Calls.EditTextAsync).to.equal(nil)
+			expect(test.Calls.UpdateSourceAsync).to.equal(nil)
+			expect(test.ForbiddenCalls).to.equal(0)
+			map:stop()
+		end
+	end)
+
+	it("does not reread a protected script after a yielding final visible read", function()
+		local test = fixture(false, true)
+		local instance = test.Script("initial", false)
+		instance.DelayNotification = true
+		local policy, move = protect(test, instance)
+		local map, reports = test.Map(instance, policy)
+		local request = map:setSource(instance, "issued")
+		test.Start()
+		test.Step(instance, "attempt")
+		local paused
+		test.AfterAccess = function()
+			test.AfterAccess = nil
+			paused = coroutine.running()
+			coroutine.yield()
+		end
+		test.Step(instance, "commit")
+		expect(paused ~= nil).to.equal(true)
+		move()
+		local success, problem = coroutine.resume(paused)
+		assert(success, problem)
+		expect(request.Status).to.equal("committed")
+		expect(request.CommittedRevision).to.equal(nil)
+		expect(#reports).to.equal(0)
+		expect(test.ForbiddenCalls).to.equal(0)
+		map:stop()
+	end)
 
 	it("observes a commit once when its notification is delivered after return", function()
 		for _, serviceBoundary in { false, true } do

@@ -116,7 +116,7 @@ pub(super) fn syncback_model_name(
         &meta_path,
         snapshot.name_override(),
         snapshot.old_metadata(),
-        &attributes,
+        attributes.as_ref(),
     )?;
     let meta_path = crate::syncback::reused_model_metadata_path(snapshot, &meta_path)?;
     match updated {
@@ -198,9 +198,13 @@ mod test {
                             )
                             .unwrap();
                             let session = ServeSession::new(vfs, &project_path).unwrap();
-                            let mut root =
-                                InstanceBuilder::new("Folder").with_name("Root").with_child(
-                                    InstanceBuilder::new("Folder").with_name("Replacement"),
+                            let mut root = InstanceBuilder::new("Folder")
+                                .with_name("Root")
+                                .with_property("Attributes", Attributes::new())
+                                .with_child(
+                                    InstanceBuilder::new("Folder")
+                                        .with_name("Replacement")
+                                        .with_property("Attributes", Attributes::new()),
                                 );
                             if attribute_id {
                                 let mut attrs = Attributes::new();

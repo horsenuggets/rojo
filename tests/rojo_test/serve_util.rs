@@ -441,22 +441,25 @@ fn loopback_client_ignores_proxy_environment() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
 }
 
-/// Takes a SerializeResponse and creates an XML model out of the response.
-///
-/// Since the provided structure intentionally includes unredacted referents,
-/// some post-processing is done to ensure they don't show up in the model.
-pub fn serialize_to_xml_model(response: &SerializeResponse, redactions: &RedactionMap) -> String {
-    let mut dom = rbx_binary::from_reader(response.model_contents.as_slice()).unwrap();
-    // This makes me realize that maybe we need a `descendants_mut` iter.
-    let ref_list: Vec<Ref> = dom.descendants().map(|inst| inst.referent()).collect();
-    for referent in ref_list {
-        let inst = dom.get_by_ref_mut(referent).unwrap();
-        if let Some(id) = redactions.get_id_for_value(&inst.name) {
-            inst.name = format!("id-{id}");
-        }
-    }
-
-    let mut data = Vec::new();
-    rbx_xml::to_writer_default(&mut data, &dom, dom.root().children()).unwrap();
-    String::from_utf8(data).expect("rbx_xml should never produce invalid utf-8")
+/// Decode each ID-keyed native buffer for snapshots, redacting only transport IDs.
+pub fn serialize_to_xml_models(response: &SerializeResponse, redactions: &RedactionMap) -> String {
+    let models: std::collections::BTreeMap<_, _> = response
+        .instances
+        .iter()
+        .map(|(id, instance)| {
+            let id = redactions
+                .get_id_for_value(id.to_string())
+                .expect("Serialized response IDs must have been observed by the read response.");
+            let dom = rbx_binary::from_reader(instance.model_contents.as_slice()).unwrap();
+            let mut data = Vec::new();
+            rbx_xml::to_writer_default(&mut data, &dom, dom.root().children()).unwrap();
+            let xml = String::from_utf8(data).expect("rbx_xml should never produce invalid utf-8");
+            (format!("id-{id}"), xml)
+        })
+        .collect();
+    models
+        .into_iter()
+        .map(|(id, xml)| format!("{id}\n{xml}\n"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }

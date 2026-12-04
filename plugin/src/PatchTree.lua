@@ -15,6 +15,8 @@ local Timer = require(Plugin.Timer)
 local Types = require(Plugin.Types)
 local decodeValue = require(Plugin.Reconciler.decodeValue)
 local getProperty = require(Plugin.Reconciler.getProperty)
+local MAX_VALUE_DEPTH = 64
+local MAX_VALUE_ITEMS = 10000
 
 local function yieldIfNeeded(clock)
 	if os.clock() - clock > 1 / 20 then
@@ -171,64 +173,239 @@ end
 
 -- Given a list of ancestor ids in descending order, builds the nodes for them
 -- using the patch and instanceMap info
-function Tree:buildAncestryNodes(previousId: string?, ancestryIds: { string }, patch, instanceMap, isCurrent)
+function Tree:buildAncestryNodes(previousId: string?, ancestryIds: { string }, patch, instanceMap, check)
 	local clock = os.clock()
 	-- Build nodes for ancestry by going up the tree
 	previousId = previousId or "ROOT"
 
 	for _, ancestorId in ancestryIds do
 		clock = yieldIfNeeded(clock)
-		if isCurrent and not isCurrent() then
-			return
-		end
+		check()
 
 		local value = instanceMap.fromIds[ancestorId] or patch.added[ancestorId]
+		local instance = if typeof(value) == "Instance" then value else nil
+		check(instance)
 		if not value then
 			Log.warn("Failed to find ancestor object for " .. ancestorId)
 			continue
 		end
+		local className = value.ClassName
+		check(instance)
+		local name = value.Name
 		self:addNode(previousId, {
 			id = ancestorId,
-			className = value.ClassName,
-			name = value.Name,
-			instance = if typeof(value) == "Instance" then value else nil,
+			className = className,
+			name = name,
+			instance = instance,
 		})
 		previousId = ancestorId
 	end
 end
 
 local PatchTree = {}
+local CANCELLED = {}
 
--- Builds a new tree from a patch and instanceMap
--- uses changeListHeaders in node.changeList
-function PatchTree.build(patch, instanceMap, changeListHeaders, isCurrent)
-	if isCurrent and not isCurrent() then
-		return nil
-	end
-	Timer.start("PatchTree.build", "wall")
-	local clock = os.clock()
-
-	-- Every checkpoint below is inside one patch section and the enclosing build.
-	-- Retiring either scope must not leave a timer behind on the suspended coroutine.
-	local function cancelled()
+-- Guards may throw after a cooperative yield. Unwind only this render's timer scopes,
+-- leaving callers' scopes intact, and never turn a refused render into a partial tree.
+local function render(isCurrent, checkAccess, callback)
+	local depth = 0
+	local observed = {}
+	local function check(value)
 		if isCurrent and not isCurrent() then
-			Timer.stop()
-			Timer.stop()
-			return true
+			error(CANCELLED, 0)
 		end
-		return false
+		if checkAccess then
+			checkAccess(if typeof(value) == "Instance" then value else nil)
+			if typeof(value) == "Instance" then
+				observed[value] = true
+			elseif type(value) == "table" then
+				-- Property values can contain references, not just scalar Instances.
+				local seen, count, clock = {}, 0, os.clock()
+				local function visit(item, valueDepth)
+					clock = yieldIfNeeded(clock)
+					check()
+					count += 1
+					assert(
+						count <= MAX_VALUE_ITEMS and valueDepth <= MAX_VALUE_DEPTH,
+						"Patch value exceeds display limits."
+					)
+					if typeof(item) == "Instance" then
+						check(item)
+					elseif type(item) == "table" and not seen[item] then
+						seen[item] = true
+						-- Raw iteration never invokes a supplied __iter or __index.
+						for key, child in next, item do
+							visit(key, valueDepth + 1)
+							visit(child, valueDepth + 1)
+						end
+					end
+				end
+				visit(value, 0)
+			end
+		end
+	end
+	local function fence()
+		check()
+		for instance in observed do
+			check(instance)
+		end
+	end
+	local function start(label)
+		Timer.start(label, "wall")
+		depth += 1
+	end
+	local function stop()
+		Timer.stop()
+		depth -= 1
+	end
+	local success, result = pcall(callback, check, fence, start, stop)
+	while depth > 0 do
+		stop()
+	end
+	if not success then
+		if result == CANCELLED then
+			return nil
+		end
+		error(result, 0)
+	end
+	return result
+end
+
+-- Builds a new tree from a patch and instanceMap. The optional access guard is tied
+-- to the original preview, independently of the App's ownership predicate.
+local function build(patch, instanceMap, changeListHeaders, check, fence, start, stop, snapshotValues)
+	check()
+	start("PatchTree.build")
+	local clock = os.clock()
+	local function read(instance, property)
+		check(instance)
+		local value = instance[property]
+		check(value)
+		return value
+	end
+	local function snapshot(value)
+		if not snapshotValues then
+			return value
+		end
+		local seen, count = {}, 0
+		local function textValue(text)
+			-- DisplayValue already supports table text representations. This immutable
+			-- wrapper captures only text, never the referent or a caller's metamethod.
+			return table.freeze(setmetatable(
+				{},
+				table.freeze({
+					__tostring = function()
+						return text
+					end,
+				})
+			))
+		end
+		local function copy(item, depth)
+			clock = yieldIfNeeded(clock)
+			check()
+			count += 1
+			assert(count <= MAX_VALUE_ITEMS and depth <= MAX_VALUE_DEPTH, "Patch value exceeds display limits.")
+			local kind = typeof(item)
+			if kind == "Instance" then
+				check(item)
+				local name = item.Name
+				check(item)
+				return textValue((string.gsub(name, "%s", " ")))
+			elseif type(item) == "table" then
+				if seen[item] then
+					return seen[item]
+				end
+				local result = {}
+				seen[item] = result
+				for key, child in next, item do
+					result[copy(key, depth + 1)] = copy(child, depth + 1)
+				end
+				return table.freeze(result)
+			elseif kind == "userdata" or kind == "function" or kind == "thread" then
+				return textValue("[Unsupported value]")
+			end
+			-- Roblox value datatypes are immutable. Retain Color3 in particular so
+			-- the existing color blot and other scalar visualizations still work.
+			return item
+		end
+		return copy(value, 0)
+	end
+	local pending = {}
+	local renderMap = {
+		fromIds = setmetatable({}, { __index = instanceMap.fromIds }),
+		fromInstances = setmetatable({}, { __index = instanceMap.fromInstances }),
+	}
+	local function stage(id, instance)
+		check(instance)
+		renderMap.fromIds[id], renderMap.fromInstances[instance] = instance, id
+		pending[id] = instance
 	end
 
 	local tree = Tree.new()
 
 	local knownAncestors = {}
+	local updatesById
 
-	Timer.start("patch.updated", "wall")
+	-- Resolve the same virtual/live ancestry used for additions. Structural detail
+	-- cells keep strings, not live references for the UI to inspect after this guard.
+	local function ancestry(parentId, parentObject, destination, stopAtKnown)
+		if destination and updatesById == nil then
+			updatesById = {}
+			for _, change in patch.updated do
+				clock = yieldIfNeeded(clock)
+				check()
+				updatesById[change.id] = change
+			end
+		end
+		local ids, names, seen = {}, {}, {}
+		local previousId
+		while parentId or parentObject do
+			clock = yieldIfNeeded(clock)
+			check()
+			parentObject = parentObject or instanceMap.fromIds[parentId]
+			check(parentObject)
+			local key = parentId or parentObject
+			assert(not seen[key], "Patch ancestry is cyclic.")
+			seen[key] = true
+			if stopAtKnown and knownAncestors[parentId] then
+				previousId = parentId
+				break
+			end
+			if parentId then
+				table.insert(ids, 1, parentId)
+			end
+			local parentData = patch.added[parentId]
+			local update = if destination then updatesById[parentId] else nil
+			if parentData then
+				if not stopAtKnown then
+					table.insert(names, 1, parentData.Name)
+				end
+				parentId, parentObject = parentData.Parent, nil
+			elseif parentObject then
+				if not stopAtKnown and parentObject ~= game then
+					table.insert(
+						names,
+						1,
+						if update and update.changedName then update.changedName else read(parentObject, "Name")
+					)
+				end
+				if update and update.changedParent then
+					parentId, parentObject = update.changedParent, nil
+				else
+					parentObject = read(parentObject, "Parent")
+					parentId = renderMap.fromInstances[parentObject]
+				end
+			else
+				error("Patch destination ancestry is unavailable.", 0)
+			end
+		end
+		return ids, previousId, if #names > 0 then table.concat(names, ".") else "[Unparented]"
+	end
+
+	start("patch.updated")
 	for _, change in patch.updated do
 		clock = yieldIfNeeded(clock)
-		if cancelled() then
-			return nil
-		end
+		check()
 
 		local instance = instanceMap.fromIds[change.id]
 		if not instance then
@@ -237,8 +414,8 @@ function PatchTree.build(patch, instanceMap, changeListHeaders, isCurrent)
 
 		-- Gather ancestors from existing DOM
 		local ancestryIds = {}
-		local parentObject = instance.Parent
-		local parentId = instanceMap.fromInstances[parentObject]
+		local parentObject = read(instance, "Parent")
+		local parentId = renderMap.fromInstances[parentObject]
 		local previousId = nil
 		while parentObject do
 			if knownAncestors[parentId] then
@@ -249,35 +426,51 @@ function PatchTree.build(patch, instanceMap, changeListHeaders, isCurrent)
 
 			table.insert(ancestryIds, 1, parentId)
 			knownAncestors[parentId] = true
-			parentObject = parentObject.Parent
-			parentId = instanceMap.fromInstances[parentObject]
+			parentObject = read(parentObject, "Parent")
+			parentId = renderMap.fromInstances[parentObject]
 		end
 
-		tree:buildAncestryNodes(previousId, ancestryIds, patch, instanceMap, isCurrent)
-		if cancelled() then
-			return nil
-		end
+		tree:buildAncestryNodes(previousId, ancestryIds, patch, renderMap, check)
+		check()
 
 		-- Gather detail text
 		local changeList, changeInfo = nil, nil
-		if next(change.changedProperties) or change.changedName then
+		if next(change.changedProperties) or change.changedName or change.changedParent or change.changedClassName then
 			changeList = {}
 
 			local changeIndex = 0
 			local function addProp(prop: string, current: any?, incoming: any?, metadata: any?)
 				changeIndex += 1
-				changeList[changeIndex] = { prop, current, incoming, metadata }
+				changeList[changeIndex] = { prop, snapshot(current), snapshot(incoming), metadata }
 			end
 
 			-- Gather the changes
 
+			if change.changedParent then
+				local _, _, currentPath = ancestry(nil, read(instance, "Parent"), false, false)
+				local _, _, destinationPath = ancestry(change.changedParent, nil, true, false)
+				addProp("Parent", currentPath, destinationPath)
+			end
+			if change.changedClassName then
+				addProp("ClassName", read(instance, "ClassName"), change.changedClassName)
+				addProp("Identity", "Existing instance", "Destructive replacement (new instance)")
+			end
 			if change.changedName then
-				addProp("Name", instance.Name, change.changedName)
+				addProp("Name", read(instance, "Name"), change.changedName)
 			end
 
 			for prop, incoming in change.changedProperties do
-				local incomingSuccess, incomingValue = decodeValue(incoming, instanceMap)
+				check()
+				local incomingSuccess, incomingValue = decodeValue(incoming, renderMap)
+				if incomingSuccess then
+					check(incomingValue)
+				end
+				check(instance)
 				local currentSuccess, currentValue = getProperty(instance, prop)
+				check(instance)
+				if currentSuccess then
+					check(currentValue)
+				end
 
 				addProp(
 					prop,
@@ -298,24 +491,22 @@ function PatchTree.build(patch, instanceMap, changeListHeaders, isCurrent)
 		end
 
 		-- Add this node to tree
-		tree:addNode(instanceMap.fromInstances[instance.Parent], {
+		tree:addNode(renderMap.fromInstances[read(instance, "Parent")], {
 			id = change.id,
 			patchType = "Edit",
-			className = instance.ClassName,
-			name = instance.Name,
+			className = read(instance, "ClassName"),
+			name = read(instance, "Name"),
 			instance = instance,
 			changeInfo = changeInfo,
 			changeList = changeList,
 		})
 	end
-	Timer.stop()
+	stop()
 
-	Timer.start("patch.removed", "wall")
+	start("patch.removed")
 	for _, idOrInstance in patch.removed do
 		clock = yieldIfNeeded(clock)
-		if cancelled() then
-			return nil
-		end
+		check()
 
 		local instance = if Types.RbxId(idOrInstance) then instanceMap.fromIds[idOrInstance] else idOrInstance
 		if not instance then
@@ -327,8 +518,8 @@ function PatchTree.build(patch, instanceMap, changeListHeaders, isCurrent)
 		-- Gather ancestors from existing DOM
 		-- (note that they may have no ID if they're being removed as unknown)
 		local ancestryIds = {}
-		local parentObject = instance.Parent
-		local parentId = instanceMap.fromInstances[parentObject] or HttpService:GenerateGUID(false)
+		local parentObject = read(instance, "Parent")
+		local parentId = renderMap.fromInstances[parentObject] or HttpService:GenerateGUID(false)
 		local previousId = nil
 		while parentObject do
 			if knownAncestors[parentId] then
@@ -337,78 +528,43 @@ function PatchTree.build(patch, instanceMap, changeListHeaders, isCurrent)
 				break
 			end
 
-			if cancelled() then
-				return nil
-			end
-			instanceMap:insert(parentId, parentObject) -- This ensures we can find the parent later
+			stage(parentId, parentObject)
 			table.insert(ancestryIds, 1, parentId)
 			knownAncestors[parentId] = true
-			parentObject = parentObject.Parent
-			parentId = instanceMap.fromInstances[parentObject] or HttpService:GenerateGUID(false)
+			parentObject = read(parentObject, "Parent")
+			parentId = renderMap.fromInstances[parentObject] or HttpService:GenerateGUID(false)
 		end
 
-		tree:buildAncestryNodes(previousId, ancestryIds, patch, instanceMap, isCurrent)
-		if cancelled() then
-			return nil
-		end
+		tree:buildAncestryNodes(previousId, ancestryIds, patch, renderMap, check)
+		check()
 
 		-- Add this node to tree
-		local nodeId = instanceMap.fromInstances[instance] or HttpService:GenerateGUID(false)
-		if cancelled() then
-			return nil
-		end
-		instanceMap:insert(nodeId, instance)
-		tree:addNode(instanceMap.fromInstances[instance.Parent], {
+		check(instance)
+		local nodeId = renderMap.fromInstances[instance] or HttpService:GenerateGUID(false)
+		stage(nodeId, instance)
+		tree:addNode(renderMap.fromInstances[read(instance, "Parent")], {
 			id = nodeId,
 			patchType = "Remove",
-			className = instance.ClassName,
-			name = instance.Name,
+			className = read(instance, "ClassName"),
+			name = read(instance, "Name"),
 			instance = instance,
 		})
 	end
-	Timer.stop()
+	stop()
 
-	Timer.start("patch.added", "wall")
+	start("patch.added")
 	for id, change in patch.added do
 		clock = yieldIfNeeded(clock)
-		if cancelled() then
-			return nil
-		end
+		check()
 
 		-- Gather ancestors from existing DOM or future additions
-		local ancestryIds = {}
-		local parentId = change.Parent
-		local parentData = patch.added[parentId]
-		local parentObject = instanceMap.fromIds[parentId]
-		local previousId = nil
-		while parentId do
-			if knownAncestors[parentId] then
-				-- We've already added this ancestor
-				previousId = parentId
-				break
-			end
-
-			table.insert(ancestryIds, 1, parentId)
-			knownAncestors[parentId] = true
-			parentId = nil
-
-			if parentData then
-				-- object is parented to an instance that does not exist yet
-				parentId = parentData.Parent
-				parentData = patch.added[parentId]
-				parentObject = instanceMap.fromIds[parentId]
-			elseif parentObject then
-				-- object is parented to an instance that exists
-				parentObject = parentObject.Parent
-				parentId = instanceMap.fromInstances[parentObject]
-				parentData = patch.added[parentId]
-			end
+		local ancestryIds, previousId = ancestry(change.Parent, nil, false, true)
+		for _, ancestorId in ancestryIds do
+			knownAncestors[ancestorId] = true
 		end
 
-		tree:buildAncestryNodes(previousId, ancestryIds, patch, instanceMap, isCurrent)
-		if cancelled() then
-			return nil
-		end
+		tree:buildAncestryNodes(previousId, ancestryIds, patch, renderMap, check)
+		check()
 
 		-- Gather detail text
 		local changeList, changeInfo = nil, nil
@@ -418,11 +574,15 @@ function PatchTree.build(patch, instanceMap, changeListHeaders, isCurrent)
 			local changeIndex = 0
 			local function addProp(prop: string, incoming: any)
 				changeIndex += 1
-				changeList[changeIndex] = { prop, "N/A", incoming }
+				changeList[changeIndex] = { prop, "N/A", snapshot(incoming) }
 			end
 
 			for prop, incoming in change.Properties do
-				local success, incomingValue = decodeValue(incoming, instanceMap)
+				check()
+				local success, incomingValue = decodeValue(incoming, renderMap)
+				if success then
+					check(incomingValue)
+				end
 				addProp(prop, if success then incomingValue else select(2, next(incoming)))
 			end
 
@@ -438,6 +598,8 @@ function PatchTree.build(patch, instanceMap, changeListHeaders, isCurrent)
 		end
 
 		-- Add this node to tree
+		local instance = instanceMap.fromIds[id]
+		check(instance)
 		tree:addNode(change.Parent, {
 			id = change.Id,
 			patchType = "Add",
@@ -445,30 +607,54 @@ function PatchTree.build(patch, instanceMap, changeListHeaders, isCurrent)
 			name = change.Name,
 			changeInfo = changeInfo,
 			changeList = changeList,
-			instance = instanceMap.fromIds[id],
+			instance = instance,
 		})
 	end
-	Timer.stop()
+	stop()
 
-	Timer.stop()
+	-- Nothing discovered by a partial render enters the real map. Validate every
+	-- identity used earlier as well, since another branch may have yielded afterward.
+	fence()
+	for id, instance in pending do
+		check(instance)
+		check(instanceMap.fromIds[id])
+	end
+	for id, instance in pending do
+		check(instance)
+		check(instanceMap.fromIds[id])
+		instanceMap:insert(id, instance)
+	end
+	stop()
 	return tree
+end
+
+function PatchTree.build(patch, instanceMap, changeListHeaders, isCurrent, checkAccess)
+	return render(isCurrent, checkAccess, function(check, fence, start, stop)
+		return build(patch, instanceMap, changeListHeaders, check, fence, start, stop, checkAccess ~= nil)
+	end)
 end
 
 -- Updates the metadata of a tree with the unapplied patch and currently existing instances
 -- Builds a new tree from the data if one isn't provided
 -- Always returns a new tree for immutability purposes in Roact
-function PatchTree.updateMetadata(tree, patch, instanceMap, unappliedPatch)
-	Timer.start("PatchTree.updateMetadata")
+local function updateMetadata(tree, patch, instanceMap, unappliedPatch, check, fence, start, stop, snapshotValues)
+	check()
+	start("PatchTree.updateMetadata")
 	if tree then
 		-- A shallow copy is enough for our purposes here since we really only need a new top-level object
 		-- for immutable comparison checks in Roact
 		tree = table.clone(tree)
 	else
-		tree = PatchTree.build(patch, instanceMap)
+		tree = build(patch, instanceMap, nil, check, fence, start, stop, snapshotValues)
 	end
+	-- Cached values may have become private since the precommit render too.
+	tree:forEach(function(node)
+		check(node.instance)
+		check(node.changeList)
+	end)
 
 	-- Update isWarning metadata
-	Timer.start("isWarning")
+	start("isWarning")
 	for _, failedChange in unappliedPatch.updated do
 		local node = tree:getNode(failedChange.id)
 		if not node then
@@ -486,7 +672,9 @@ function PatchTree.updateMetadata(tree, patch, instanceMap, unappliedPatch)
 		for _, change in node.changeList do
 			local property = change[1]
 			local propertyFailedToApply = if property == "Name"
-				then failedChange.changedName ~= nil -- Name is not in changedProperties, so it needs a special case
+				then failedChange.changedName ~= nil
+				elseif property == "Parent" then failedChange.changedParent ~= nil
+				elseif property == "ClassName" or property == "Identity" then failedChange.changedClassName ~= nil
 				else failedChange.changedProperties[property] ~= nil
 
 			if not propertyFailedToApply then
@@ -536,6 +724,7 @@ function PatchTree.updateMetadata(tree, patch, instanceMap, unappliedPatch)
 		}
 	end
 	for _, failedRemovalIdOrInstance in unappliedPatch.removed do
+		check(failedRemovalIdOrInstance)
 		local failedRemovalId = if Types.RbxId(failedRemovalIdOrInstance)
 			then failedRemovalIdOrInstance
 			else instanceMap.fromInstances[failedRemovalIdOrInstance]
@@ -551,29 +740,41 @@ function PatchTree.updateMetadata(tree, patch, instanceMap, unappliedPatch)
 		node.isWarning = true
 		Log.trace("Marked node as warning: {} {}", node.id, node.name)
 	end
-	Timer.stop()
+	stop()
 
 	-- Update if instances exist
-	Timer.start("instanceAncestry")
+	start("instanceAncestry")
 	tree:forEach(function(node)
+		check(node.instance)
 		if node.instance then
-			if node.instance.Parent == nil and node.instance ~= game then
+			local parent = node.instance.Parent
+			check(parent)
+			if parent == nil and node.instance ~= game then
 				-- This instance has been removed
 				Log.trace("Removed instance from node: {} {}", node.id, node.name)
 				node.instance = nil
 			end
 		else
 			-- This instance may have been added
-			node.instance = instanceMap.fromIds[node.id]
+			local instance = instanceMap.fromIds[node.id]
+			check(instance)
+			node.instance = instance
 			if node.instance then
 				Log.trace("Added instance to node: {} {}", node.id, node.name)
 			end
 		end
 	end)
-	Timer.stop()
+	stop()
 
-	Timer.stop()
+	fence()
+	stop()
 	return tree
+end
+
+function PatchTree.updateMetadata(tree, patch, instanceMap, unappliedPatch, isCurrent, checkAccess)
+	return render(isCurrent, checkAccess, function(check, fence, start, stop)
+		return updateMetadata(tree, patch, instanceMap, unappliedPatch, check, fence, start, stop, checkAccess ~= nil)
+	end)
 end
 
 return PatchTree

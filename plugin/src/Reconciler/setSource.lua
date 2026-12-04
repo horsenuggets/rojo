@@ -15,6 +15,12 @@
 	through Scheduled and Completed even when its Generation belongs to an older lease.
 	Observation revisions stay continuous while an invocation drains across leases.
 
+	Observe and each assignment accept an optional boolean access callback. Its owning
+	policy is retained across cancellation/adoption and checked before and after editor
+	reads, before proposals, and before adapter invocations/retries. Losing access prevents
+	new operations, not an engine call already issued. Such a call still reports its actual
+	outcome, without inspecting protected text at completion.
+
 	CommitUncertain means a non-nil proposal still lacks a successful engine return. It
 	clears on rejection or successful return, but stays true on a failed proposed call.
 	ConsumerErrors records protected callback failures, also reported asynchronously as
@@ -29,6 +35,10 @@ local function createSourceSetter(boundary)
 	assert(type(boundary.GetEditorSource) == "function", "GetEditorSource must be a function.")
 	assert(type(boundary.Spawn) == "function", "Spawn must be a function.")
 	assert(type(boundary.UpdateSourceAsync) == "function", "UpdateSourceAsync must be a function.")
+
+	local function allows(accessGuard)
+		return accessGuard == nil or accessGuard()
+	end
 
 	local states = {}
 	local generation = 0
@@ -109,11 +119,30 @@ local function createSourceSetter(boundary)
 		complete(if request ~= active then request else nil, "locally-cancelled")
 	end
 
+	local function canAccess(state, request)
+		-- A draining operation retains its original owner's policy even after Cancel or
+		-- adoption. A new observer's policy can further restrict it, never release it.
+		local allowed = allows(if request then request.AccessGuard else nil) and allows(state.AccessGuard)
+		if not allowed and request then
+			request.CancellationRequested = true
+			request.Reason = request.Reason or "protected-source"
+		end
+		return allowed
+	end
+
+	local function canObserve(state)
+		return canAccess(state, state.Active) and (state.Request == state.Active or canAccess(state, state.Request))
+	end
+
 	local function observe(instance, state, owesDelivery)
-		if states[instance] ~= state then
+		if states[instance] ~= state or not canObserve(state) then
 			return
 		end
+		local lease = state.Generation
 		local readSuccess, value = pcall(boundary.GetEditorSource, instance)
+		if states[instance] ~= state or state.Generation ~= lease or not canObserve(state) then
+			return
+		end
 		local owed = state.OwedDelivery
 		if
 			not owesDelivery
@@ -167,7 +196,7 @@ local function createSourceSetter(boundary)
 		end
 	end
 
-	local function getState(instance)
+	local function getState(instance, accessGuard)
 		local state = states[instance]
 		if state then
 			if state.Generation == nil then
@@ -177,10 +206,12 @@ local function createSourceSetter(boundary)
 			return state
 		end
 		generation += 1
-		state = { Generation = generation, Revision = 0, Observers = {} }
+		state = { AccessGuard = accessGuard, Generation = generation, Revision = 0, Observers = {} }
 		states[instance] = state
 		state.Changes = boundary.ConnectChanged(instance, function()
 			observe(instance, state)
+		end, function()
+			return canObserve(state)
 		end)
 		state.Connection = instance.Destroying:Connect(function()
 			if states[instance] == state then
@@ -190,7 +221,8 @@ local function createSourceSetter(boundary)
 		return state
 	end
 
-	function setter.Observe(instance, changed, completed, scheduled)
+	function setter.Observe(instance, changed, completed, scheduled, accessGuard)
+		assert(accessGuard == nil or type(accessGuard) == "function", "Source access guard must be a function.")
 		assert(type(changed) == "function", "Source observer must be a function.")
 		assert(completed == nil or type(completed) == "function", "Completion must be a function.")
 		assert(scheduled == nil or type(scheduled) == "function", "Scheduling observer must be a function.")
@@ -207,7 +239,8 @@ local function createSourceSetter(boundary)
 				return { Generation = previousGeneration, Disconnect = function() end }
 			end
 		end
-		local state = getState(instance)
+		local state = getState(instance, accessGuard)
+		state.AccessGuard = accessGuard
 		local connection = { Generation = state.Generation }
 		local observer = { Changed = changed, Completed = completed, Scheduled = scheduled }
 		state.Observers[connection] = observer
@@ -244,29 +277,37 @@ local function createSourceSetter(boundary)
 			local request = state.Request
 			state.Active = request
 			local appliedFrom, appliedRevision
+			local function accessGuard()
+				return canAccess(state, request)
+			end
+			local function canPropose()
+				return states[instance] == state
+					and state.Request == request
+					and state.Generation == request.Generation
+					and not request.CancellationRequested
+					and accessGuard()
+			end
 			local success, err = pcall(function()
+				if not canPropose() then
+					return
+				end
 				boundary.UpdateSourceAsync(instance, function()
 					-- A rejected proposal (including matching user text) is not a commit.
 					appliedFrom, appliedRevision = nil, nil
 					request.ProposedRevision, request.ObservedRevision = nil, nil
 					request.CommitUncertain = false
-					if
-						states[instance] ~= state
-						or state.Request ~= request
-						or state.Generation ~= request.Generation
-						or request.CancellationRequested
-					then
+					if not canPropose() then
 						return nil
 					end
 					local actual = boundary.GetEditorSource(instance)
-					if actual ~= request.Expected or state.Revision ~= request.ExpectedRevision then
+					if not canPropose() or actual ~= request.Expected or state.Revision ~= request.ExpectedRevision then
 						return nil
 					end
 					appliedFrom, appliedRevision = actual, state.Revision
 					request.ProposedRevision = state.Revision
 					request.CommitUncertain = true
 					return request.Value
-				end)
+				end, accessGuard)
 			end)
 
 			request.CommitUncertain = not success and request.ProposedRevision ~= nil
@@ -276,9 +317,10 @@ local function createSourceSetter(boundary)
 				and appliedFrom ~= request.Value
 				and request.ObservedRevision == nil
 				and state.Revision == appliedRevision
+				and accessGuard()
 			then
 				local readSuccess, visible = pcall(boundary.GetEditorSource, instance)
-				if readSuccess and visible == request.Value then
+				if accessGuard() and readSuccess and visible == request.Value then
 					-- Deferred signals can deliver after the call returns. Observe the visible
 					-- commit while this operation is still active, then owe one delivery.
 					observe(instance, state, true)
@@ -301,11 +343,14 @@ local function createSourceSetter(boundary)
 				end
 				local nextRequest = state.Request
 				local readSuccess, visible
-				if nextRequest then
+				if nextRequest and accessGuard() and canAccess(state, nextRequest) then
 					readSuccess, visible = pcall(boundary.GetEditorSource, instance)
 				end
 				if
 					nextRequest
+					and state.Request == nextRequest
+					and accessGuard()
+					and canAccess(state, nextRequest)
 					and nextRequest.Expected == appliedFrom
 					and nextRequest.ExpectedRevision == appliedRevision
 					and state.Revision == (if request.NoChange then appliedRevision else request.CommittedRevision)
@@ -371,12 +416,29 @@ local function createSourceSetter(boundary)
 		end
 	end
 
-	local function set(instance, value, completed, serverOperation)
+	local function set(instance, value, completed, serverOperation, accessGuard)
 		assert(type(value) == "string", "Source must be a string.")
 		assert(completed == nil or type(completed) == "function", "Completion must be a function.")
+		assert(accessGuard == nil or type(accessGuard) == "function", "Source access guard must be a function.")
+		local previousState = states[instance]
+		local ownerGuard = if previousState then previousState.AccessGuard else nil
+		local lease = if previousState then previousState.Generation else nil
+		local function operationGuard()
+			return allows(ownerGuard) and allows(accessGuard)
+		end
+		local function initialAccess()
+			return operationGuard() and (previousState == nil or canObserve(previousState))
+		end
+		assert(initialAccess(), "Source access reached a protected Studio-only subtree.")
 		local expected = boundary.GetEditorSource(instance)
-		local state = getState(instance)
+		assert(initialAccess(), "Source access reached a protected Studio-only subtree.")
+		assert(
+			states[instance] == previousState and (previousState == nil or previousState.Generation == lease),
+			"Source observation belongs to another session."
+		)
+		local state = getState(instance, operationGuard)
 		local request = {
+			AccessGuard = operationGuard,
 			Callback = completed,
 			CommitUncertain = false,
 			Observers = table.clone(state.Observers),
@@ -401,7 +463,7 @@ local function createSourceSetter(boundary)
 		if states[instance] ~= state or request.Status ~= "pending" then
 			return request
 		end
-		if previous == nil and not state.Running and expected == value then
+		if previous == nil and not state.Running and expected == value and canAccess(state, request) then
 			state.Request = nil
 			request.NoChange = true
 			complete(request, "committed")
@@ -429,7 +491,7 @@ local function fromService(service, spawn)
 	local count = 0
 	local documents
 	return createSourceSetter({
-		ConnectChanged = function(instance, changed)
+		ConnectChanged = function(instance, changed, accessGuard)
 			observers[instance] = changed
 			count += 1
 			if documents == nil then
@@ -441,7 +503,11 @@ local function fromService(service, spawn)
 				end)
 			end
 			local source = instance:GetPropertyChangedSignal("Source"):Connect(function()
-				if service:FindScriptDocument(instance) == nil then
+				if not accessGuard() then
+					return
+				end
+				local document = service:FindScriptDocument(instance)
+				if accessGuard() and document == nil then
 					changed()
 				end
 			end)
@@ -463,16 +529,34 @@ local function fromService(service, spawn)
 			return service:GetEditorSource(instance)
 		end,
 		Spawn = spawn,
-		UpdateSourceAsync = function(instance, callback)
+		UpdateSourceAsync = function(instance, callback, accessGuard)
+			local function rejectIfProtected()
+				if accessGuard() then
+					return false
+				end
+				-- No invocation is outstanding here. Reject the unissued or negatively
+				-- acknowledged proposal without reading text or claiming an engine commit.
+				callback()
+				return true
+			end
 			local rejectedDocument, rejectedText, rejection
 			while true do
+				if rejectIfProtected() then
+					return
+				end
 				local document = service:FindScriptDocument(instance)
+				if rejectIfProtected() then
+					return
+				end
 				if document == nil then
 					return service:UpdateSourceAsync(instance, callback)
 				end
 				local current = document:GetText()
+				if rejectIfProtected() then
+					return
+				end
 				local proposed = callback(current)
-				if proposed == nil then
+				if proposed == nil or rejectIfProtected() then
 					return
 				end
 				-- A retry always passes through the revision guard first. An unchanged
@@ -481,6 +565,9 @@ local function fromService(service, spawn)
 					error(rejection, 0)
 				end
 				local edit = sourceEdit(current, proposed)
+				if rejectIfProtected() then
+					return
+				end
 				if edit == nil then
 					return
 				end

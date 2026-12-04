@@ -6,6 +6,97 @@ return function()
 	local PatchSet = require(script.Parent.Parent.PatchSet)
 
 	local diff = require(script.Parent.diff)
+	local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
+	local RbxDom = require(Packages.RbxDom)
+	local originalDebug, originalDescriptor
+
+	beforeEach(function()
+		originalDebug = Log.debug
+		originalDescriptor = RbxDom.findCanonicalPropertyDescriptor
+	end)
+
+	afterEach(function()
+		Log.debug = originalDebug
+		RbxDom.findCanonicalPropertyDescriptor = originalDescriptor
+	end)
+
+	for _, protected in { false, true } do
+		for _, nested in { false, true } do
+			it(`should keep reference logs safe with protection {protected} and nesting {nested}`, function()
+				local root = Instance.new("Folder")
+				local private = Instance.new("Folder")
+				private.Parent = root
+				local referent = Instance.new("Folder")
+				referent.Name = "Private referent"
+				referent.Parent = private
+				local holder = Instance.new("ObjectValue")
+				holder.Name = "Public holder"
+				holder.Value = referent
+				local map = InstanceMap.new()
+				map:insert("ROOT", holder)
+				if protected then
+					map.forwardSyncPolicy = ForwardSyncPolicy.new({
+						protocolVersion = 18,
+						syncDirection = "fs-to-studio",
+						forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+					}, root)
+					map.forwardSyncPolicy.ExcludedRoots[private] = true
+				end
+				local privateToStrings, tableToStrings, messages = 0, 0, 0
+				local value = if nested
+					then setmetatable({ { [referent] = referent } }, {
+						__tostring = function()
+							tableToStrings += 1
+							return tostring(referent)
+						end,
+					})
+					else referent
+				if nested then
+					RbxDom.findCanonicalPropertyDescriptor = function(className, property)
+						if property ~= "Value" then
+							return originalDescriptor(className, property)
+						end
+						return {
+							read = function()
+								return true, value
+							end,
+						}
+					end
+				end
+				Log.debug = function(message, _, _, old, new)
+					if message ~= "{}.{} changed from '{}' to '{}'" then
+						return
+					end
+					messages += 1
+					if typeof(old) == "Instance" then
+						privateToStrings += 1
+					end
+					-- Force the formatting boundary even when debug output is disabled.
+					expect(type(tostring(old))).to.equal("string")
+					expect(type(tostring(new))).to.equal("string")
+				end
+				local success, ok, patch = pcall(diff, map, {
+					ROOT = {
+						ClassName = "ObjectValue",
+						Name = "Public holder",
+						Properties = {
+							Value = if nested then { String = "Incoming" } else { Ref = string.rep("0", 32) },
+						},
+						Children = {},
+					},
+				}, "ROOT")
+				map:stop()
+				holder:Destroy()
+				root:Destroy()
+				assert(success, ok)
+				expect(ok).to.equal(true)
+				expect(#patch.updated).to.equal(1)
+				expect(messages).to.equal(1)
+				expect(privateToStrings).to.equal(if protected or nested then 0 else 1)
+				expect(tableToStrings).to.equal(if protected or not nested then 0 else 1)
+			end)
+		end
+	end
 
 	local function isEmpty(table)
 		return next(table) == nil, "Table was not empty"

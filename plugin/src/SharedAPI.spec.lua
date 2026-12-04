@@ -64,6 +64,76 @@ return function()
 		end
 	end)
 
+	it("refuses stale confirmation summaries without returning partial data or error identities", function()
+		local root = Instance.new("Folder")
+		root.Name = "Public"
+		local stale, checks = false, 0
+		local privateError = setmetatable({}, {
+			__tostring = function()
+				error("Protected errors must not be inspected.")
+			end,
+		})
+		local confirmData = {
+			serverInfo = { forwardSyncPolicy = { requireInitialConfirmation = true } },
+			instanceMap = {
+				fromIds = setmetatable({}, {
+					__index = function()
+						stale = true
+						return root
+					end,
+				}),
+			},
+			patch = {
+				removed = { root },
+				added = {},
+				updated = { { id = "TARGET", changedProperties = {} } },
+			},
+			checkAccess = function()
+				checks += 1
+				if stale then
+					error(privateError, 0)
+				end
+			end,
+		}
+		local app = { state = { appStatus = "Confirming", confirmData = confirmData } }
+		local summary = SharedAPI.describeConfirmation(app, 1)
+		expect(checks > 1).to.equal(true)
+		expect(summary.success).to.equal(false)
+		expect(type(summary.error)).to.equal("string")
+		expect(summary.removed).to.equal(nil)
+		expect(summary.updated).to.equal(nil)
+		expect(summary.counts).to.equal(nil)
+		expect(summary.complete).to.equal(nil)
+		-- A counts-only request must not bypass the original stale guard either.
+		expect(SharedAPI.describeConfirmation(app, 0).success).to.equal(false)
+		confirmData.checkAccess = nil
+		expect(SharedAPI.describeConfirmation(app, 0).success).to.equal(false)
+		root:Destroy()
+	end)
+
+	it("preserves ordinary confirmation pagination and complete counts", function()
+		local app = {
+			state = {
+				appStatus = "Confirming",
+				confirmData = {
+					serverInfo = {},
+					instanceMap = { fromIds = {} },
+					patch = { removed = { "FIRST", "SECOND" }, added = {}, updated = {} },
+				},
+			},
+		}
+		local first = SharedAPI.describeConfirmation(app, 1)
+		expect(first.success).to.equal(true)
+		expect(first.complete).to.equal(false)
+		expect(first.counts.removed).to.equal(2)
+		local second = SharedAPI.describeConfirmation(app, 1, first.nextOffset)
+		expect(second.removed[1]).to.equal("SECOND")
+		expect(second.hasMore).to.equal(false)
+		expect(second.complete).to.equal(false)
+		expect(SharedAPI.describeConfirmation(app, 2).complete).to.equal(true)
+		expect(SharedAPI.describeConfirmation(app, -1).success).to.equal(false)
+	end)
+
 	-- These use a plain table in place of `shared`, so the live plugin's API is
 	-- never touched.
 	describe("shared names", function()

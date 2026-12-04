@@ -761,8 +761,44 @@ fn syncback_scoped(
             "Only model files are serialized with their whole subtree"
         });
     }
-    // Binary models hold references natively. Other formats need attributes.
-    if !matches!(middleware, Middleware::Rbxm | Middleware::Rbxmx) {
+    // Native decoding omits null transport cells whose markers carry external links.
+    // Restore only known target identities, never an inferred property default.
+    if matches!(middleware, Middleware::Rbxm | Middleware::Rbxmx) {
+        let mut references = Vec::new();
+        for referent in descendants(&new_tree, new_tree.root_ref()) {
+            let instance = new_tree.get_by_ref(referent).unwrap();
+            let Some(Variant::Attributes(attributes)) =
+                instance.properties.get(&ustr("Attributes"))
+            else {
+                continue;
+            };
+            for (name, value) in attributes.iter() {
+                let Some(property) = name.strip_prefix(REF_POINTER_ATTRIBUTE_PREFIX) else {
+                    continue;
+                };
+                if instance.properties.contains_key(&ustr(property)) {
+                    continue;
+                }
+                let target = match value {
+                    Variant::String(value) => Some(value.as_str()),
+                    Variant::BinaryString(value) => std::str::from_utf8(value.as_ref()).ok(),
+                    _ => None,
+                };
+                if let Some(target) = target.and_then(|target| {
+                    old_tree.get_specified_id(&crate::RojoRef::new(target.to_owned()))
+                }) {
+                    references.push((referent, ustr(property), target));
+                }
+            }
+        }
+        for (referent, property, target) in references {
+            new_tree
+                .get_by_ref_mut(referent)
+                .unwrap()
+                .properties
+                .insert(property, Variant::Ref(target));
+        }
+    } else {
         link_scoped_referents(project, &mut new_tree)?;
     }
     if let (Some(script), Some(source)) = (
@@ -3006,11 +3042,7 @@ mod test {
                     assert!(!text.contains("EmitterSize"), "{text}");
                     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
                     let written = &json["tree"]["Sound"]["$properties"];
-                    if value == 10.0 {
-                        assert!(written.get("RollOffMinDistance").is_none(), "{text}");
-                    } else {
-                        assert_eq!(written["RollOffMinDistance"], value, "{text}");
-                    }
+                    assert_eq!(written["RollOffMinDistance"], value, "{text}");
                     let reloaded = crate::snapshot_middleware::snapshot_from_vfs(
                         &Default::default(),
                         &vfs,
@@ -3024,10 +3056,8 @@ mod test {
                     assert_eq!(
                         reloaded.children[0]
                             .properties
-                            .get(&ustr("RollOffMinDistance"))
-                            .cloned()
-                            .unwrap_or(Variant::Float32(10.0)),
-                        Variant::Float32(value)
+                            .get(&ustr("RollOffMinDistance")),
+                        Some(&Variant::Float32(value))
                     );
                 }
             }
@@ -3080,11 +3110,7 @@ mod test {
                 let json: serde_json::Value = serde_json::from_str(&contents).unwrap();
                 let overrides = &json["tree"]["Sound"]["$properties"];
                 assert!(overrides.get("Volume").is_none(), "{contents}");
-                if value == 10.0 {
-                    assert!(overrides.get("RollOffMinDistance").is_none(), "{contents}");
-                } else {
-                    assert_eq!(overrides["RollOffMinDistance"], value, "{contents}");
-                }
+                assert_eq!(overrides["RollOffMinDistance"], value, "{contents}");
                 let reloaded =
                     crate::snapshot_middleware::snapshot_from_vfs(&Default::default(), &vfs, &path)
                         .unwrap()
@@ -3092,10 +3118,8 @@ mod test {
                 assert_eq!(
                     reloaded.children[0]
                         .properties
-                        .get(&ustr("RollOffMinDistance"))
-                        .cloned()
-                        .unwrap_or(Variant::Float32(10.0)),
-                    Variant::Float32(value),
+                        .get(&ustr("RollOffMinDistance")),
+                    Some(&Variant::Float32(value)),
                     "{storage}, {value}, {contents}",
                 );
                 assert_eq!(
@@ -3480,7 +3504,11 @@ mod test {
                 assert!(output.removed_files().is_empty());
                 let contents: serde_json::Value =
                     crate::json::from_slice(&vfs.read(&metadata).unwrap()).unwrap();
-                assert!(contents["properties"].get("RunContext").is_none());
+                if class == "LocalScript" {
+                    assert_eq!(contents["properties"]["RunContext"], context);
+                } else {
+                    assert!(contents["properties"].get("RunContext").is_none());
+                }
                 if retain {
                     assert_eq!(contents["attributes"]["Retained"], true);
                 } else {

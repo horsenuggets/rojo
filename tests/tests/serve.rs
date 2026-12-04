@@ -13,7 +13,7 @@ use tempfile::tempdir;
 
 use crate::rojo_test::{
     internable::InternAndRedact,
-    serve_util::{deserialize_msgpack, run_serve_test, serialize_msgpack, serialize_to_xml_model},
+    serve_util::{deserialize_msgpack, run_serve_test, serialize_msgpack, serialize_to_xml_models},
 };
 
 use librojo::web_api::{
@@ -1878,18 +1878,13 @@ fn canonical_sound_writes_replace_authored_aliases_on_disk() {
             } else {
                 &json["properties"]
             };
-            if value == 10.0 {
-                assert!(properties.get("RollOffMinDistance").is_none(), "{contents}");
-            } else {
-                assert_eq!(properties["RollOffMinDistance"], value, "{contents}");
-            }
+            assert_eq!(properties["RollOffMinDistance"], value, "{contents}");
             let readback = session.get_api_read(id).unwrap();
-            let actual = readback.instances[&id]
-                .properties
-                .get(&ustr("RollOffMinDistance"))
-                .map(|value| value.as_ref().clone())
-                .unwrap_or(Variant::Float32(10.0));
-            assert_eq!(actual, Variant::Float32(value), "{storage}");
+            assert_eq!(
+                readback.instances[&id].properties[&ustr("RollOffMinDistance")].as_ref(),
+                &Variant::Float32(value),
+                "{storage}"
+            );
         }
     }
 }
@@ -5371,13 +5366,17 @@ fn meshpart_with_id() {
         let serialize_response: SerializeResponse =
             deserialize_msgpack(&body).expect("Server returned malformed response");
 
-        // We don't assert a snapshot on the SerializeResponse because the model includes the
-        // Refs from the DOM as names, which means it will obviously be different every time
-        // this code runs. Still, we ensure that the SessionId is right at least.
         assert_eq!(serialize_response.session_id, info.session_id);
+        assert_eq!(serialize_response.instances.len(), 2);
+        assert!(serialize_response.instances[meshpart]
+            .parent_class
+            .is_none());
+        assert!(serialize_response.instances[objectvalue]
+            .parent_class
+            .is_none());
 
-        let model = serialize_to_xml_model(&serialize_response, &redactions);
-        assert_snapshot!("meshpart_with_id_serialize_model", model);
+        let models = serialize_to_xml_models(&serialize_response, &redactions);
+        assert_snapshot!("meshpart_with_id_serialize_model", models);
     });
 }
 
@@ -5418,9 +5417,16 @@ fn forced_parent() {
             deserialize_msgpack(&body).expect("Server returned malformed response");
 
         assert_eq!(serialize_response.session_id, info.session_id);
+        assert_eq!(serialize_response.instances.len(), 1);
+        assert_eq!(
+            serialize_response.instances[&root_id]
+                .parent_class
+                .as_deref(),
+            Some("Part")
+        );
 
-        let model = serialize_to_xml_model(&serialize_response, &redactions);
-        assert_snapshot!("forced_parent_serialize_model", model);
+        let models = serialize_to_xml_models(&serialize_response, &redactions);
+        assert_snapshot!("forced_parent_serialize_model", models);
     });
 }
 

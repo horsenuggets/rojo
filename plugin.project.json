@@ -25,7 +25,7 @@
         "$path": "plugin/fmt"
       },
       "RbxDom": {
-        "$path": "plugin/rbx_dom_lua"
+        "$path": "submodules/rbx-dom/rbx_dom_lua/src"
       },
       "msgpack": {
         "$path": "plugin/msgpack.lua"

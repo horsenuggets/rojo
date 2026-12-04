@@ -3,7 +3,10 @@ local RunService = game:GetService("RunService")
 local Packages = script.Parent.Parent.Packages
 local Log = require(Packages.Log)
 local Source = require(script.Parent.Reconciler.setSource)
+local ForwardSyncPolicy = require(script.Parent.ForwardSyncPolicy)
 local UnmanagedAttributes = require(script.Parent.Reconciler.unmanagedAttributes)
+
+local REMOVAL_FENCE_SECONDS = 0.1
 
 --[[
 	A bidirectional map between instance IDs and Roblox instances. It lets us
@@ -87,14 +90,14 @@ end
 -- onSourceOutcome(instance, operation) runs once at completion, including cancellation.
 -- Both callbacks also cover pending writes adopted during insertion. ServerOperation is
 -- the optional protocol token, not a content-based echo identity.
-function InstanceMap:setSource(instance, value, completed, serverOperation)
+function InstanceMap:setSource(instance, value, completed, serverOperation, accessGuard)
 	assert(self.fromInstances[instance] ~= nil, "Source instance must be tracked.")
 	assert(self:getSourceRevision(instance) ~= nil, "Source observation belongs to another session.")
-	return self.sourceSetter(instance, value, completed, serverOperation)
+	return self.sourceSetter(instance, value, completed, serverOperation, accessGuard)
 end
 
 function InstanceMap:__assignStructuralProperty(instance, propertyName, value)
-	instance[propertyName] = value
+	ForwardSyncPolicy.assignStructuralProperty(self, instance, propertyName, value)
 end
 
 -- Native signals may still be queued when reconciliation reaches this instance. Capture
@@ -211,7 +214,94 @@ function InstanceMap:removeInstance(instance, reason)
 	end
 end
 
-function InstanceMap:destroyInstance(instance)
+function InstanceMap:removeSubtree(instance, step, keepRoot)
+	local function cleanupStep()
+		if step then
+			step()
+		end
+		ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, instance)
+	end
+	local function validateMember(current)
+		ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, current)
+		assert(
+			current == instance or current:IsDescendantOf(instance),
+			"The removal hierarchy changed during cleanup. Detachment was refused."
+		)
+	end
+	local pending = { instance }
+	local visited = {}
+	while #pending > 0 do
+		cleanupStep()
+		local current = table.remove(pending)
+		validateMember(current)
+		table.insert(visited, current)
+		for _, child in current:GetChildren() do
+			cleanupStep()
+			validateMember(current)
+			validateMember(child)
+			table.insert(pending, child)
+		end
+		validateMember(current)
+		if current ~= instance or not keepRoot then
+			self:removeInstance(current)
+		end
+	end
+	cleanupStep()
+	-- Deferred signals cannot prove that no managed descendant entered behind the walk.
+	-- Protection was checked after the last yield, so this native query cannot enter an
+	-- excluded subtree. Check only the target, not the entire session map. The final fence
+	-- cannot yield before detachment; refuse excessive Lua work instead of freezing Studio.
+	-- The native query itself, like other engine calls, cannot be interrupted.
+	local deadline = os.clock() + REMOVAL_FENCE_SECONDS
+	local descendants = instance:GetDescendants()
+	local function checkFenceBudget()
+		assert(os.clock() < deadline, "Removal verification exceeded its work budget. Detachment was refused.")
+	end
+	checkFenceBudget()
+	assert(
+		keepRoot or self.fromInstances[instance] == nil,
+		"The removal hierarchy changed during cleanup. Live mappings were retained; detachment was refused."
+	)
+	-- Nodes already untracked can escape during a later yield and disappear from the final
+	-- descendant query. Their original removal membership must still hold before detachment.
+	for index, current in visited do
+		if index % 256 == 0 then
+			checkFenceBudget()
+		end
+		validateMember(current)
+	end
+	for index, descendant in descendants do
+		if index % 256 == 0 then
+			checkFenceBudget()
+		end
+		assert(
+			self.fromInstances[descendant] == nil,
+			"The removal hierarchy changed during cleanup. Live mappings were retained; detachment was refused."
+		)
+	end
+	checkFenceBudget()
+end
+
+function InstanceMap:destroyInstance(instance, step)
+	ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, instance)
+	if step then
+		-- Release descendant observers before the one structural removal. A
+		-- cancelled cleanup leaves the hierarchy intact, never a detached tree
+		-- with live descendant mappings. The caller must end that partial session.
+		self:removeSubtree(instance, step, true)
+		ForwardSyncPolicy.validateRemoval(self.forwardSyncPolicy, instance)
+		if self.fromInstances[instance] ~= nil then
+			local success, problem = self:applyStructuralProperty(instance, "Parent", nil)
+			if not success then
+				error(problem, 0)
+			end
+		else
+			self:__assignStructuralProperty(instance, "Parent", nil)
+		end
+		self:removeInstance(instance)
+		return
+	end
+
 	local id = self.fromInstances[instance]
 	local descendants = instance:GetDescendants()
 
@@ -224,7 +314,7 @@ function InstanceMap:destroyInstance(instance)
 			error(err, 0)
 		end
 	else
-		instance.Parent = nil
+		self:__assignStructuralProperty(instance, "Parent", nil)
 	end
 
 	-- After the instance is successfully destroyed,
@@ -239,10 +329,10 @@ function InstanceMap:destroyInstance(instance)
 	end
 end
 
-function InstanceMap:destroyId(id)
+function InstanceMap:destroyId(id, step)
 	local instance = self.fromIds[id]
 	if instance ~= nil then
-		self:destroyInstance(instance)
+		self:destroyInstance(instance, step)
 	else
 		-- There is no instance with this id, so we can just remove the id
 		-- without worrying about instance destruction
@@ -280,6 +370,12 @@ end
 
 function InstanceMap:__connectSignals(instance)
 	if instance:IsA("LuaSourceContainer") then
+		-- Capture this lease's policy, not a mutable map field that teardown or a new
+		-- session can replace while an engine-owned invocation is still draining.
+		local policy = self.forwardSyncPolicy
+		local function accessGuard()
+			return not ForwardSyncPolicy.excludesInstance(policy, instance)
+		end
 		local sourceConnection = self.sourceSetter.Observe(instance, function(observation)
 			self:__maybeFireInstanceChanged(instance, "Source", observation)
 		end, function(outcome)
@@ -292,7 +388,7 @@ function InstanceMap:__connectSignals(instance)
 			if self.onSourceScheduled then
 				self.onSourceScheduled(instance, operation)
 			end
-		end)
+		end, accessGuard)
 		local _, generation = self.sourceSetter.GetRevision(instance)
 		if self.fromInstances[instance] == nil or generation ~= sourceConnection.Generation then
 			-- Adopting an existing operation can synchronously stop or replace this session.
@@ -360,6 +456,11 @@ function InstanceMap:__maybeFireInstanceChanged(instance, propertyName, observat
 	if self.fromInstances[instance] == nil then
 		return
 	end
+	-- A tracked public identity can move behind the session's sticky boundary.
+	-- Reject it before logging or structural observation can read protected payloads.
+	if ForwardSyncPolicy.excludesInstance(self.forwardSyncPolicy, instance) then
+		return
+	end
 	-- Source has one revision boundary for both the editor buffer and closed scripts.
 	-- Instance.Changed is a duplicate and must never hide an open editor draft.
 	if propertyName == "Source" and observation == nil then
@@ -401,6 +502,13 @@ end
 ]]
 function InstanceMap:__maybeFireChildAdded(parent, child)
 	if self.onChildAdded == nil or self.fromInstances[child] ~= nil then
+		return
+	end
+
+	if
+		ForwardSyncPolicy.excludesInstance(self.forwardSyncPolicy, parent)
+		or ForwardSyncPolicy.excludesInstance(self.forwardSyncPolicy, child)
+	then
 		return
 	end
 

@@ -12,7 +12,7 @@ use rbx_dom_weak::{
     types::{Attributes, Ref, Variant},
     ustr, HashMapExt as _, Instance, Ustr, UstrMap, UstrSet,
 };
-use rbx_reflection::ClassTag;
+use rbx_reflection::{ClassTag, DefaultPropertyEvidence};
 
 use crate::{
     project::{PathNode, Project, ProjectNode},
@@ -332,10 +332,10 @@ pub fn snapshot_project_node(
         properties.insert(key, value);
     }
 
-    if !node.attributes.is_empty() {
+    if let Some(authored) = &node.attributes {
         let mut attributes = Attributes::new();
 
-        for (key, unresolved) in &node.attributes {
+        for (key, unresolved) in authored {
             let value = unresolved.clone().resolve_unambiguous().with_context(|| {
                 format!(
                     "Unresolvable attribute in project at path {}",
@@ -507,7 +507,7 @@ pub fn syncback_project<'sync>(
             if !middleware.handles_own_properties() {
                 normalized_node_properties |=
                     project_node_property_syncback_path(snapshot, new_inst, node);
-            } else if !node.properties.is_empty() || !node.attributes.is_empty() {
+            } else if !node.properties.is_empty() || node.attributes.is_some() {
                 // The model stores its own values, but existing project overrides still
                 // win on reload. Reconcile only those overrides, not every model field.
                 let overridden: UstrSet = node
@@ -518,7 +518,7 @@ pub fn syncback_project<'sync>(
                 let mut filtered = filter_properties(snapshot.project(), new_inst);
                 filtered.retain(|name, _| {
                     overridden.contains(name)
-                        || (*name == ustr("Attributes") && !node.attributes.is_empty())
+                        || (*name == ustr("Attributes") && node.attributes.is_some())
                 });
                 normalized_node_properties |=
                     project_node_property_syncback(snapshot, filtered, new_inst, node);
@@ -684,10 +684,11 @@ fn project_node_property_syncback(
                 .collect();
     }
     let properties = &mut node.properties;
-    let mut attributes = BTreeMap::new();
+    let mut attributes = None;
     for (&name, &value) in &filtered_properties {
         match value {
             Variant::Attributes(attrs) => {
+                let attributes = attributes.get_or_insert_with(BTreeMap::new);
                 for (attr_name, attr_value) in attrs.iter() {
                     // We (probably) don't want to preserve internal attributes,
                     // only user defined ones.
@@ -732,9 +733,12 @@ fn project_node_property_syncback(
         }
         // Unknown defaults remain conservative, but a non-null ref transported
         // through a target attribute must replace any previously typed null.
-        let has_default = class_data
-            .as_ref()
-            .is_some_and(|data| data.default_properties.contains_key(prop_name.as_str()));
+        let has_default = class_data.as_ref().is_some_and(|data| {
+            matches!(
+                data.concrete_default(prop_name.as_str()),
+                DefaultPropertyEvidence::Captured(_)
+            )
+        });
         let has_ref_link = matches!(new_inst.properties.get(prop_name), Some(Variant::Ref(target)) if target.is_some())
             && filtered_properties.get(&ustr("Attributes")).is_some_and(|value| {
                 matches!(value, Variant::Attributes(attributes) if attributes.get(format!("{}{prop_name}", crate::REF_POINTER_ATTRIBUTE_PREFIX)).is_some())
@@ -759,8 +763,9 @@ fn project_node_property_syncback(
     });
     let removed_stale = properties.len() < len_before;
 
+    let attribute_presence_changed = node.attributes.is_some() != attributes.is_some();
     node.attributes = attributes;
-    normalized_aliases || removed_stale
+    normalized_aliases || removed_stale || attribute_presence_changed
 }
 
 /// Returns whether a project `$properties` entry is stale and should be
@@ -812,9 +817,10 @@ fn project_node_property_syncback_path(
     {
         let database = rbx_reflection_database::get().unwrap();
         if let Some(context) = new_inst.properties.get(&"RunContext".into()).or_else(|| {
-            database.classes["Script"]
-                .default_properties
-                .get("RunContext")
+            match database.classes["Script"].concrete_default("RunContext") {
+                DefaultPropertyEvidence::Captured(context) => Some(context),
+                _ => None,
+            }
         }) {
             filtered_properties.insert("RunContext".into(), context);
         }
@@ -833,7 +839,7 @@ fn project_node_property_syncback_no_path(
 
 fn project_node_should_reserialize(
     node_properties: &BTreeMap<Ustr, UnresolvedValue>,
-    node_attributes: &BTreeMap<String, UnresolvedValue>,
+    node_attributes: &Option<BTreeMap<String, UnresolvedValue>>,
     instance: InstanceWithMeta,
 ) -> anyhow::Result<bool> {
     for (prop_name, unresolved_node_value) in node_properties {
@@ -849,9 +855,11 @@ fn project_node_should_reserialize(
         }
     }
 
-    match instance.properties().get(&ustr("Attributes")) {
-        Some(Variant::Attributes(inst_attributes)) => {
-            // This will also catch if one is empty but the other isn't
+    match (
+        node_attributes,
+        instance.properties().get(&ustr("Attributes")),
+    ) {
+        (Some(node_attributes), Some(Variant::Attributes(inst_attributes))) => {
             if node_attributes.len() != inst_attributes.len() {
                 Ok(true)
             } else {
@@ -868,14 +876,9 @@ fn project_node_should_reserialize(
                 Ok(false)
             }
         }
-        Some(_) => Ok(true),
-        None => {
-            if !node_attributes.is_empty() {
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        }
+        // An absent override inherits the path's attributes without owning them.
+        (None, _) => Ok(false),
+        _ => Ok(true),
     }
 }
 
@@ -916,6 +919,74 @@ mod test {
     use super::*;
 
     use memofs::{InMemoryFs, VfsSnapshot};
+
+    #[test]
+    fn explicit_empty_project_attributes_override_path_values() {
+        let mut backend = InMemoryFs::new();
+        backend
+            .load_snapshot(
+                "/project",
+                VfsSnapshot::dir([(
+                    "model.model.json",
+                    VfsSnapshot::file(r#"{"className":"Folder","attributes":{"Kept":true}}"#),
+                )]),
+            )
+            .unwrap();
+        let vfs = Vfs::new(backend);
+        for explicit in [false, true] {
+            let mut value = serde_json::json!({"$className":"Folder","$path":"model.model.json"});
+            if explicit {
+                value["$attributes"] = serde_json::json!({});
+            }
+            let node: ProjectNode = serde_json::from_value(value).unwrap();
+            assert_eq!(node.attributes.is_some(), explicit);
+            let encoded = crate::json::to_vec_pretty(&node).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&encoded)
+                    .unwrap()
+                    .get("$attributes")
+                    .is_some(),
+                explicit
+            );
+            let snapshot = snapshot_project_node(
+                &InstanceContext::default(),
+                Path::new("/project/default.project.json"),
+                "Root",
+                &node,
+                &vfs,
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            let Variant::Attributes(attributes) = &snapshot.properties[&ustr("Attributes")] else {
+                panic!("Expected path-derived attributes.");
+            };
+            assert_eq!(attributes.is_empty(), explicit);
+            if !explicit {
+                assert_eq!(attributes.get("Kept"), Some(&Variant::Bool(true)));
+            }
+        }
+        let inherited = crate::snapshot::RojoTree::new(
+            InstanceSnapshot::new().property("Attributes", Attributes::new()),
+        );
+        assert!(!project_node_should_reserialize(
+            &BTreeMap::new(),
+            &None,
+            inherited.get_instance(inherited.get_root_id()).unwrap(),
+        )
+        .unwrap());
+        let absent = crate::snapshot::RojoTree::new(InstanceSnapshot::new());
+        assert!(project_node_should_reserialize(
+            &BTreeMap::new(),
+            &Some(BTreeMap::new()),
+            absent.get_instance(absent.get_root_id()).unwrap(),
+        )
+        .unwrap());
+        assert!(serde_json::from_value::<ProjectNode>(
+            serde_json::json!({"$className":"Folder","$attributes":null})
+        )
+        .is_err());
+    }
 
     #[test]
     fn project_cycles_do_not_hide_earlier_parallel_errors() {

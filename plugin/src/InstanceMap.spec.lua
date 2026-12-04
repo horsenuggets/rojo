@@ -164,6 +164,108 @@ return function()
 		end)
 	end
 
+	it("should guard mapped notifications before reading payloads behind a sticky boundary", function()
+		const Policy = require("./ForwardSyncPolicy")
+		const root = Instance.new("Folder")
+		const storage = Instance.new("Folder")
+		storage.Name = "ServerStorage"
+		storage.Parent = root
+		const private = Instance.new("Folder")
+		private.Name = "Private"
+		private.Parent = storage
+		const backing = Instance.new("Folder")
+		backing.Name = "Public"
+		backing.Parent = storage
+		local privateReads = 0
+		-- Forward native ancestry checks, but refuse every protected payload access,
+		-- including GetFullName, Name and Parent. No private descendants are inspected.
+		const instance = setmetatable({}, {
+			__index = function(_, key)
+				if key == "IsDescendantOf" then
+					return function(_, ancestor)
+						return backing:IsDescendantOf(ancestor)
+					end
+				end
+				if backing:IsDescendantOf(private) then
+					privateReads += 1
+					error(`The protected sentinel must not expose "{tostring(key)}".`, 0)
+				end
+				if key == "GetFullName" then
+					return function()
+						return backing:GetFullName()
+					end
+				end
+				return backing[key]
+			end,
+		})
+		const reports, added = {}, {}
+		const map = InstanceMap.new(function(_, property)
+			table.insert(reports, property)
+		end, function(child)
+			table.insert(added, child)
+		end)
+		map.__isGameRunning = function()
+			return false
+		end
+		-- Exercise real insertion bookkeeping without trying to connect native signals
+		-- to the payload sentinel. Notifications are delivered explicitly below.
+		map.__connectSignals = function() end
+		map.forwardSyncPolicy = Policy.new({
+			protocolVersion = 18,
+			syncDirection = "fs-to-studio",
+			forwardSyncPolicy = {
+				excludedChildren = { { service = "ServerStorage", child = "Private" } },
+				requireInitialConfirmation = true,
+			},
+		}, root)
+		const environment = getfenv(Policy.excludesInstance)
+		setfenv(
+			Policy.excludesInstance,
+			setmetatable({
+				typeof = function(value)
+					return if value == instance then "Instance" else typeof(value)
+				end,
+			}, { __index = environment })
+		)
+		const success, problem = pcall(function()
+			map:insert("PUBLIC", instance)
+			backing.Name = "Public edit"
+			map:__maybeFireInstanceChanged(instance, "Name")
+			map:__maybeFireChildAdded(instance, root)
+			expect(#reports).to.equal(1)
+			expect(#added).to.equal(1)
+			expect(Policy.excludesChild(map.forwardSyncPolicy, storage, private)).to.equal(true)
+			-- Renaming and moving the protected root cannot release its sticky identity.
+			private.Name = "Moved"
+			private.Parent = root
+			backing.Parent = private
+			map:captureStructuralChanges(instance)
+			for _, property in { "Name", "Parent", "Value", "Attributes", "Source" } do
+				map:__maybeFireInstanceChanged(instance, property, if property == "Source" then {} else nil)
+			end
+			const unreadableChild = setmetatable({}, {
+				__index = function()
+					error("An excluded parent's child must not be inspected.", 0)
+				end,
+			})
+			map:__maybeFireChildAdded(instance, unreadableChild)
+			expect(map.fromIds.PUBLIC).to.equal(instance)
+			expect(map.fromInstances[instance]).to.equal("PUBLIC")
+			expect(map.knownParents[instance]).to.equal(storage)
+			expect(map.observedNames[instance]).to.equal("Public edit")
+			expect(map.observedParents[instance]).to.equal(storage)
+			map:removeInstance(instance)
+			map:__maybeFireChildAdded(storage, instance)
+			expect(privateReads).to.equal(0)
+			expect(#reports).to.equal(1)
+			expect(#added).to.equal(1)
+		end)
+		setfenv(Policy.excludesInstance, environment)
+		map:stop()
+		root:Destroy()
+		assert(success, problem)
+	end)
+
 	it("should capture undelivered structural changes once without advancing authority", function()
 		for _, className in CLASS_NAMES do
 			const tree = createTree(className)
@@ -441,6 +543,179 @@ return function()
 		map:stop()
 		tree.Leaf:Destroy()
 		tree.Container:Destroy()
+	end)
+
+	for _, boundary in
+		{
+			{ Name = "during enumeration", Step = 2 },
+			{ Name = "before queued cleanup", Step = 3 },
+		}
+	do
+		it(`should retain a child moved outside removal {boundary.Name}`, function()
+			const tree = createTree("Folder")
+			const map = tree.InstanceMap
+			const signals = map.instancesToSignal[tree.Leaf]
+			local steps = 0
+			local moved = false
+			const success, problem = pcall(map.destroyInstance, map, tree.Ancestor, function()
+				steps += 1
+				if steps == boundary.Step then
+					tree.Leaf.Parent = tree.Other
+					moved = true
+				end
+			end)
+			expect(moved).to.equal(true)
+			expect(success).to.equal(false)
+			expect(tostring(problem):find("removal hierarchy changed", 1, true) ~= nil).to.equal(true)
+			expect(tree.Ancestor.Parent).to.equal(tree.Container)
+			expect(tree.Leaf.Parent).to.equal(tree.Other)
+			expect(map.fromIds.ANCESTOR).to.equal(tree.Ancestor)
+			expect(map.fromIds.LEAF).to.equal(tree.Leaf)
+			expect(map.fromInstances[tree.Leaf]).to.equal("LEAF")
+			expect(map.instancesToSignal[tree.Leaf]).to.equal(signals)
+			for _, signal in signals do
+				expect(signal.Connected).to.equal(true)
+			end
+			map:stop()
+			tree.Container:Destroy()
+		end)
+	end
+
+	it("should retain a nested current node that escapes during child enumeration", function()
+		const tree = createTree("Folder")
+		const map = tree.InstanceMap
+		const nested = Instance.new("Folder")
+		nested.Parent = tree.Leaf
+		map:insert("NESTED", nested)
+		const leafSignals = map.instancesToSignal[tree.Leaf]
+		const nestedSignals = map.instancesToSignal[nested]
+		local steps = 0
+		local moved = false
+		const success, problem = pcall(map.destroyInstance, map, tree.Ancestor, function()
+			steps += 1
+			if steps == 4 then
+				tree.Leaf.Parent = tree.Other
+				moved = true
+			end
+		end)
+		expect(moved).to.equal(true)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("removal hierarchy changed", 1, true) ~= nil).to.equal(true)
+		expect(tree.Ancestor.Parent).to.equal(tree.Container)
+		expect(tree.Leaf.Parent).to.equal(tree.Other)
+		expect(nested.Parent).to.equal(tree.Leaf)
+		expect(map.fromIds.LEAF).to.equal(tree.Leaf)
+		expect(map.fromInstances[tree.Leaf]).to.equal("LEAF")
+		expect(map.fromIds.NESTED).to.equal(nested)
+		expect(map.fromInstances[nested]).to.equal("NESTED")
+		expect(map.instancesToSignal[tree.Leaf]).to.equal(leafSignals)
+		expect(map.instancesToSignal[nested]).to.equal(nestedSignals)
+		for _, signals in { leafSignals, nestedSignals } do
+			for _, signal in signals do
+				expect(signal.Connected).to.equal(true)
+			end
+		end
+		map:stop()
+		tree.Container:Destroy()
+	end)
+
+	it("should refuse detachment if an already cleaned child escapes at a later yield", function()
+		const tree = createTree("Folder")
+		const map = tree.InstanceMap
+		local moved = false
+		const success, problem = pcall(map.destroyInstance, map, tree.Ancestor, function()
+			if map.fromIds.LEAF == nil then
+				tree.Leaf.Parent = tree.Other
+				moved = true
+			end
+		end)
+		expect(moved).to.equal(true)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("removal hierarchy changed", 1, true) ~= nil).to.equal(true)
+		expect(tree.Ancestor.Parent).to.equal(tree.Container)
+		expect(tree.Leaf.Parent).to.equal(tree.Other)
+		expect(map.fromIds.ANCESTOR).to.equal(tree.Ancestor)
+		-- A refused partial cleanup ends the session; completed untracking is not undone.
+		expect(map.fromIds.LEAF).to.equal(nil)
+		expect(map.fromInstances[tree.Leaf]).to.equal(nil)
+		expect(map.instancesToSignal[tree.Leaf]).to.equal(nil)
+		map:stop()
+		tree.Container:Destroy()
+	end)
+
+	it("should refuse detachment when a managed instance enters behind the cleanup cursor", function()
+		for _, boundary in { "AfterEnumeration", "BeforeDetach" } do
+			const tree = createTree("Folder")
+			const map = tree.InstanceMap
+			const incoming = Instance.new("Folder")
+			incoming.Parent = tree.Other
+			map:insert("INCOMING", incoming)
+			local steps = 0
+			local moved = false
+			const success, problem = pcall(map.destroyInstance, map, tree.Ancestor, function()
+				steps += 1
+				if (boundary == "AfterEnumeration" and steps == 3) or map.fromIds.LEAF == nil then
+					incoming.Parent = tree.Ancestor
+					moved = true
+				end
+			end)
+			expect(moved).to.equal(true)
+			expect(success).to.equal(false)
+			expect(tostring(problem):find("removal hierarchy changed", 1, true) ~= nil).to.equal(true)
+			expect(tree.Ancestor.Parent).to.equal(tree.Container)
+			expect(incoming.Parent).to.equal(tree.Ancestor)
+			expect(map.fromIds.INCOMING).to.equal(incoming)
+			expect(map.fromInstances[incoming]).to.equal("INCOMING")
+			expect(map.instancesToSignal[incoming] ~= nil).to.equal(true)
+			expect(map.fromIds.LEAF).to.equal(nil)
+			expect(map.instancesToSignal[tree.Leaf]).to.equal(nil)
+			-- Completed cleanup is not rolled back. A later ordinary public deletion
+			-- succeeds once the concurrent arrival has been moved back outside.
+			incoming.Parent = tree.Other
+			map:destroyInstance(tree.Ancestor, function() end)
+			expect(tree.Ancestor.Parent).to.equal(nil)
+			expect(map.fromIds.ANCESTOR).to.equal(nil)
+			expect(map.instancesToSignal[tree.Ancestor]).to.equal(nil)
+			for mapped in map.fromInstances do
+				expect(mapped:IsDescendantOf(tree.Ancestor)).to.equal(false)
+			end
+			map:stop()
+			tree.Ancestor:Destroy()
+			tree.Container:Destroy()
+		end
+	end)
+
+	it("should refuse a slow final removal fence without scanning unrelated mappings", function()
+		const environment = getfenv(InstanceMap.removeSubtree)
+		local now = 0
+		const controlled = setmetatable({
+			os = {
+				clock = function()
+					return now
+				end,
+			},
+		}, { __index = environment })
+		const root = {
+			GetChildren = function()
+				return {}
+			end,
+			GetDescendants = function()
+				now = 1
+				return {}
+			end,
+		}
+		const map = {
+			fromInstances = setmetatable({}, {
+				__iter = function()
+					error("Unrelated mappings must not be scanned.")
+				end,
+			}),
+		}
+		setfenv(InstanceMap.removeSubtree, controlled)
+		const success, problem = pcall(InstanceMap.removeSubtree, map, root, function() end, true)
+		setfenv(InstanceMap.removeSubtree, environment)
+		expect(success).to.equal(false)
+		expect(tostring(problem):find("work budget", 1, true) ~= nil).to.equal(true)
 	end)
 
 	it("should retain authoritative parents until an explicit remote move replaces them", function()

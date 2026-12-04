@@ -2,7 +2,7 @@ use rbx_dom_weak::{
     types::{ContentType, Variant},
     Instance, Ustr, UstrMap,
 };
-use rbx_reflection::{PropertyKind, PropertySerialization, Scriptability};
+use rbx_reflection::{DefaultPropertyEvidence, PropertyKind, PropertySerialization, Scriptability};
 
 use crate::{variant_eq::variant_eq_exact, Project};
 
@@ -57,17 +57,16 @@ pub fn filter_properties_preallocated<'inst>(
     };
 
     if let Some(class_data) = class_data {
-        let defaults = &class_data.default_properties;
         for (name, value) in &inst.properties {
             if predicate(name, value) {
                 continue;
             }
             let is_explicit_null = matches!(value, Variant::Ref(target) if target.is_none());
-            if is_explicit_null
-                || !defaults
-                    .get(name.as_str())
-                    .is_some_and(|default| variant_eq_exact(value, default))
-            {
+            let is_captured_default = matches!(
+                class_data.concrete_default(name.as_str()),
+                DefaultPropertyEvidence::Captured(default) if variant_eq_exact(value, default)
+            );
+            if is_explicit_null || !is_captured_default {
                 allocation.push((*name, value));
             }
         }
@@ -239,17 +238,24 @@ mod test {
             ("Part", "CFrame"),
             ("Part", "Size"),
         ] {
-            let default = &database.classes[class].default_properties[prop];
-            let mut changed = default.clone();
+            let observed = database.classes[class].default_properties.get(prop);
+            let authored = if class == "NumberValue" {
+                assert!(observed.is_none());
+                Variant::Float64(0.0)
+            } else {
+                observed.unwrap().clone()
+            };
+            let mut changed = authored.clone();
             match &mut changed {
                 Variant::Float64(value) => *value += 0.0000005,
                 Variant::CFrame(value) => value.position.x += 0.0000005,
                 Variant::Vector3(value) => value.x = f32::from_bits(value.x.to_bits() + 1),
                 _ => panic!("Expected a numeric default for {class}.{prop}."),
             }
-            assert_ne!(&changed, default);
+            assert_ne!(changed, authored);
             let name = ustr(prop);
-            for (value, kept) in [(default, false), (&changed, true)] {
+            for (value, changed) in [(&authored, false), (&changed, true)] {
+                let kept = observed.is_none() || changed;
                 let dom =
                     WeakDom::new(InstanceBuilder::new(class).with_property(name, value.clone()));
                 assert_eq!(
@@ -261,6 +267,16 @@ mod test {
                 filter_properties_preallocated(&project, dom.root(), &mut raw);
                 assert_eq!(!raw.is_empty(), kept);
             }
+        }
+        for class in ["Folder", "ModuleScript", "Part"] {
+            let name = ustr("Archivable");
+            let value = Variant::Bool(true);
+            let dom = WeakDom::new(InstanceBuilder::new(class).with_property(name, value.clone()));
+            assert_eq!(
+                filter_properties(&project, dom.root()).get(&name),
+                Some(&&value),
+                "A policy value does not establish a native default for {class}.{name}."
+            );
         }
     }
 
@@ -294,13 +310,13 @@ mod test {
         let name = ustr("SerializedOverrides");
         let default = Variant::BinaryString(Vec::new().into());
         assert_eq!(
-            rbx_reflection_database::get().unwrap().classes["Folder"].default_properties
+            rbx_reflection_database::get().unwrap().classes["Part"].default_properties
                 ["SerializedOverrides"],
             default
         );
         for (bytes, kept) in [(Vec::new(), false), (vec![1, 2, 3], true)] {
             let dom = WeakDom::new(
-                InstanceBuilder::new("Folder").with_property(name, BinaryString::from(bytes)),
+                InstanceBuilder::new("Part").with_property(name, BinaryString::from(bytes)),
             );
             assert_eq!(
                 filter_properties(&project, dom.root()).contains_key(&name),
@@ -329,18 +345,21 @@ mod test {
         }
     }
 
-    /// Non-finite composite values are kept like any other value, so they're
-    /// only dropped when they match a default. `UISizeConstraint.MaxSize`
-    /// defaults to `(inf, inf)`, and Roblox leaves `Model.ModelMeshCFrame` NaN.
+    /// Historical default values remain authored data when current evidence is unknown.
     #[test]
-    fn non_finite_composites_are_kept_unless_they_are_the_default() {
+    fn non_finite_composites_with_unknown_defaults_are_kept() {
         let (_temp, project) = load_project();
+        assert!(
+            !rbx_reflection_database::get().unwrap().classes["UISizeConstraint"]
+                .default_properties
+                .contains_key("MaxSize")
+        );
         let cases = [
             (
                 "UISizeConstraint",
                 "MaxSize",
                 Vector2::new(f32::INFINITY, f32::INFINITY).into(),
-                false,
+                true,
             ),
             (
                 "UISizeConstraint",
@@ -394,14 +413,17 @@ mod test {
     }
 
     #[test]
-    fn captured_script_guids_survive_without_synthesizing_absent_guids() {
+    fn authored_script_guids_survive_without_synthesizing_absent_guids() {
         let (_temp, project) = load_project();
         let name = ustr("ScriptGuid");
         for class in ["Script", "LocalScript", "ModuleScript"] {
             let dom = WeakDom::new(InstanceBuilder::new(class));
             assert!(!filter_properties(&project, dom.root()).contains_key(&name));
             let dom = WeakDom::new(InstanceBuilder::new(class).with_property(name, ""));
-            assert!(!filter_properties(&project, dom.root()).contains_key(&name));
+            assert_eq!(
+                filter_properties(&project, dom.root()).get(&name),
+                Some(&&Variant::String(String::new()))
+            );
             let guid = Variant::String("{12345678-1234-1234-1234-123456789abc}".into());
             let dom = WeakDom::new(InstanceBuilder::new(class).with_property(name, guid.clone()));
             assert_eq!(

@@ -2,5 +2,9 @@
 source: tests/rojo_test/syncback_util.rs
 expression: "String::from_utf8_lossy(&output.stdout)"
 ---
+Writing default.project.json
+Writing src/Pointer_1.model.json
+Writing src/Pointer_2.model.json
+Writing src/Target.model.json
 Writing src/init.meta.json
-
+Writing src

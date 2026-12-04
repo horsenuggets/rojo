@@ -58,6 +58,100 @@ return function()
 		root:Destroy()
 	end)
 
+	it("should page all removal and update details without claiming a partial page is complete", function()
+		local root, patch, instanceMap = fixture()
+		table.insert(patch.removed, "MISSING")
+		table.insert(patch.updated, { id = "MISSING", changedProperties = {} })
+		local first = summarizePatch(patch, instanceMap, 1)
+		expect(first.complete).to.equal(false)
+		expect(first.hasMore).to.equal(true)
+		expect(first.nextOffset).to.equal(1)
+		local second = summarizePatch(patch, instanceMap, 1, first.nextOffset)
+		expect(second.complete).to.equal(false)
+		expect(second.hasMore).to.equal(false)
+		expect(second.removed[1]).to.equal("MISSING")
+		expect(second.updated[1].path).to.equal("MISSING")
+		expect(summarizePatch(patch, instanceMap, 10).complete).to.equal(true)
+		root:Destroy()
+	end)
+
+	it("should authorize ancestors before native path inspection and recheck after a yield", function()
+		local environment = getfenv(summarizePatch)
+		local originalTypeof = environment.typeof
+		local private = {}
+		local pathReads = 0
+		local leaf = {
+			Parent = private,
+			GetFullName = function()
+				pathReads += 1
+				return "Must not be exposed"
+			end,
+		}
+		environment.typeof = function(value)
+			return if value == leaf or value == private then "Instance" else originalTypeof(value)
+		end
+		local stale = false
+		local success, result
+		local thread = coroutine.create(function()
+			success, result = pcall(
+				summarizePatch,
+				{
+					removed = { leaf },
+					added = {},
+					updated = {},
+				},
+				{ fromIds = {} },
+				1,
+				0,
+				function(instance)
+					assert(not stale, "The original preview is stale.")
+					if instance == private then
+						coroutine.yield("checking ancestor")
+						assert(not stale, "The original preview is stale.")
+					end
+				end
+			)
+		end)
+		local resumed, boundary = coroutine.resume(thread)
+		stale = true
+		local finished = coroutine.resume(thread)
+		environment.typeof = originalTypeof
+		expect(resumed).to.equal(true)
+		expect(boundary).to.equal("checking ancestor")
+		expect(finished).to.equal(true)
+		expect(success).to.equal(false)
+		expect(type(result)).to.equal("string")
+		expect(pathReads).to.equal(0)
+	end)
+
+	it("should refuse an inspection that exceeds its synchronous budget", function()
+		local environment = getfenv(summarizePatch)
+		local originalOs = environment.os
+		local time = 0
+		environment.os = {
+			clock = function()
+				time += 1
+				return time
+			end,
+		}
+		local success = pcall(summarizePatch, { removed = {}, added = {}, updated = {} }, { fromIds = {} }, 0)
+		environment.os = originalOs
+		expect(success).to.equal(false)
+	end)
+
+	it("should reject malformed confirmation pages", function()
+		local root, patch, instanceMap = fixture()
+		for _, limit in { -1, 0.5, 1001 } do
+			expect(function()
+				summarizePatch(patch, instanceMap, limit)
+			end).to.throw()
+		end
+		expect(function()
+			summarizePatch(patch, instanceMap, 1, -1)
+		end).to.throw()
+		root:Destroy()
+	end)
+
 	it("should return the same summary for the same patch", function()
 		local root, patch, instanceMap = fixture()
 		local first = summarizePatch(patch, instanceMap, 10)

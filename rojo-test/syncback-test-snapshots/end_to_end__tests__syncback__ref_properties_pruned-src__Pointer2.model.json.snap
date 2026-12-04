@@ -3,5 +3,14 @@ source: tests/tests/syncback.rs
 expression: src/Pointer2.model.json
 ---
 {
-    "className": "ObjectValue"
+    "className": "ObjectValue",
+    "properties": {
+        "Capabilities": {
+            "SecurityCapabilities": 0
+        },
+        "Sandboxed": false,
+        "SourceAssetId": -1,
+        "Tags": []
+    },
+    "attributes": {}
 }

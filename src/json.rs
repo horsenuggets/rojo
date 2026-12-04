@@ -6,8 +6,17 @@
 use std::io::{self, Write};
 
 use anyhow::Context as _;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::ser::{Formatter, PrettyFormatter};
+
+/// Retains an explicitly present value without accepting null as an absent field.
+pub(crate) fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
 
 /// Only omit the decimal part when doing so preserves the native value.
 fn exact_integer(value: f64) -> Option<f64> {

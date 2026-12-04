@@ -217,6 +217,18 @@ mod test {
         let dom = tree.inner();
         let modules: &[(&[&str], &str)] = &[
             (
+                &["Packages", "RbxDom", "EncodedValue"],
+                include_str!("../../submodules/rbx-dom/rbx_dom_lua/src/EncodedValue.lua"),
+            ),
+            (
+                &["Packages", "RbxDom", "PropertyDescriptor"],
+                include_str!("../../submodules/rbx-dom/rbx_dom_lua/src/PropertyDescriptor.lua"),
+            ),
+            (
+                &["Packages", "RbxDom", "customProperties"],
+                include_str!("../../submodules/rbx-dom/rbx_dom_lua/src/customProperties.lua"),
+            ),
+            (
                 &["Packages", "msgpack"],
                 include_str!("../../plugin/msgpack.lua"),
             ),

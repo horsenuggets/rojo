@@ -6,15 +6,17 @@ return function()
 	local Promise = require(script:FindFirstAncestor("Rojo").Packages.Promise)
 	local ServeSession = require(Plugin.ServeSession)
 
-	local function confirmDraft(session)
-		local patch = PatchSet.newEmpty()
-		patch.added.NEW = { Id = "NEW", ClassName = "Folder", Name = "Unsaved", Properties = {}, Children = {} }
+	local function confirmDraft(session, serverInfo, suppliedPatch)
+		local patch = suppliedPatch or PatchSet.newEmpty()
+		if suppliedPatch == nil then
+			patch.added.NEW = { Id = "NEW", ClassName = "Folder", Name = "Unsaved", Properties = {}, Children = {} }
+		end
 		local patchTree = require(Plugin.PatchTree)
 		local oldBuild = patchTree.build
 		patchTree.build = function()
 			return {}
 		end
-		local ok, decision = pcall(session.confirm, {}, patch, { projectName = "Fixture" })
+		local ok, decision = pcall(session.confirm, {}, patch, serverInfo or { projectName = "Fixture" })
 		patchTree.build = oldBuild
 		assert(ok, tostring(decision))
 		return decision
@@ -104,6 +106,42 @@ return function()
 		ApiContext.new, ServeSession.new = oldApiNew, oldSessionNew
 		assert(ok, tostring(problem))
 	end
+
+	it("should honor forced confirmation despite settings, generated places and empty patches", function()
+		local Settings = require(Plugin.Settings)
+		local originalGet = Settings.get
+		local success, problem = pcall(function()
+			for _, behavior in { "Never", "Initial", "Large Changes", "Unlisted PlaceId" } do
+				Settings.get = function(self, key)
+					if key == "confirmationBehavior" then
+						return behavior
+					end
+					return originalGet(self, key)
+				end
+				withSessions(function(app, sessions)
+					app.isAutoConnectPlaytestServerAvailable = function()
+						return true
+					end
+					app.knownProjects.Fixture = true
+					app:startSession()
+					expect(confirmDraft(sessions[1], {
+						projectName = "Fixture",
+						expectedPlaceIds = { game.PlaceId },
+						forwardSyncPolicy = { requireInitialConfirmation = true },
+					})).to.equal("Abort")
+				end)
+			end
+			withSessions(function(app, sessions)
+				app:startSession()
+				expect(confirmDraft(sessions[1], {
+					projectName = "Fixture",
+					forwardSyncPolicy = { requireInitialConfirmation = true },
+				}, PatchSet.newEmpty())).to.equal("Abort")
+			end)
+		end)
+		Settings.get = originalGet
+		assert(success, problem)
+	end)
 
 	for _, autoConnectPlaytest in { false, true } do
 		it(`should review recovery drafts with playtest auto-connect set to {autoConnectPlaytest}`, function()
@@ -544,21 +582,24 @@ return function()
 		for _, callback in { "pre", "confirm" } do
 			it(`should pass the {callback} ownership predicate into the real PatchTree builder`, function()
 				local predicate
-				PatchTree.build = function(changes, map, headers, isCurrent)
+				local accessGuard = function() end
+				PatchTree.build = function(changes, map, headers, isCurrent, checkAccess)
+					expect(checkAccess).to.equal(accessGuard)
 					predicate = isCurrent
 					expect(type(isCurrent)).to.equal("function")
 					expect(isCurrent()).to.equal(true)
-					return originalBuild(changes, map, headers, isCurrent)
+					return originalBuild(changes, map, headers, isCurrent, checkAccess)
 				end
 				app:startSession()
 				local session = app.serveSession
 				if callback == "pre" then
-					session.pre(patch, instanceMap)
+					session.pre(patch, instanceMap, accessGuard)
 				else
 					local thread = coroutine.create(function()
-						return session.confirm(instanceMap, patch, {})
+						return session.confirm(instanceMap, patch, {}, accessGuard)
 					end)
 					expect(resume(thread)).to.equal("confirming")
+					expect(app.state.confirmData.checkAccess).to.equal(accessGuard)
 					expect(resume(thread, "Accept")).to.equal("Accept")
 				end
 				session.status(ServeSession.Status.Connected, "Current")
@@ -649,6 +690,62 @@ return function()
 					end
 				)
 			end
+		end
+
+		for _, callback in { "pre", "confirm", "post" } do
+			it(`should visibly refuse a stale {callback} render without waiting or retaining a partial tree`, function()
+				local root = Instance.new("Folder")
+				table.insert(instances, root)
+				local policy = require(Plugin.ForwardSyncPolicy).new({
+					protocolVersion = 18,
+					syncDirection = "fs-to-studio",
+					forwardSyncPolicy = { excludedChildren = {}, requireInitialConfirmation = true },
+				}, root)
+				local preview = { Changed = false, RemovedParents = {} }
+				local owner = setmetatable({ __forwardSyncPolicy = policy, __forwardPreview = preview }, ServeSession)
+				local guard = owner:__patchTreeGuard(preview)
+				local time = 0
+				patchEnvironment.os = setmetatable({
+					clock = function()
+						time += 0.1
+						return time
+					end,
+				}, { __index = originalOs })
+				patchEnvironment.task = setmetatable({
+					wait = function()
+						coroutine.yield("building")
+					end,
+				}, { __index = originalTask })
+				app:startSession()
+				local session = app.serveSession
+				app.state.patchTree = { partial = true }
+				if callback == "post" then
+					app.state.patchTree = nil -- Exercise updateMetadata's build fallback.
+				end
+				local success, problem
+				local thread = coroutine.create(function()
+					success, problem = pcall(function()
+						if callback == "pre" then
+							return session.pre(patch, instanceMap, guard)
+						elseif callback == "post" then
+							return session.post(patch, instanceMap, PatchSet.newEmpty(), guard)
+						end
+						return session.confirm(instanceMap, patch, {}, guard)
+					end)
+				end)
+				expect(resume(thread)).to.equal("building")
+				preview.Changed = true
+				resume(thread)
+				expect(coroutine.status(thread)).to.equal("dead")
+				expect(success).to.equal(callback ~= "confirm")
+				if callback == "confirm" then
+					expect(problem:find("Reconnect to review a fresh patch", 1, true) ~= nil).to.equal(true)
+				end
+				expect(app.state.patchTree).to.equal(require(Plugin.Parent.Packages.Roact).None)
+				expect(app.state.appStatus).never.to.equal("Confirming")
+				expect(app.notifications[#app.notifications]:find("diff view", 1, true) ~= nil).to.equal(true)
+				expect(Timer._entries[thread]).to.equal(nil)
+			end)
 		end
 
 		it("should not retain a synchronously rejected startup and should preserve its error", function()

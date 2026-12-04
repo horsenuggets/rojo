@@ -41,6 +41,10 @@ local ApiSubscribeMessage = t.interface({
 local ApiInfoResponse = t.interface({
 	sessionId = t.string,
 	syncDirection = t.optional(t.string),
+	forwardSyncPolicy = t.optional(t.interface({
+		excludedChildren = t.array(t.interface({ service = t.string, child = t.string })),
+		requireInitialConfirmation = t.boolean,
+	})),
 	supportedSyncDirections = t.optional(t.array(t.string)),
 	serverVersion = t.string,
 	protocolVersion = t.number,
@@ -140,7 +144,13 @@ local ApiSocketPacket = t.interface({
 
 local ApiSerializeResponse = t.interface({
 	sessionId = t.string,
-	modelContents = t.buffer,
+	instances = t.map(
+		RbxId,
+		t.interface({
+			modelContents = t.buffer,
+			parentClass = t.optional(t.string),
+		})
+	),
 })
 
 local ApiRefPatchResponse = t.interface({

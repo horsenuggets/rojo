@@ -85,7 +85,7 @@ pub fn syncback_json_model<'sync>(
     model.name = None;
 
     if let Some(metadata) = snapshot.old_metadata() {
-        model.id = metadata_id(metadata.specified_id.as_ref(), &model.attributes);
+        model.id = metadata_id(metadata.specified_id.as_ref(), model.attributes.as_ref());
         model.schema = metadata.schema.clone();
     }
 
@@ -98,7 +98,7 @@ pub fn syncback_json_model<'sync>(
         metadata.id = None;
         metadata.schema = None;
         metadata.properties.clear();
-        metadata.attributes.clear();
+        metadata.attributes = None;
         let parent = snapshot
             .path
             .parent()
@@ -221,8 +221,12 @@ struct JsonModel {
     )]
     properties: IndexMap<Ustr, UnresolvedValue>,
 
-    #[serde(default = "IndexMap::new", skip_serializing_if = "IndexMap::is_empty")]
-    attributes: IndexMap<String, UnresolvedValue>,
+    #[serde(
+        default,
+        deserialize_with = "crate::json::deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    attributes: Option<IndexMap<String, UnresolvedValue>>,
 }
 
 impl JsonModel {
@@ -241,10 +245,10 @@ impl JsonModel {
             properties.insert(key, value);
         }
 
-        if !self.attributes.is_empty() {
+        if let Some(authored) = self.attributes {
             let mut attributes = Attributes::new();
 
-            for (key, unresolved) in self.attributes {
+            for (key, unresolved) in authored {
                 let value = unresolved.resolve_unambiguous()?;
                 attributes.insert(key, value);
             }
@@ -269,6 +273,36 @@ mod test {
     use super::*;
 
     use memofs::{InMemoryFs, VfsSnapshot};
+    use rbx_dom_weak::ustr;
+
+    #[test]
+    fn json_model_attributes_preserve_empty_presence_and_reject_null() {
+        let absent: JsonModel = json::from_str(r#"{"className":"Folder"}"#).unwrap();
+        assert!(absent.attributes.is_none());
+        assert!(!absent
+            .into_snapshot()
+            .unwrap()
+            .properties
+            .contains_key(&ustr("Attributes")));
+        let mut attributes = Attributes::new();
+        attributes.insert("Kept".into(), Variant::Bool(true));
+        let mut value = serde_json::json!({"className":"Folder", "properties":{"Attributes":Variant::Attributes(attributes)}});
+        value["attributes"] = serde_json::json!({});
+        let model: JsonModel = serde_json::from_value(value).unwrap();
+        let encoded = json::to_vec_pretty(&model).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&encoded).unwrap()["attributes"],
+            serde_json::json!({})
+        );
+        let decoded: JsonModel = json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            decoded.into_snapshot().unwrap().properties[&ustr("Attributes")],
+            Variant::Attributes(Attributes::new())
+        );
+        assert!(
+            json::from_str::<JsonModel>(r#"{"className":"Folder","attributes":null}"#).is_err()
+        );
+    }
 
     #[test]
     fn removed_json_models_clean_only_exact_tracked_sidecars() {

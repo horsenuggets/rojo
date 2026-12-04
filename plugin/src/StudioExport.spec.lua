@@ -540,11 +540,8 @@ return function()
 		end
 	end)
 
-	it("captures reflection-missing Workspace Content and enums from each current getter", function()
+	it("captures Workspace Content and enums from each current getter", function()
 		const fields = { "ExplorerIconContent", "ReplicationFrequency", "ReplicationThroughput" }
-		for _, name in fields do
-			expect(RbxDom.findCanonicalPropertyDescriptor("Workspace", name)).to.equal(nil)
-		end
 		expect(Enum.ReplicationMode.Automatic.Value).to.equal(0)
 		const values = {}
 		const instance = setmetatable({

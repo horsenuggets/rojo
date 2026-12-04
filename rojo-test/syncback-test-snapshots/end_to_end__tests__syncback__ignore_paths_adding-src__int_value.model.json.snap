@@ -5,6 +5,13 @@ expression: src/int_value.model.json
 {
     "className": "IntValue",
     "properties": {
+        "Capabilities": {
+            "SecurityCapabilities": 0
+        },
+        "Sandboxed": false,
+        "SourceAssetId": -1,
+        "Tags": [],
         "Value": 1337
-    }
+    },
+    "attributes": {}
 }

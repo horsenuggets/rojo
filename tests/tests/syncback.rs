@@ -400,17 +400,18 @@ fn native_property_metadata_survives_export_build_and_reexport() {
         .unwrap();
         let guid = "{12345678-1234-1234-1234-123456789abc}";
         let source = "return 41\n";
-        let mut builder = InstanceBuilder::new("Folder").with_name("NativeProperties");
+        let authored = |class: &str, name: &str| {
+            InstanceBuilder::new(class)
+                .with_name(name)
+                .with_property("SerializedOverrides", BinaryString::from(Vec::new()))
+                .with_property("FutureBinary", BinaryString::from(Vec::new()))
+                .with_property("ExplorerIconContent", Content::none())
+                .with_property("EmptyUri", Content::from_uri(""))
+                .with_property("OrdinaryUri", Content::from_uri("rbxassetid://1"))
+        };
+        let mut builder = authored("Folder", "NativeProperties");
         for class in ["Folder", "NotARealClass"] {
-            builder = builder.with_child(
-                InstanceBuilder::new(class)
-                    .with_name(class)
-                    .with_property("SerializedOverrides", BinaryString::from(Vec::new()))
-                    .with_property("FutureBinary", BinaryString::from(Vec::new()))
-                    .with_property("ExplorerIconContent", Content::none())
-                    .with_property("EmptyUri", Content::from_uri(""))
-                    .with_property("OrdinaryUri", Content::from_uri("rbxassetid://1")),
-            );
+            builder = builder.with_child(authored(class, class));
         }
         builder =
             builder.with_child(InstanceBuilder::new("Part").with_property("Transparency", 0.0_f32));
@@ -427,11 +428,35 @@ fn native_property_metadata_survives_export_build_and_reexport() {
                 script = script.with_property("ScriptGuid", guid);
             }
             if directories {
-                script = script.with_child(InstanceBuilder::new("Folder").with_name("Child"));
+                script = script.with_child(authored("Folder", "Child"));
             }
             builder = builder.with_child(script);
         }
-        let dom = WeakDom::new(builder);
+        let mut dom = WeakDom::new(builder);
+        let no_guid = dom
+            .descendants()
+            .find(|instance| instance.name == "NoGuid")
+            .unwrap()
+            .referent();
+        let mut standalone = Vec::new();
+        rbx_binary::to_writer(&mut standalone, &dom, &[no_guid]).unwrap();
+        let standalone = rbx_binary::from_reader(standalone.as_slice()).unwrap();
+        let script = standalone
+            .get_by_ref(standalone.root().children()[0])
+            .unwrap();
+        assert!(!script.properties.contains_key(&ustr("ScriptGuid")));
+        assert_eq!(
+            script.properties[&ustr("Source")],
+            Variant::String(source.into())
+        );
+        // A mixed native column cannot invent the absent row's GUID. Keep that
+        // refusal separate from the fully authored export/build/reexport case.
+        let problem = rbx_binary::to_writer(Vec::new(), &dom, &[dom.root_ref()])
+            .unwrap_err()
+            .to_string();
+        assert!(problem.contains("ModuleScript.ScriptGuid"), "{problem}");
+        assert!(problem.contains("NoGuid"), "{problem}");
+        dom.destroy(no_guid);
         let input = temp.path().join("input.rbxm");
         rbx_binary::to_writer(fs::File::create(&input).unwrap(), &dom, &[dom.root_ref()]).unwrap();
         native_property_cli("syncback", &root, "--input", &input);
@@ -457,12 +482,12 @@ fn native_property_metadata_survives_export_build_and_reexport() {
                 );
             }
             assert_eq!(
-                metadata["properties"].get("SerializedOverrides").is_some(),
-                class == "NotARealClass",
-                "Only the concrete Folder default may omit the captured empty value."
+                metadata["properties"]["SerializedOverrides"],
+                serde_json::to_value(Variant::BinaryString(Vec::new().into())).unwrap(),
+                "Unknown concrete defaults must preserve the authored empty value."
             );
         }
-        for class in ["Script", "LocalScript", "ModuleScript", "NoGuid"] {
+        for class in ["Script", "LocalScript", "ModuleScript"] {
             let suffix = match class {
                 "Script" => "legacy.luau",
                 "LocalScript" => "local.luau",
@@ -482,16 +507,10 @@ fn native_property_metadata_survives_export_build_and_reexport() {
                 )
             };
             assert_eq!(fs::read_to_string(&script).unwrap(), source);
-            if class != "NoGuid" {
-                let metadata: serde_json::Value =
-                    serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
-                assert_eq!(metadata["properties"]["ScriptGuid"], guid);
-                assert!(metadata["properties"].get("Source").is_none());
-            } else if meta.exists() {
-                let metadata: serde_json::Value =
-                    serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
-                assert!(metadata["properties"].get("ScriptGuid").is_none());
-            }
+            let metadata: serde_json::Value =
+                serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+            assert_eq!(metadata["properties"]["ScriptGuid"], guid);
+            assert!(metadata["properties"].get("Source").is_none());
         }
         let rebuilt = temp.path().join("rebuilt.rbxm");
         native_property_cli("build", &root, "--output", &rebuilt);
@@ -514,20 +533,11 @@ fn native_property_metadata_survives_export_build_and_reexport() {
                     Variant::Content(Content::from_uri("rbxassetid://1")),
                 ),
             ] {
-                if class == "Folder" && property == "SerializedOverrides" {
-                    assert!(!instance.properties.contains_key(&ustr(property)));
-                    assert_eq!(
-                        rbx_reflection_database::get().unwrap().classes[class].default_properties
-                            [property],
-                        expected
-                    );
-                } else {
-                    assert_eq!(
-                        instance.properties.get(&ustr(property)),
-                        Some(&expected),
-                        "{class}.{property}"
-                    );
-                }
+                assert_eq!(
+                    instance.properties.get(&ustr(property)),
+                    Some(&expected),
+                    "{class}.{property}"
+                );
             }
         }
         for class in ["Script", "LocalScript", "ModuleScript"] {
@@ -612,16 +622,10 @@ fn native_property_project_nodes_replace_authored_values_with_empties_and_known_
         native_property_cli("syncback", &project, "--input", &input);
         let first = fs::read(&project).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&first).unwrap();
-        if class == "Folder" {
-            assert!(saved["tree"]["$properties"]
-                .get("SerializedOverrides")
-                .is_none());
-        } else {
-            assert_eq!(
-                saved["tree"]["$properties"]["SerializedOverrides"],
-                serde_json::to_value(Variant::BinaryString(Vec::new().into())).unwrap()
-            );
-        }
+        assert_eq!(
+            saved["tree"]["$properties"]["SerializedOverrides"],
+            serde_json::to_value(Variant::BinaryString(Vec::new().into())).unwrap()
+        );
         assert_eq!(
             saved["tree"]["$properties"]["FutureBinary"],
             serde_json::to_value(Variant::BinaryString(Vec::new().into())).unwrap()
@@ -633,21 +637,10 @@ fn native_property_project_nodes_replace_authored_values_with_empties_and_known_
         native_property_cli("build", &project, "--output", &rebuilt);
         let decoded = rbx_binary::from_reader(fs::File::open(&rebuilt).unwrap()).unwrap();
         let instance = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
-        if class == "Folder" {
-            assert!(!instance
-                .properties
-                .contains_key(&ustr("SerializedOverrides")));
-            assert_eq!(
-                rbx_reflection_database::get().unwrap().classes[class].default_properties
-                    ["SerializedOverrides"],
-                Variant::BinaryString(Vec::new().into())
-            );
-        } else {
-            assert_eq!(
-                instance.properties.get(&ustr("SerializedOverrides")),
-                Some(&Variant::BinaryString(Vec::new().into()))
-            );
-        }
+        assert_eq!(
+            instance.properties.get(&ustr("SerializedOverrides")),
+            Some(&Variant::BinaryString(Vec::new().into()))
+        );
         assert_eq!(
             instance.properties.get(&ustr("FutureBinary")),
             Some(&Variant::BinaryString(Vec::new().into()))
@@ -3244,12 +3237,14 @@ fn json_numeric_normalization_round_trip() {
         src,
         rbx_dom_weak::InstanceBuilder::new("NumberValue")
             .with_name("Default")
+            .with_property("Attributes", rbx_dom_weak::types::Attributes::new())
             .with_property("Value", 0.0_f64),
     );
     place.insert(
         src,
         rbx_dom_weak::InstanceBuilder::new("NumberValue")
             .with_name("NearDefault")
+            .with_property("Attributes", rbx_dom_weak::types::Attributes::new())
             .with_property("Value", 0.0000005_f64),
     );
     let input = dir.path().join("input.rbxm");
@@ -3274,7 +3269,7 @@ fn json_numeric_normalization_round_trip() {
     let first = sync(&input);
     let default: serde_json::Value =
         serde_json::from_str(&first["src/Default.model.json"]).unwrap();
-    assert!(default["properties"].get("Value").is_none());
+    assert_eq!(default["properties"]["Value"].as_f64(), Some(0.0));
     let near_default: serde_json::Value =
         serde_json::from_str(&first["src/NearDefault.model.json"]).unwrap();
     assert_eq!(
@@ -4397,12 +4392,14 @@ fn script_suffix_migration_review_regressions() {
                                 serde_json::json!({"LuaSourceContainer":["RunContext"]});
                             expected = vec![("Boot", "Script", "return 2", Some("Client"))];
                         }
-                        dom.insert(
-                            parent,
-                            InstanceBuilder::new("Script")
-                                .with_name("Boot")
-                                .with_property("Source", "return 2"),
-                        );
+                        let mut script = InstanceBuilder::new("Script")
+                            .with_name("Boot")
+                            .with_property("Source", "return 2");
+                        if case == "fixed" {
+                            script = script
+                                .with_property("RunContext", Enum::from_u32(contexts["Legacy"]));
+                        }
+                        dom.insert(parent, script);
                     }
                     "ignored_leaf_context"
                     | "ignored_init_context"
