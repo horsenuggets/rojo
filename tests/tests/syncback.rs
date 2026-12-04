@@ -449,11 +449,47 @@ fn native_property_metadata_survives_export_build_and_reexport() {
             script.properties[&ustr("Source")],
             Variant::String(source.into())
         );
-        // A mixed native column cannot invent the absent row's GUID. Keep that
-        // refusal separate from the fully authored export/build/reexport case.
-        let problem = rbx_binary::to_writer(Vec::new(), &dom, &[dom.root_ref()])
+        // Capturing this concrete class activates its existing explicit empty-GUID
+        // policy. Authored GUIDs remain exact, and missing policy evidence must refuse.
+        let database = rbx_reflection_database::get().unwrap();
+        let guid_default = &database.classes["ModuleScript"].default_properties["ScriptGuid"];
+        assert!(database.classes["ModuleScript"]
+            .policy_default_properties
+            .contains("ScriptGuid"));
+        assert_eq!(guid_default, &Variant::String(String::new()));
+        let mut mixed = Vec::new();
+        rbx_binary::to_writer(&mut mixed, &dom, &[dom.root_ref()]).unwrap();
+        let mixed = rbx_binary::from_reader(mixed.as_slice()).unwrap();
+        for name in ["ModuleScript", "NoGuid"] {
+            let script = mixed
+                .descendants()
+                .find(|instance| instance.name == name)
+                .unwrap();
+            let expected = if name == "NoGuid" {
+                guid_default.clone()
+            } else {
+                Variant::String(guid.into())
+            };
+            assert_eq!(script.properties.get(&ustr("ScriptGuid")), Some(&expected));
+            assert_eq!(
+                script.properties.get(&ustr("Source")),
+                Some(&Variant::String(source.into()))
+            );
+        }
+        let mut unavailable = database.clone();
+        unavailable
+            .classes
+            .get_mut("ModuleScript")
+            .unwrap()
+            .default_properties
+            .remove("ScriptGuid");
+        let mut rejected = Vec::new();
+        let problem = rbx_binary::Serializer::new()
+            .reflection_database(&unavailable)
+            .serialize(&mut rejected, &dom, &[dom.root_ref()])
             .unwrap_err()
             .to_string();
+        assert!(rejected.is_empty());
         assert!(problem.contains("ModuleScript.ScriptGuid"), "{problem}");
         assert!(problem.contains("NoGuid"), "{problem}");
         dom.destroy(no_guid);

@@ -31,6 +31,15 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.24`
+
+* Used verified concrete defaults for mixed ModuleScript and MaterialVariant property
+  columns without replacing authored values or borrowing unavailable defaults. The CLI
+  and plugin share the same maintained DOM revision and freshly captured database.
+* Kept null object-backed Content distinct from genuine None during binary decoding.
+  Empty material Content defaults require original property evidence, matching native
+  values, and unchanged post-byte guards; unsupported and unproved values remain withheld.
+
 ## `7.7.1-horse.2.23`
 
 * Added exact direct-child preservation boundaries for explicit filesystem-to-Studio
