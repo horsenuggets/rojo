@@ -49,6 +49,7 @@ type CommitHook = Box<dyn FnOnce(&Vfs)>;
 thread_local! {
     static BEFORE_PROPERTY_COMMIT: std::cell::RefCell<Option<CommitHook>> = Default::default();
     static AFTER_PROPERTY_COMMIT: std::cell::RefCell<Option<CommitHook>> = Default::default();
+    static AFTER_REMOVAL_COMMIT: std::cell::RefCell<Option<CommitHook>> = Default::default();
     static AFTER_RELOCATION_COMMIT: std::cell::RefCell<Option<CommitHook>> = Default::default();
     static AFTER_ADDITION_COMMIT: std::cell::RefCell<Option<CommitHook>> = Default::default();
     static DEPENDENCY_CANONICALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3186,7 +3187,29 @@ impl JobThreadContext {
                 );
             }
             let removed: HashSet<Ref> = patch_set.removed_instances.iter().copied().collect();
-            for &id in &patch_set.removed_instances {
+            // Capture ancestry before accepted shared-file deletions update the tree.
+            // A selected ancestor takes its selected descendants with it in either order.
+            let removals: Vec<_> = patch_set
+                .removed_instances
+                .iter()
+                .map(|&id| {
+                    let mut ancestor = tree.get_instance(id).map(|instance| instance.parent());
+                    let mut removed_ancestor = None;
+                    while let Some(parent) = ancestor.and_then(|parent| tree.get_instance(parent)) {
+                        if removed.contains(&parent.id()) {
+                            removed_ancestor = Some(parent.id());
+                            break;
+                        }
+                        ancestor = Some(parent.parent());
+                    }
+                    (id, removed_ancestor)
+                })
+                .collect();
+            for (id, removed_ancestor) in removals {
+                if let Some(ancestor) = removed_ancestor {
+                    with_ancestors.push((id, ancestor));
+                    continue;
+                }
                 if let Some(reason) = package_block(&tree, id, true) {
                     log::warn!(
                         "Skipping package removal for {id}. {reason}. Studio was left unchanged"
@@ -3197,23 +3220,6 @@ impl JobThreadContext {
                         property: None,
                         message: reason,
                     });
-                    continue;
-                }
-                // Deleting a descendant first, then its ancestor, arrives as one
-                // batch. The ancestor's removal takes the descendant with it, and
-                // removing the descendant first would make the ancestor look
-                // changed on disk.
-                let mut ancestor = tree.get_instance(id).map(|instance| instance.parent());
-                let mut removed_ancestor = None;
-                while let Some(parent) = ancestor.and_then(|parent| tree.get_instance(parent)) {
-                    if removed.contains(&parent.id()) {
-                        removed_ancestor = Some(parent.id());
-                        break;
-                    }
-                    ancestor = Some(parent.parent());
-                }
-                if let Some(ancestor) = removed_ancestor {
-                    with_ancestors.push((id, ancestor));
                     continue;
                 }
                 let retained_move_failed = tree.get_instance(id).is_some()
@@ -3244,6 +3250,10 @@ impl JobThreadContext {
                     });
                     continue;
                 }
+                let removal_context = WriteContext {
+                    stale: self.removal_is_stale(&tree, id, &context, &messages),
+                    ..context
+                };
                 // An instance inside a model file is removed by rewriting the
                 // model without it.
                 if let Some(StoredIn::Model(model)) = stored_in(&tree, id) {
@@ -3251,19 +3261,21 @@ impl JobThreadContext {
                     // Like any other write, a disk change Studio hasn't seen wins
                     // under Filesystem authority and is caught up with first under
                     // Studio authority. Returns whether the instance is gone.
+                    let mut departed_parents = HashSet::new();
                     let result = (|| -> anyhow::Result<bool> {
                         if !self.catch_up_stored(
                             &mut tree,
                             stored,
-                            &context,
+                            &removal_context,
                             &mut messages,
                             None,
                         )? {
                             return Ok(false);
                         }
-                        if tree.get_instance(id).is_none() {
+                        let Some(instance) = tree.get_instance(id) else {
                             return Ok(true);
-                        }
+                        };
+                        let parent = instance.parent();
                         let mut copy = StoredCopy::new(&tree, stored);
                         let removed = copy
                             .copy_of(id)
@@ -3271,6 +3283,7 @@ impl JobThreadContext {
                         copy.delete(removed);
                         let written = self.write_stored(&tree, stored, copy)?;
                         errors.extend(Self::apply_stored(&mut tree, written, &[]));
+                        departed_parents.insert(parent);
                         Ok(true)
                     })();
                     let restore = match result {
@@ -3281,6 +3294,7 @@ impl JobThreadContext {
                             messages.push(
                                 AppliedPatchSet {
                                     removed: vec![id],
+                                    departed_parents,
                                     ..AppliedPatchSet::new()
                                 },
                                 &tree,
@@ -3315,8 +3329,13 @@ impl JobThreadContext {
                     continue;
                 }
                 if let Some(owner) = inline_owner(&tree, id) {
-                    let removal =
-                        self.remove_inline_instance(&mut tree, id, owner, &context, &mut messages);
+                    let removal = self.remove_inline_instance(
+                        &mut tree,
+                        id,
+                        owner,
+                        &removal_context,
+                        &mut messages,
+                    );
                     let latest = match removal {
                         Ok(InlineRemoval::Removed) => {
                             accepted.removed_instances.push(id);
@@ -3374,7 +3393,7 @@ impl JobThreadContext {
                 let holder = tree
                     .get_instance(id)
                     .and_then(|instance| self.children_directory(&tree, instance.parent()).ok());
-                match self.remove_instance(&tree, id, &context) {
+                match self.remove_instance(&tree, id, &removal_context) {
                     Ok(Some(snapshot)) => {
                         if let Some(instance) = tree.get_instance(id) {
                             deletion_conflicts.push(PatchAdd {
@@ -3382,12 +3401,15 @@ impl JobThreadContext {
                                 instance: snapshot.clone(),
                             });
                             let disk_patch = compute_patch_set(Some(snapshot), &tree, id);
-                            self.apply_patch_with_source_baselines(&mut tree, disk_patch);
+                            let applied =
+                                self.apply_patch_with_source_baselines(&mut tree, disk_patch);
+                            messages.observe_filesystem(&applied);
                             // Studio already removed this subtree. Re-send it without replacing
                             // the server's instances, preserving IDs and reference targets.
                             messages.push_correction(AppliedPatchSet {
                                 removed: vec![id],
                                 added: vec![id],
+                                departed_parents: applied.departed_parents,
                                 updated: Vec::new(),
                                 ..AppliedPatchSet::new()
                             });
@@ -3418,10 +3440,13 @@ impl JobThreadContext {
                                         instance: snapshot.clone(),
                                     });
                                     let disk_patch = compute_patch_set(Some(snapshot), &tree, id);
-                                    self.apply_patch_with_source_baselines(&mut tree, disk_patch);
+                                    let applied = self
+                                        .apply_patch_with_source_baselines(&mut tree, disk_patch);
+                                    messages.observe_filesystem(&applied);
                                     messages.push_correction(AppliedPatchSet {
                                         removed: vec![id],
                                         added: vec![id],
+                                        departed_parents: applied.departed_parents,
                                         updated: Vec::new(),
                                         ..AppliedPatchSet::new()
                                     });
@@ -3450,9 +3475,8 @@ impl JobThreadContext {
                 break;
             }
         }
-        // Saved updates were applied as they were written, so a later update in
-        // the batch sees them. Removals wait until here, since a removed parent
-        // must still be known while its removed children are handled.
+        // Shared-file removals already updated the tree for later sibling writes.
+        // Apply the remaining file and directory removals now.
         if !accepted.removed_instances.is_empty() {
             // Removing an ancestor also removes its descendants, so only what's
             // still in the tree is removed here.
@@ -3945,6 +3969,9 @@ impl JobThreadContext {
                                 .filesystem_structural_changes
                                 .extend(messages.filesystem_structural_changes);
                             publications
+                                .filesystem_departed_parents
+                                .extend(messages.filesystem_departed_parents);
+                            publications
                                 .hidden_properties
                                 .extend(messages.hidden_properties);
                             for (patch, origin) in messages.entries {
@@ -4170,6 +4197,43 @@ impl JobThreadContext {
         Ok(None)
     }
 
+    fn removal_is_stale(
+        &self,
+        tree: &RojoTree,
+        id: Ref,
+        context: &WriteContext,
+        messages: &WriteMessages,
+    ) -> bool {
+        let Some(cursor) = context.cursor else {
+            return true;
+        };
+        let Some(instance) = tree.get_instance(id) else {
+            return true;
+        };
+        // Removing a subtree depends on all its contents and its ancestry, not on
+        // unrelated publications while Studio waits to flush the deletion batch.
+        let owners: HashSet<Ref> = tree.descendants(id).map(|instance| instance.id()).collect();
+        let mut targets = owners.clone();
+        let mut ancestor = Some(instance.parent());
+        while let Some(instance) = ancestor.and_then(|parent| tree.get_instance(parent)) {
+            targets.insert(instance.id());
+            ancestor = Some(instance.parent());
+        }
+        messages
+            .filesystem_properties
+            .iter()
+            .any(|(owner, _)| owners.contains(owner))
+            || !messages.filesystem_structural_changes.is_disjoint(&targets)
+            || !messages.filesystem_departed_parents.is_disjoint(&owners)
+            || (context.stale
+                && self.message_queue.has_unproven_changes_touching(
+                    cursor,
+                    &targets,
+                    &owners,
+                    context.causal.predecessor,
+                ))
+    }
+
     /// Decides whether the files of `id` can be deleted, without deleting
     /// anything, so a move can check before it writes its destination.
     fn check_removal(
@@ -4298,12 +4362,47 @@ impl JobThreadContext {
                 }
                 continue;
             }
-            match staged.write_single_file_to_vfs(
-                self.project().folder_location(),
-                &self.vfs,
-                &expected,
-            ) {
-                Ok(()) => return Ok(InlineRemoval::Removed),
+            let project = self.project();
+            let base = project.folder_location();
+            let instance = tree.get_instance(owner).unwrap();
+            let owner_context = &instance.metadata().context;
+            let Some(InstigatingSource::Path(source)) = &instance.metadata().instigating_source
+            else {
+                anyhow::bail!("The owning directory has no filesystem source");
+            };
+            let mut inputs = expected.clone();
+            if owner_context.require_context.is_some() {
+                let paths = import_input_paths(
+                    staged.added_files().into_iter().map(|path| base.join(path)),
+                );
+                for (path, bytes) in FsSnapshot::capture_file_contents(&paths, &self.vfs)? {
+                    inputs.entry(path).or_insert(bytes);
+                }
+            }
+            let own_vfs = expected_filesystem(&inputs, Some(&staged), base)?;
+            let written = snapshot_shallow_from_vfs(owner_context, &own_vfs, source)?
+                .context("The rewritten owner is not visible in staged output")?;
+            match staged.write_single_file_to_vfs(base, &self.vfs, &expected) {
+                Ok(()) => {
+                    #[cfg(test)]
+                    AFTER_REMOVAL_COMMIT.with_borrow_mut(|hook| {
+                        if let Some(hook) = hook.take() {
+                            hook(&self.vfs);
+                        }
+                    });
+                    // Only staged bytes belong to this write. A competing live edit
+                    // must still differ from the tree when the next deletion checks it.
+                    // Remove the known ID first so duplicate names cannot pair the
+                    // surviving snapshot with the instance Studio actually deleted.
+                    let removal = PatchSet {
+                        removed_instances: vec![id],
+                        ..PatchSet::new()
+                    };
+                    messages.push(self.apply_patch_with_source_baselines(tree, removal), tree);
+                    let patch = compute_shallow_patch_set(Some(written), tree, owner);
+                    messages.push(self.apply_patch_with_source_baselines(tree, patch), tree);
+                    return Ok(InlineRemoval::Removed);
+                }
                 // The file changed after the last read, which is the same race.
                 Err(err)
                     if authority == WriteAuthority::Studio
@@ -5442,12 +5541,13 @@ impl JobThreadContext {
                 }
             }
         }
-        if tree.get_instance(id).is_none() {
+        let Some(instance) = tree.get_instance(id) else {
             if context.authority == WriteAuthority::Studio {
                 outcome.errors.push(removed_on_disk(id));
             }
             return;
-        }
+        };
+        let previous_parent = instance.parent();
         match self.persist_stored_move(tree, update, context) {
             Ok(unsaved) => {
                 let instance = tree.get_instance(id);
@@ -5456,9 +5556,14 @@ impl JobThreadContext {
                     changed_name: update.changed_name.clone(),
                     ..empty_update(id)
                 };
-                outcome
-                    .messages
-                    .push(saved_change_message(tree, &moved), tree);
+                let mut publication = saved_change_message(tree, &moved);
+                if moved
+                    .changed_parent
+                    .is_some_and(|parent| parent != previous_parent)
+                {
+                    publication.departed_parents.insert(previous_parent);
+                }
+                outcome.messages.push(publication, tree);
                 outcome.accepted.updated_instances.push(moved);
                 outcome.errors.extend(unsaved);
                 persist_remaining(tree, outcome);
@@ -7631,6 +7736,7 @@ struct WriteMessages {
     filesystem_properties: HashSet<(Ref, Ustr)>,
     hidden_properties: HashMap<(Ref, Ustr), Option<Variant>>,
     filesystem_structural_changes: HashSet<Ref>,
+    filesystem_departed_parents: HashSet<Ref>,
     structural_changes: HashSet<Ref>,
 }
 
@@ -7675,8 +7781,11 @@ impl WriteMessages {
                 actual.updated.push(observed);
             }
         }
-        self.observe_filesystem(&actual);
         let publication = apply_patch_set(tree, patch);
+        actual
+            .departed_parents
+            .clone_from(&publication.departed_parents);
+        self.observe_filesystem(&actual);
         for update in &publication.updated {
             for property in update.changed_properties.keys() {
                 self.hidden_properties.remove(&(update.id, *property));
@@ -7781,6 +7890,8 @@ impl WriteMessages {
     }
 
     fn observe_filesystem(&mut self, patch: &AppliedPatchSet) {
+        self.filesystem_departed_parents
+            .extend(&patch.departed_parents);
         self.structural_changes.extend(structural_targets(patch));
         self.filesystem_structural_changes
             .extend(structural_targets(patch));
@@ -8420,6 +8531,12 @@ fn has_inline_children(tree: &RojoTree, id: Ref) -> bool {
 /// with one Studio edit applied, so the file can be rewritten whole. Children
 /// that have files of their own are left out and keep those files.
 fn inline_subtree(tree: &RojoTree, owner: Ref, edit: &InlineEdit) -> WeakDom {
+    if let InlineEdit::Remove(id) = edit {
+        let mut copy = StoredCopy::new(tree, StoredIn::Inline(owner));
+        copy.delete(copy.copy_of(*id).unwrap());
+        link_outside_refs(tree, &mut copy.dom, &copy.ids);
+        return copy.dom;
+    }
     let builder = |id: Ref| {
         let instance = tree.get_instance(id).unwrap();
         let (name, properties) = match edit {
@@ -8438,8 +8555,7 @@ fn inline_subtree(tree: &RojoTree, owner: Ref, edit: &InlineEdit) -> WeakDom {
     let mut pending = vec![(owner, dom.root_ref())];
     while let Some((source, destination)) = pending.pop() {
         for &child in tree.get_instance(source).unwrap().children() {
-            let removed = matches!(edit, InlineEdit::Remove(target) if *target == child);
-            if removed || (source == owner && inline_owner(tree, child) != Some(owner)) {
+            if source == owner && inline_owner(tree, child) != Some(owner) {
                 continue;
             }
             let copy = dom.insert(destination, builder(child));
@@ -23469,6 +23585,475 @@ mod tests {
     }
 
     #[test]
+    fn deletions_accept_unrelated_publications_since_their_cursor() {
+        for storage in ["directory", "inline", "model"] {
+            let (job, id, owner) = match storage {
+                "directory" => {
+                    let (job, id) = part_job();
+                    (job, id, None)
+                }
+                "inline" => {
+                    let (job, owner) = inline_job();
+                    let id = find(&job, &["Base"]);
+                    (job, id, Some(owner))
+                }
+                "model" => {
+                    let (job, owner, id) = model_job();
+                    (job, id, Some(owner))
+                }
+                _ => unreachable!(),
+            };
+            let cursor = job.message_queue.cursor();
+            job.message_queue.push_messages(&[AppliedPatchSet {
+                updated: vec![AppliedPatchUpdate {
+                    changed_properties: UstrMap::from_iter([(
+                        ustr("Transparency"),
+                        Some(Variant::Float32(0.5)),
+                    )]),
+                    ..AppliedPatchUpdate::new(Ref::new())
+                }],
+                ..AppliedPatchSet::new()
+            }]);
+            let (accepted, conflicts, errors) = job.handle_tree_event_at_cursor(
+                PatchSet {
+                    removed_instances: vec![id],
+                    ..PatchSet::new()
+                },
+                Some(cursor),
+                WriteAuthority::Filesystem,
+            );
+            assert!(errors.is_empty(), "{storage} {errors:?}");
+            assert_eq!(conflicts, PatchSet::new(), "{storage}");
+            assert_eq!(accepted.removed_instances, vec![id], "{storage}");
+            assert!(
+                job.tree.lock().unwrap().get_instance(id).is_none(),
+                "{storage}"
+            );
+            if let Some(owner) = owner {
+                assert_disk_matches_server(&job, owner);
+            } else {
+                assert!(!exists(&job, "/project/Part"));
+            }
+        }
+    }
+
+    #[test]
+    fn deletions_restore_subtrees_changed_since_their_cursor() {
+        for storage in ["directory", "inline", "model"] {
+            let (job, id, owner, path, contents) = match storage {
+                "directory" => {
+                    let (job, id) = part_job();
+                    (job, id, None, "/project/Part/init.meta.json", r#"{"className":"Part","properties":{"Transparency":0.75,"CanCollide":false}}"#.to_owned())
+                }
+                "inline" => {
+                    let (job, owner) = inline_job();
+                    let id = find(&job, &["Base"]);
+                    (
+                        job,
+                        id,
+                        Some(owner),
+                        "/project/Props/init.meta.json",
+                        INLINE_META.replace(r#""Transparency": 0.25"#, r#""Transparency": 0.75"#),
+                    )
+                }
+                "model" => {
+                    let (job, owner, id) = model_job();
+                    (job, id, Some(owner), "/project/src/Extra.model.json", r#"{"className":"Folder","id":"extra-id","children":[{"className":"Part","name":"Child","properties":{"Transparency":0.75}}]}"#.to_owned())
+                }
+                _ => unreachable!(),
+            };
+            let cursor = job.message_queue.cursor();
+            job.vfs.write(path, contents).unwrap();
+            job.handle_vfs_event(VfsEvent::Write(PathBuf::from(path)));
+            assert_ne!(job.message_queue.cursor(), cursor, "{storage}");
+            let before = job.vfs.read(path).unwrap();
+            let (accepted, conflicts, errors) = job.handle_tree_event_at_cursor(
+                PatchSet {
+                    removed_instances: vec![id],
+                    ..PatchSet::new()
+                },
+                Some(cursor),
+                WriteAuthority::Filesystem,
+            );
+            assert!(errors.is_empty(), "{storage} {errors:?}");
+            assert!(accepted.removed_instances.is_empty(), "{storage}");
+            assert_eq!(conflicts.added_instances.len(), 1, "{storage}");
+            assert_eq!(job.vfs.read(path).unwrap(), before, "{storage}");
+            assert!(
+                job.tree.lock().unwrap().get_instance(id).is_some(),
+                "{storage}"
+            );
+            if let Some(owner) = owner {
+                assert_disk_matches_server(&job, owner);
+            }
+        }
+    }
+
+    #[test]
+    fn pending_deletions_track_departed_descendants_without_blocking_unrelated_removals() {
+        for departure in ["remove", "move", "unrelated"] {
+            let mut meta = serde_json::json!({
+                "className": "Folder",
+                "children": [
+                    {"className": "Folder", "name": "Nested", "children": [
+                        {"className": "Folder", "name": "Deep", "id": "deep-id"}
+                    ]},
+                    {"className": "Folder", "name": "Sibling"}
+                ]
+            });
+            let (job, owner) = inline_job_with_meta(&meta.to_string());
+            let nested = find(&job, &["Nested"]);
+            let cursor = job.message_queue.cursor();
+            if departure == "unrelated" {
+                meta["children"].as_array_mut().unwrap().pop();
+            } else {
+                let deep = meta["children"][0]["children"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                if departure == "move" {
+                    meta["children"].as_array_mut().unwrap().push(deep);
+                }
+            }
+            let path = "/project/Props/init.meta.json";
+            job.vfs.write(path, meta.to_string()).unwrap();
+            job.handle_vfs_event(VfsEvent::Write(PathBuf::from(path)));
+            assert_ne!(job.message_queue.cursor(), cursor, "{departure}");
+            let (accepted, conflicts, errors) = job.handle_tree_event_at_cursor(
+                PatchSet {
+                    removed_instances: vec![nested],
+                    ..PatchSet::new()
+                },
+                Some(cursor),
+                WriteAuthority::Filesystem,
+            );
+            assert!(errors.is_empty(), "{departure} {errors:?}");
+            let deleted = departure == "unrelated";
+            assert_eq!(
+                accepted.removed_instances.contains(&nested),
+                deleted,
+                "{departure}"
+            );
+            assert_eq!(conflicts.added_instances.is_empty(), deleted, "{departure}");
+            assert_eq!(
+                job.tree.lock().unwrap().get_instance(nested).is_none(),
+                deleted,
+                "{departure}"
+            );
+            if departure == "move" {
+                find(&job, &["Deep"]);
+            }
+            assert_disk_matches_server(&job, owner);
+        }
+    }
+
+    #[test]
+    fn deletion_publication_missing_deletion_targets_return_errors() {
+        let (job, _) = part_job();
+        let missing = Ref::new();
+        let (accepted, conflicts, errors) = job.handle_tree_event_at_cursor(
+            PatchSet {
+                removed_instances: vec![missing],
+                ..PatchSet::new()
+            },
+            Some(job.message_queue.cursor()),
+            WriteAuthority::Filesystem,
+        );
+        assert_eq!(accepted, PatchSet::new());
+        assert_eq!(conflicts, PatchSet::new());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains("unknown instance"), "{errors:?}");
+        assert!(job.tree.lock().is_ok());
+    }
+
+    #[test]
+    fn deletion_publication_directory_restorations_retain_filesystem_effects() {
+        for first_authority in [WriteAuthority::Filesystem, WriteAuthority::Studio] {
+            let (job, id) = part_job();
+            let cursor = job.message_queue.cursor();
+            let path = "/project/Part/init.meta.json";
+            job.vfs
+                .write(
+                    path,
+                    r#"{"className":"Part","properties":{"Transparency":0.75,"CanCollide":false}}"#,
+                )
+                .unwrap();
+            let error_path = first_authority == WriteAuthority::Studio;
+            if error_path {
+                job.vfs.write("/project/Part/notes.txt", "keep me").unwrap();
+            }
+            let deletion = PatchSet {
+                removed_instances: vec![id],
+                ..PatchSet::new()
+            };
+            let (accepted, conflicts, errors) =
+                job.handle_tree_event_at_cursor(deletion.clone(), Some(cursor), first_authority);
+            assert!(accepted.removed_instances.is_empty());
+            assert_eq!(conflicts.added_instances.len(), 1);
+            assert_eq!(errors.len(), usize::from(error_path), "{errors:?}");
+            if error_path {
+                job.vfs.remove_file("/project/Part/notes.txt").unwrap();
+            }
+            let before = job.vfs.read(path).unwrap();
+            let (accepted, conflicts, errors) =
+                job.handle_tree_event_at_cursor(deletion, Some(cursor), WriteAuthority::Filesystem);
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(accepted.removed_instances.is_empty());
+            assert_eq!(conflicts.added_instances.len(), 1);
+            assert_eq!(job.vfs.read(path).unwrap(), before);
+            assert!(job.tree.lock().unwrap().get_instance(id).is_some());
+        }
+    }
+
+    #[test]
+    fn deletion_publication_shared_file_studio_departures_block_competing_parent_deletions() {
+        for storage in ["inline", "model"] {
+            for departure in ["remove", "move", "unrelated"] {
+                for acknowledged in [false, true] {
+                    let meta = serde_json::json!({
+                        "className": "Folder",
+                        "children": [
+                            {"className": "Folder", "name": "Nested", "children": [
+                                {"className": "Folder", "name": "Deep"}
+                            ]},
+                            {"className": "Folder", "name": "Sibling"}
+                        ]
+                    });
+                    let (job, owner, prefix) = if storage == "inline" {
+                        let (job, owner) = inline_job_with_meta(&meta.to_string());
+                        (job, owner, Vec::new())
+                    } else {
+                        let (job, _) = script_job(
+                            vec![(
+                                "src",
+                                VfsSnapshot::dir([(
+                                    "Extra.model.json",
+                                    VfsSnapshot::file(meta.to_string()),
+                                )]),
+                            )],
+                            "/project/src",
+                        );
+                        let owner = find(&job, &["Extra"]);
+                        (job, owner, vec!["Extra"])
+                    };
+                    let nested = find(&job, &[prefix.as_slice(), &["Nested"]].concat());
+                    let deep = find(&job, &[prefix.as_slice(), &["Nested", "Deep"]].concat());
+                    let sibling = find(&job, &[prefix.as_slice(), &["Sibling"]].concat());
+                    let cursor = job.message_queue.cursor();
+                    let edit = if departure == "move" {
+                        PatchSet {
+                            updated_instances: vec![PatchUpdate {
+                                changed_parent: Some(owner),
+                                ..empty_update(deep)
+                            }],
+                            ..PatchSet::new()
+                        }
+                    } else {
+                        PatchSet {
+                            removed_instances: vec![if departure == "unrelated" {
+                                sibling
+                            } else {
+                                deep
+                            }],
+                            ..PatchSet::new()
+                        }
+                    };
+                    let ((accepted, conflicts, errors), proof) = job.handle_write_with_operation(
+                        edit,
+                        &HashMap::new(),
+                        Some(cursor),
+                        WriteAuthority::Filesystem,
+                        CausalWrite {
+                            operation_id: Some("shared-departure"),
+                            ..CausalWrite::default()
+                        },
+                    );
+                    let proof = proof.unwrap();
+                    assert!(errors.is_empty(), "{storage} {departure} {errors:?}");
+                    assert_eq!(conflicts, PatchSet::new(), "{storage} {departure}");
+                    assert_ne!(accepted, PatchSet::new(), "{storage} {departure}");
+                    let ((accepted, conflicts, errors), _) = job.handle_write_with_operation(
+                        PatchSet {
+                            removed_instances: vec![nested],
+                            ..PatchSet::new()
+                        },
+                        &HashMap::new(),
+                        Some(cursor),
+                        WriteAuthority::Filesystem,
+                        CausalWrite {
+                            operation_id: Some("parent-deletion"),
+                            predecessor: acknowledged.then_some(proof.as_str()),
+                            ..CausalWrite::default()
+                        },
+                    );
+                    assert!(errors.is_empty(), "{storage} {departure} {errors:?}");
+                    let deleted = acknowledged || departure == "unrelated";
+                    assert_eq!(
+                        accepted.removed_instances.contains(&nested),
+                        deleted,
+                        "{storage} {departure} acknowledged {acknowledged}"
+                    );
+                    assert_eq!(
+                        conflicts.added_instances.is_empty(),
+                        deleted,
+                        "{storage} {departure}"
+                    );
+                    assert_eq!(
+                        job.tree.lock().unwrap().get_instance(nested).is_none(),
+                        deleted,
+                        "{storage} {departure}"
+                    );
+                    assert_disk_matches_server(&job, owner);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_nested_deletions_preserve_selected_ancestry_in_either_order() {
+        for ancestor_first in [false, true] {
+            let (job, owner) = inline_job();
+            let nested = find(&job, &["Nested"]);
+            let deep = find(&job, &["Nested", "Deep"]);
+            let sibling = find(&job, &["Sibling"]);
+            let ids = if ancestor_first {
+                vec![nested, deep, sibling]
+            } else {
+                vec![deep, nested, sibling]
+            };
+            let (accepted, conflicts, errors) = job.handle_tree_event(PatchSet {
+                removed_instances: ids,
+                ..PatchSet::new()
+            });
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(conflicts, PatchSet::new());
+            assert_eq!(accepted.removed_instances.len(), 3);
+            let base = find(&job, &["Base"]);
+            let pointer = find(&job, &["Pointer"]);
+            let tree = job.tree.lock().unwrap();
+            for id in [nested, deep, sibling] {
+                assert!(accepted.removed_instances.contains(&id));
+                assert!(tree.get_instance(id).is_none());
+            }
+            assert_eq!(
+                tree.get_instance(pointer).unwrap().properties()[&ustr("Value")],
+                Variant::Ref(base)
+            );
+            drop(tree);
+            assert_disk_matches_server(&job, owner);
+        }
+    }
+
+    #[test]
+    fn inline_sibling_deletions_share_their_accepted_disk_state() {
+        let (job, owner) = inline_job();
+        let ids = vec![find(&job, &["Base"]), find(&job, &["Sibling"])];
+        let (accepted, conflicts, errors) = job.handle_tree_event(PatchSet {
+            removed_instances: ids.clone(),
+            ..PatchSet::new()
+        });
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(conflicts, PatchSet::new(), "{}", read_props_meta(&job));
+        assert_eq!(accepted.removed_instances, ids, "{}", read_props_meta(&job));
+        let tree = job.tree.lock().unwrap();
+        for id in ids {
+            assert!(tree.get_instance(id).is_none());
+        }
+        drop(tree);
+        assert_disk_matches_server(&job, owner);
+        let children = read_props_meta(&job)["children"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(children
+            .iter()
+            .all(|child| child["name"] != "Base" && child["name"] != "Sibling"));
+        let pointer = children
+            .iter()
+            .find(|child| child["name"] == "Pointer")
+            .unwrap();
+        assert!(pointer["attributes"]["Rojo_Target_Value"].is_null());
+    }
+
+    #[test]
+    fn inline_sibling_deletions_preserve_edits_after_the_first_commit() {
+        let (job, owner) = inline_job();
+        let base = find(&job, &["Base"]);
+        let sibling = find(&job, &["Sibling"]);
+        AFTER_REMOVAL_COMMIT.with_borrow_mut(|hook| {
+            *hook = Some(Box::new(|vfs| {
+                let path = "/project/Props/init.meta.json";
+                let mut meta: serde_json::Value =
+                    serde_json::from_slice(&vfs.read(path).unwrap()).unwrap();
+                let sibling = meta["children"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|child| child["name"] == "Sibling")
+                    .unwrap();
+                sibling["properties"] = serde_json::json!({"Transparency": 0.9});
+                vfs.write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+            }));
+        });
+        let (accepted, conflicts, errors) = job.handle_tree_event(PatchSet {
+            removed_instances: vec![base, sibling],
+            ..PatchSet::new()
+        });
+        AFTER_REMOVAL_COMMIT.with_borrow(|hook| assert!(hook.is_none()));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(accepted.removed_instances, vec![base]);
+        assert_eq!(conflicts.added_instances.len(), 1);
+        let tree = job.tree.lock().unwrap();
+        assert!(tree.get_instance(base).is_none());
+        assert_eq!(
+            tree.get_instance(sibling).unwrap().properties()[&ustr("Transparency")],
+            Variant::Float32(0.9)
+        );
+        drop(tree);
+        assert_disk_matches_server(&job, owner);
+    }
+
+    #[test]
+    fn inline_deletions_keep_duplicate_siblings_under_their_original_ids() {
+        let (job, owner) = inline_job_with_meta(
+            r#"{"className":"Folder","children":[
+                {"className":"Folder","name":"Repeated","attributes":{"Branch":"First"}},
+                {"className":"Folder","name":"Repeated","attributes":{"Branch":"Second"}}
+            ]}"#,
+        );
+        let siblings: Vec<_> = {
+            let tree = job.tree.lock().unwrap();
+            tree.get_instance(owner)
+                .unwrap()
+                .children()
+                .iter()
+                .copied()
+                .filter(|id| tree.get_instance(*id).unwrap().name() == "Repeated")
+                .collect()
+        };
+        let (accepted, conflicts, errors) = job.handle_tree_event(PatchSet {
+            removed_instances: vec![siblings[0]],
+            ..PatchSet::new()
+        });
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(conflicts, PatchSet::new());
+        assert_eq!(accepted.removed_instances, vec![siblings[0]]);
+        let tree = job.tree.lock().unwrap();
+        assert!(tree.get_instance(siblings[0]).is_none());
+        let remaining = tree.get_instance(siblings[1]).unwrap();
+        let Variant::Attributes(attributes) = &remaining.properties()[&ustr("Attributes")] else {
+            panic!("The surviving sibling has no attributes.");
+        };
+        assert_eq!(
+            attributes.get("Branch"),
+            Some(&Variant::String("Second".into()))
+        );
+        drop(tree);
+        assert_disk_matches_server(&job, owner);
+    }
+
+    #[test]
     fn serialization_failure_restores_requested_studio_values() {
         let (job, id) = part_job();
         Arc::get_mut(&mut job.project.project.lock().unwrap())
@@ -26759,16 +27344,17 @@ mod tests {
     /// Asserts that the server tree matches what the disk now holds, which is
     /// what keeps the next watcher event from changing anything in Studio.
     fn assert_disk_matches_server(job: &JobThreadContext, owner: Ref) {
-        let snapshot =
-            snapshot_from_vfs(&Default::default(), &job.vfs, Path::new("/project/Props")).unwrap();
         let tree = job.tree.lock().unwrap();
+        let instance = tree.get_instance(owner).unwrap();
+        let Some(InstigatingSource::Path(path)) = &instance.metadata().instigating_source else {
+            panic!("The owner has no filesystem source.");
+        };
+        let snapshot = snapshot_from_vfs(&instance.metadata().context, &job.vfs, path).unwrap();
         assert_eq!(
             compute_patch_set(snapshot, &tree, owner),
             PatchSet::new(),
             "{}",
-            job.vfs
-                .read_to_string("/project/Props/init.meta.json")
-                .unwrap()
+            path.display()
         );
     }
 
@@ -26885,16 +27471,21 @@ mod tests {
                         "{case}"
                     );
                 }
+                let sibling = meta_entry(&meta, &["Sibling"]).unwrap();
                 assert_eq!(
-                    meta_entry(&meta, &["Sibling"]).unwrap()["id"],
-                    "sibling-id",
+                    sibling["id"]
+                        .as_str()
+                        .or_else(|| sibling["attributes"]["Rojo_Id"].as_str()),
+                    Some("sibling-id"),
                     "{case}"
                 );
-                assert_eq!(
-                    meta_entry(&meta, &["Pointer"]).unwrap()["attributes"]["Rojo_Target_Value"],
-                    "base-id",
-                    "{case}"
-                );
+                let marker =
+                    &meta_entry(&meta, &["Pointer"]).unwrap()["attributes"]["Rojo_Target_Value"];
+                if path == ["Base"] && matches!(edit, Edit::Delete) {
+                    assert!(marker.is_null(), "{case}");
+                } else {
+                    assert_eq!(marker, "base-id", "{case}");
+                }
                 assert!(meta_entry(&meta, &["Extra"]).is_none(), "{case}");
                 assert_eq!(
                     job.vfs.read("/project/Props/Extra.model.json").unwrap(),
@@ -26902,27 +27493,7 @@ mod tests {
                     "{case}"
                 );
 
-                if path == ["Base"] && matches!(edit, Edit::Delete) {
-                    // The pointer's target is gone, so the disk now reads it as nil.
-                    // The watcher's next event sends exactly that to Studio.
-                    let snapshot = snapshot_from_vfs(
-                        &Default::default(),
-                        &job.vfs,
-                        Path::new("/project/Props"),
-                    )
-                    .unwrap();
-                    let tree = job.tree.lock().unwrap();
-                    let residual = compute_patch_set(snapshot, &tree, owner);
-                    assert_eq!(residual.updated_instances.len(), 1, "{case}");
-                    assert_eq!(residual.updated_instances[0].id, untouched[1], "{case}");
-                    assert_eq!(
-                        residual.updated_instances[0].changed_properties,
-                        UstrMap::from_iter([(ustr("Value"), None)]),
-                        "{case}"
-                    );
-                } else {
-                    assert_disk_matches_server(&job, owner);
-                }
+                assert_disk_matches_server(&job, owner);
                 let tree = job.tree.lock().unwrap();
                 for untouched in untouched {
                     assert!(tree.get_instance(untouched).is_some(), "{case}");

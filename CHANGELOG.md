@@ -31,6 +31,23 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.25`
+
+* Drained queued filesystem publications in one ordered worker instead of an unbounded
+  Promise chain, preventing C stack overflows when a pending patch releases a large
+  backlog or fails during reconciliation. Preserved publication cursors and stopped
+  queued work after disconnects.
+* Kept Studio deletions from being restored solely because unrelated server updates
+  arrived while the deletion batch was pending. Changes to the deleted subtree or its
+  ancestry, unknown baselines, and competing filesystem writes remain protected,
+  including descendants removed or moved out before the pending deletion is saved.
+* Preserved filesystem conflict evidence across repeated directory deletions and recorded
+  the previous parents of shared-file Studio moves and removals. Missing deletion targets
+  return an error instead of terminating the change processor.
+* Saved multiple deletions within one inline metadata file without treating earlier
+  deletions in the same batch as competing filesystem changes. Preserved references to
+  kept instances and cleared stale reference markers for deleted targets before saving.
+
 ## `7.7.1-horse.2.24`
 
 * Used verified concrete defaults for mixed ModuleScript and MaterialVariant property
