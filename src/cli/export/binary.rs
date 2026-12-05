@@ -516,8 +516,8 @@ fn property_header<'a>(data: &'a [u8]) -> anyhow::Result<(u32, &'a [u8], Option<
 }
 
 /// Inventories only binary declarations and PROP headers, never serialized values.
-/// Service-marked declarations, DataModel and ServerStorage are refused before PROP
-/// inspection. This public-model restriction does not establish input authorization.
+/// Service-marked and reflection-tagged services, DataModel and ServerStorage are
+/// refused before PROP inspection. This restriction does not establish input authorization.
 /// Header names must be UTF-8 and at most MAX_INVENTORY_NAME_BYTES bytes; they are
 /// otherwise retained verbatim. PRNT and opaque side tables are not interpreted.
 pub(crate) fn inventory_native_properties(bytes: &[u8]) -> anyhow::Result<NativePropertyInventory> {
@@ -526,6 +526,8 @@ pub(crate) fn inventory_native_properties(bytes: &[u8]) -> anyhow::Result<Native
         expected_classes,
         expected_instances,
     } = read_chunks(bytes)?;
+    let database =
+        rbx_reflection_database::get().context("Could not load the reflection database")?;
     let mut classes = HashMap::new();
     let mut instances = HashSet::new();
 
@@ -542,18 +544,22 @@ pub(crate) fn inventory_native_properties(bytes: &[u8]) -> anyhow::Result<Native
             class_name.len() <= MAX_INVENTORY_NAME_BYTES,
             "A native inventory class name exceeds the size limit."
         );
+        let class_name = std::str::from_utf8(class_name)
+            .context("A native inventory class name is not UTF-8")?;
+        let is_service = database
+            .classes
+            .get(class_name)
+            .is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service));
         let format = reader.byte()?;
         ensure!(
-            format != 1 && class_name != b"DataModel" && class_name != b"ServerStorage",
+            format != 1 && !is_service && class_name != "DataModel" && class_name != "ServerStorage",
             "Native property inventory accepts only public model declarations, not services or restricted containers."
         );
         ensure!(
             format == 0,
             "A native INST chunk uses an unsupported object format."
         );
-        let class_name = std::str::from_utf8(class_name)
-            .context("A native inventory class name is not UTF-8")?
-            .to_owned();
+        let class_name = class_name.to_owned();
         let instance_count = reader.u32()? as usize;
         ensure!(
             instance_count <= expected_instances.saturating_sub(instances.len()),
@@ -1858,7 +1864,10 @@ mod tests {
     #[test]
     fn native_inventory_refuses_services_before_inspecting_property_headers_or_ancestry() {
         for (name, format) in [
+            (b"Workspace".as_slice(), 0),
             (b"Workspace".as_slice(), 1),
+            (b"ReplicatedStorage".as_slice(), 0),
+            (b"FutureClass".as_slice(), 1),
             (b"DataModel".as_slice(), 0),
             (b"DataModel".as_slice(), 1),
             (b"ServerStorage".as_slice(), 0),
