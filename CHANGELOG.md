@@ -33,7 +33,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 * Kept Studio deletions from being restored solely because unrelated server updates
   arrived while the deletion batch was pending. Changes to the deleted subtree or its
-  ancestry, unknown baselines, and competing filesystem writes remain protected.
+  ancestry, unknown baselines, and competing filesystem writes remain protected,
+  including descendants removed or moved out before the pending deletion is saved.
 * Saved multiple deletions within one inline metadata file without treating earlier
   deletions in the same batch as competing filesystem changes. Preserved references to
   kept instances and cleared stale reference markers for deleted targets before saving.

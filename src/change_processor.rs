@@ -3959,6 +3959,9 @@ impl JobThreadContext {
                                 .filesystem_structural_changes
                                 .extend(messages.filesystem_structural_changes);
                             publications
+                                .filesystem_departed_parents
+                                .extend(messages.filesystem_departed_parents);
+                            publications
                                 .hidden_properties
                                 .extend(messages.hidden_properties);
                             for (patch, origin) in messages.entries {
@@ -4208,6 +4211,7 @@ impl JobThreadContext {
             .iter()
             .any(|(owner, _)| owners.contains(owner))
             || !messages.filesystem_structural_changes.is_disjoint(&targets)
+            || !messages.filesystem_departed_parents.is_disjoint(&owners)
             || (context.stale
                 && self.message_queue.has_unproven_changes_touching(
                     cursor,
@@ -7713,6 +7717,7 @@ struct WriteMessages {
     filesystem_properties: HashSet<(Ref, Ustr)>,
     hidden_properties: HashMap<(Ref, Ustr), Option<Variant>>,
     filesystem_structural_changes: HashSet<Ref>,
+    filesystem_departed_parents: HashSet<Ref>,
     structural_changes: HashSet<Ref>,
 }
 
@@ -7757,8 +7762,11 @@ impl WriteMessages {
                 actual.updated.push(observed);
             }
         }
-        self.observe_filesystem(&actual);
         let publication = apply_patch_set(tree, patch);
+        actual
+            .departed_parents
+            .clone_from(&publication.departed_parents);
+        self.observe_filesystem(&actual);
         for update in &publication.updated {
             for property in update.changed_properties.keys() {
                 self.hidden_properties.remove(&(update.id, *property));
@@ -7863,6 +7871,8 @@ impl WriteMessages {
     }
 
     fn observe_filesystem(&mut self, patch: &AppliedPatchSet) {
+        self.filesystem_departed_parents
+            .extend(&patch.departed_parents);
         self.structural_changes.extend(structural_targets(patch));
         self.filesystem_structural_changes
             .extend(structural_targets(patch));
@@ -23657,6 +23667,65 @@ mod tests {
             if let Some(owner) = owner {
                 assert_disk_matches_server(&job, owner);
             }
+        }
+    }
+
+    #[test]
+    fn pending_deletions_track_departed_descendants_without_blocking_unrelated_removals() {
+        for departure in ["remove", "move", "unrelated"] {
+            let mut meta = serde_json::json!({
+                "className": "Folder",
+                "children": [
+                    {"className": "Folder", "name": "Nested", "children": [
+                        {"className": "Folder", "name": "Deep", "id": "deep-id"}
+                    ]},
+                    {"className": "Folder", "name": "Sibling"}
+                ]
+            });
+            let (job, owner) = inline_job_with_meta(&meta.to_string());
+            let nested = find(&job, &["Nested"]);
+            let cursor = job.message_queue.cursor();
+            if departure == "unrelated" {
+                meta["children"].as_array_mut().unwrap().pop();
+            } else {
+                let deep = meta["children"][0]["children"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                if departure == "move" {
+                    meta["children"].as_array_mut().unwrap().push(deep);
+                }
+            }
+            let path = "/project/Props/init.meta.json";
+            job.vfs.write(path, meta.to_string()).unwrap();
+            job.handle_vfs_event(VfsEvent::Write(PathBuf::from(path)));
+            assert_ne!(job.message_queue.cursor(), cursor, "{departure}");
+            let (accepted, conflicts, errors) = job.handle_tree_event_at_cursor(
+                PatchSet {
+                    removed_instances: vec![nested],
+                    ..PatchSet::new()
+                },
+                Some(cursor),
+                WriteAuthority::Filesystem,
+            );
+            assert!(errors.is_empty(), "{departure} {errors:?}");
+            let deleted = departure == "unrelated";
+            assert_eq!(
+                accepted.removed_instances.contains(&nested),
+                deleted,
+                "{departure}"
+            );
+            assert_eq!(conflicts.added_instances.is_empty(), deleted, "{departure}");
+            assert_eq!(
+                job.tree.lock().unwrap().get_instance(nested).is_none(),
+                deleted,
+                "{departure}"
+            );
+            if departure == "move" {
+                find(&job, &["Deep"]);
+            }
+            assert_disk_matches_server(&job, owner);
         }
     }
 

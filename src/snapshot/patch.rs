@@ -1,6 +1,9 @@
 //! Defines the data structures used for describing instance patches.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use rbx_dom_weak::{
     types::{Ref, Variant},
@@ -111,6 +114,10 @@ pub struct AppliedPatchSet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<PublicationOrigin>,
     pub removed: Vec<Ref>,
+    /// Old direct parents retain subtree dependencies after children leave the tree.
+    /// Kept separate from ancestry-wide structural targets to avoid sibling conflicts.
+    #[serde(skip)]
+    pub(crate) departed_parents: HashSet<Ref>,
     pub added: Vec<Ref>,
     /// Studio additions cannot borrow a later tree revision. Queue history and
     /// subscriber replays share this immutable evidence without cloning subtrees.
@@ -131,6 +138,7 @@ impl AppliedPatchSet {
         AppliedPatchSet {
             origin: None,
             removed: Vec::new(),
+            departed_parents: HashSet::new(),
             added: Vec::new(),
             captured_additions: None,
             updated: Vec::new(),
@@ -177,6 +185,7 @@ impl AppliedPatchSet {
                 "Combine patches before capturing Studio additions"
             );
             combined.removed.extend(patch.removed);
+            combined.departed_parents.extend(patch.departed_parents);
             combined.added.extend(patch.added);
             for update in patch.updated {
                 let index = *updates.entry(update.id).or_insert_with(|| {
