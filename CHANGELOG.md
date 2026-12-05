@@ -31,6 +31,11 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Drained queued filesystem publications in one ordered worker instead of an unbounded
+  Promise chain, preventing C stack overflows when a pending patch releases a large
+  backlog or fails during reconciliation. Preserved publication cursors and stopped
+  queued work after disconnects.
+
 ## `7.7.1-horse.2.24`
 
 * Used verified concrete defaults for mixed ModuleScript and MaterialVariant property
