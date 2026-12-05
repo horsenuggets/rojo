@@ -735,6 +735,67 @@ return function()
 		end)
 	end
 
+	for _, outcome in { "applied", "rejected", "disconnected" } do
+		it(`drains a large pending publication backlog when {outcome} without recursive settlement`, function()
+			const session, control = fixture("bidirectional")
+			session:start()
+			const instance = Instance.new("Folder")
+			table.insert(instances, instance)
+			local release, reject
+			const pending = Promise.new(function(resolve, rejectPending)
+				release, reject = resolve, rejectPending
+			end)
+			local applied = 0
+			local stoppedWith
+			session:onStatusChanged(function(status, detail)
+				if status == ServeSession.Status.Disconnected then
+					stoppedWith = detail
+				end
+			end)
+			session.__applyPatch = function(_, _, cursor)
+				applied += 1
+				expect(cursor).to.equal(10 + applied)
+				expect(instance.ClassName).to.equal("Folder")
+				return if applied == 1 then pending else nil
+			end
+			const function packet(count, cursor)
+				const messages = {}
+				for _ = 1, count do
+					table.insert(messages, { origin = "filesystem", added = {}, removed = {}, updated = {} })
+				end
+				control.handlers.messages({ messages = messages, messageCursor = cursor })
+			end
+			packet(1, 11)
+			packet(1024, 1035)
+			packet(1, 1036)
+			expect(applied).to.equal(1)
+			expect(session.__apiContext:getMessageCursor()).to.equal(10)
+			if outcome == "disconnected" then
+				session:stop()
+				release()
+			elseif outcome == "rejected" then
+				reject("publication failed")
+			else
+				release()
+			end
+			for _ = 1, 10 do
+				if session.__lastPublication:getStatus() ~= Promise.Status.Started then
+					break
+				end
+				task.wait()
+			end
+			expect(session.__lastPublication:getStatus()).to.equal(Promise.Status.Resolved)
+			expect(applied).to.equal(if outcome == "applied" then 1026 else 1)
+			expect(session.__apiContext:getMessageCursor()).to.equal(if outcome == "applied" then 1036 else 10)
+			expect(session:getStatus()).to.equal(
+				if outcome == "applied" then ServeSession.Status.Connected else ServeSession.Status.Disconnected
+			)
+			if outcome == "rejected" then
+				expect(stoppedWith).to.equal("publication failed")
+			end
+		end)
+	end
+
 	it("retains subscription progress across a same-session resume without frozen write evidence", function()
 		const session, control, info = fixture("studio-to-fs")
 		session:start()

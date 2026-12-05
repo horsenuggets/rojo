@@ -31,6 +31,10 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Drained queued filesystem publications in one ordered worker instead of an unbounded
+  Promise chain, preventing C stack overflows when a pending patch releases a large
+  backlog or fails during reconciliation. Preserved publication cursors and stopped
+  queued work after disconnects.
 * Kept Studio deletions from being restored solely because unrelated server updates
   arrived while the deletion batch was pending. Changes to the deleted subtree or its
   ancestry, unknown baselines, and competing filesystem writes remain protected,
