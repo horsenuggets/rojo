@@ -19,11 +19,44 @@ const MAX_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_INSTANCES: usize = 4 * 1024 * 1024;
 const MAX_CHUNKS: usize = 65536;
+const MAX_INVENTORY_NAME_BYTES: usize = 1024;
 
 struct Chunk<'a> {
     name: [u8; 4],
     encoded: &'a [u8],
     data: Vec<u8>,
+}
+
+struct NativeChunks<'a> {
+    chunks: Vec<Chunk<'a>>,
+    expected_classes: usize,
+    expected_instances: usize,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativePropertyInventory {
+    pub(crate) classes: Vec<NativeClassInventory>,
+}
+
+/// Each row represents one INST type ID, even when several IDs share a class name.
+/// Instance counts come from that declaration, not property values or ancestry.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeClassInventory {
+    pub(crate) class_name: String,
+    pub(crate) type_id: u32,
+    pub(crate) instance_count: usize,
+    pub(crate) properties: Vec<NativePropertyShape>,
+}
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativePropertyShape {
+    pub(crate) name: String,
+    pub(crate) binary_type: Option<u8>,
+    /// Whether the raw tag is recognized, not whether its uninspected value is valid.
+    pub(crate) supported: bool,
 }
 
 struct Class {
@@ -158,92 +191,104 @@ fn empty_model() -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn read_chunks(bytes: &[u8]) -> anyhow::Result<NativeChunks<'_>> {
+    ensure!(
+        bytes.len() <= MAX_ENCODED_BYTES,
+        "The native binary capture exceeds the size limit."
+    );
+    let mut input = Reader::new(bytes);
+    ensure!(
+        input.take(MAGIC.len())? == MAGIC,
+        "The native binary capture has an invalid magic header."
+    );
+    ensure!(
+        input.take(2)? == [0, 0],
+        "The native binary capture uses an unsupported file version."
+    );
+    let expected_classes = input.u32()? as usize;
+    let expected_instances = input.u32()? as usize;
+    ensure!(
+        expected_instances <= MAX_INSTANCES,
+        "The native instance count exceeds the size limit."
+    );
+    ensure!(
+        input.take(8)? == [0; 8],
+        "The native binary capture has nonzero reserved header bytes."
+    );
+    let mut chunks = Vec::new();
+    let mut decoded_size = 0_usize;
+    loop {
+        ensure!(
+            chunks.len() < MAX_CHUNKS,
+            "The native chunk count exceeds the size limit."
+        );
+        let encoded_start = input.remaining;
+        let name = input.take(4)?.try_into().unwrap();
+        let compressed_len = input.u32()? as usize;
+        let decoded_len = input.u32()? as usize;
+        ensure!(
+            input.u32()? == 0,
+            "A native chunk has nonzero reserved bytes."
+        );
+        ensure!(
+            decoded_len <= MAX_CHUNK_BYTES,
+            "A native chunk exceeds the decoded size limit."
+        );
+        decoded_size = decoded_size
+            .checked_add(decoded_len)
+            .context("Native decoded lengths overflowed.")?;
+        ensure!(
+            decoded_size <= MAX_DECODED_BYTES,
+            "The native capture exceeds the decoded size limit."
+        );
+        let encoded_len = if compressed_len == 0 {
+            decoded_len
+        } else {
+            compressed_len
+        };
+        let payload = input.take(encoded_len)?;
+        let data = if compressed_len == 0 {
+            payload.to_vec()
+        } else if payload.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            zstd::bulk::decompress(payload, decoded_len)
+                .context("Could not decompress a native Zstandard chunk")?
+        } else {
+            lz4_flex::block::decompress(payload, decoded_len)
+                .context("Could not decompress a native LZ4 chunk")?
+        };
+        ensure!(
+            data.len() == decoded_len,
+            "A native chunk's decoded length does not match its header."
+        );
+        let encoded = &encoded_start[..encoded_start.len() - input.remaining.len()];
+        chunks.push(Chunk {
+            name,
+            encoded,
+            data,
+        });
+        if &name == b"END\0" {
+            ensure!(
+                chunks.last().unwrap().data == b"</roblox>",
+                "The native END chunk is invalid."
+            );
+            input.finish()?;
+            break;
+        }
+    }
+    Ok(NativeChunks {
+        chunks,
+        expected_classes,
+        expected_instances,
+    })
+}
+
 impl<'a> Model<'a> {
     fn parse(bytes: &'a [u8]) -> anyhow::Result<Self> {
-        ensure!(
-            bytes.len() <= MAX_ENCODED_BYTES,
-            "The native binary capture exceeds the size limit."
-        );
-        let mut input = Reader::new(bytes);
-        ensure!(
-            input.take(MAGIC.len())? == MAGIC,
-            "The native binary capture has an invalid magic header."
-        );
-        ensure!(
-            input.take(2)? == [0, 0],
-            "The native binary capture uses an unsupported file version."
-        );
-        let expected_classes = input.u32()? as usize;
-        let expected_instances = input.u32()? as usize;
-        ensure!(
-            expected_instances <= MAX_INSTANCES,
-            "The native instance count exceeds the size limit."
-        );
-        ensure!(
-            input.take(8)? == [0; 8],
-            "The native binary capture has nonzero reserved header bytes."
-        );
-        let mut chunks = Vec::new();
-        let mut decoded_size = 0_usize;
-        loop {
-            ensure!(
-                chunks.len() < MAX_CHUNKS,
-                "The native chunk count exceeds the size limit."
-            );
-            let encoded_start = input.remaining;
-            let name = input.take(4)?.try_into().unwrap();
-            let compressed_len = input.u32()? as usize;
-            let decoded_len = input.u32()? as usize;
-            ensure!(
-                input.u32()? == 0,
-                "A native chunk has nonzero reserved bytes."
-            );
-            ensure!(
-                decoded_len <= MAX_CHUNK_BYTES,
-                "A native chunk exceeds the decoded size limit."
-            );
-            decoded_size = decoded_size
-                .checked_add(decoded_len)
-                .context("Native decoded lengths overflowed.")?;
-            ensure!(
-                decoded_size <= MAX_DECODED_BYTES,
-                "The native capture exceeds the decoded size limit."
-            );
-            let encoded_len = if compressed_len == 0 {
-                decoded_len
-            } else {
-                compressed_len
-            };
-            let payload = input.take(encoded_len)?;
-            let data = if compressed_len == 0 {
-                payload.to_vec()
-            } else if payload.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-                zstd::bulk::decompress(payload, decoded_len)
-                    .context("Could not decompress a native Zstandard chunk")?
-            } else {
-                lz4_flex::block::decompress(payload, decoded_len)
-                    .context("Could not decompress a native LZ4 chunk")?
-            };
-            ensure!(
-                data.len() == decoded_len,
-                "A native chunk's decoded length does not match its header."
-            );
-            let encoded = &encoded_start[..encoded_start.len() - input.remaining.len()];
-            chunks.push(Chunk {
-                name,
-                encoded,
-                data,
-            });
-            if &name == b"END\0" {
-                ensure!(
-                    chunks.last().unwrap().data == b"</roblox>",
-                    "The native END chunk is invalid."
-                );
-                input.finish()?;
-                break;
-            }
-        }
-
+        let NativeChunks {
+            chunks,
+            expected_classes,
+            expected_instances,
+        } = read_chunks(bytes)?;
         let mut classes = HashMap::new();
         let mut instances = HashMap::new();
         for chunk in &chunks {
@@ -468,6 +513,127 @@ fn property_header<'a>(data: &'a [u8]) -> anyhow::Result<(u32, &'a [u8], Option<
         Some(reader.byte()?)
     };
     Ok((type_id, name, tag, reader))
+}
+
+/// Inventories only binary declarations and PROP headers, never serialized values.
+/// Service-marked declarations, DataModel and ServerStorage are refused before PROP
+/// inspection. This public-model restriction does not establish input authorization.
+/// Header names must be UTF-8 and at most MAX_INVENTORY_NAME_BYTES bytes; they are
+/// otherwise retained verbatim. PRNT and opaque side tables are not interpreted.
+pub(crate) fn inventory_native_properties(bytes: &[u8]) -> anyhow::Result<NativePropertyInventory> {
+    let NativeChunks {
+        chunks,
+        expected_classes,
+        expected_instances,
+    } = read_chunks(bytes)?;
+    let mut classes = HashMap::new();
+    let mut instances = HashSet::new();
+
+    // Admit every INST before inspecting any PROP header, including out-of-order
+    // files. Values and ancestry must not influence the public-model restriction.
+    for chunk in &chunks {
+        if &chunk.name != b"INST" {
+            continue;
+        }
+        let mut reader = Reader::new(&chunk.data);
+        let type_id = reader.u32()?;
+        let class_name = reader.string()?;
+        ensure!(
+            class_name.len() <= MAX_INVENTORY_NAME_BYTES,
+            "A native inventory class name exceeds the size limit."
+        );
+        let format = reader.byte()?;
+        ensure!(
+            format != 1 && class_name != b"DataModel" && class_name != b"ServerStorage",
+            "Native property inventory accepts only public model declarations, not services or restricted containers."
+        );
+        ensure!(
+            format == 0,
+            "A native INST chunk uses an unsupported object format."
+        );
+        let class_name = std::str::from_utf8(class_name)
+            .context("A native inventory class name is not UTF-8")?
+            .to_owned();
+        let instance_count = reader.u32()? as usize;
+        ensure!(
+            instance_count <= expected_instances.saturating_sub(instances.len()),
+            "Native INST counts exceed the header instance count."
+        );
+        for referent in reader.references(instance_count)? {
+            ensure!(referent >= 0, "A native instance has a negative referent.");
+            ensure!(
+                instances.insert(referent),
+                "The native capture contains a duplicate instance referent."
+            );
+        }
+        reader.finish()?;
+        ensure!(
+            classes
+                .insert(
+                    type_id,
+                    NativeClassInventory {
+                        class_name,
+                        type_id,
+                        instance_count,
+                        properties: Vec::new(),
+                    }
+                )
+                .is_none(),
+            "The native capture contains a duplicate type ID."
+        );
+    }
+    ensure!(
+        classes.len() == expected_classes && instances.len() == expected_instances,
+        "Native INST declarations do not match the file header counts."
+    );
+
+    let mut declared_types = HashSet::new();
+    let mut properties = HashSet::new();
+    for chunk in &chunks {
+        if &chunk.name == b"INST" {
+            declared_types.insert(Reader::new(&chunk.data).u32()?);
+            continue;
+        }
+        if &chunk.name != b"PROP" {
+            continue;
+        }
+        let (type_id, name, binary_type, _) = property_header(&chunk.data)?;
+        ensure!(
+            name.len() <= MAX_INVENTORY_NAME_BYTES,
+            "A native inventory property name exceeds the size limit."
+        );
+        let class = classes
+            .get_mut(&type_id)
+            .context("A native property refers to an unknown type ID")?;
+        ensure!(
+            declared_types.contains(&type_id),
+            "A native property precedes its INST declaration."
+        );
+        ensure!(
+            properties.insert((type_id, name)),
+            "The native capture contains a duplicate property declaration."
+        );
+        let name = std::str::from_utf8(name)
+            .context("A native inventory property name is not UTF-8")?
+            .to_owned();
+        class.properties.push(NativePropertyShape {
+            name,
+            binary_type,
+            supported: binary_type.is_some_and(supported_tag),
+        });
+    }
+    let mut classes: Vec<_> = classes.into_values().collect();
+    classes.sort_by(|left, right| {
+        left.class_name
+            .cmp(&right.class_name)
+            .then(left.type_id.cmp(&right.type_id))
+    });
+    for class in &mut classes {
+        class
+            .properties
+            .sort_by(|left, right| left.name.cmp(&right.name));
+    }
+    Ok(NativePropertyInventory { classes })
 }
 
 fn supported_tag(tag: u8) -> bool {
@@ -1540,6 +1706,287 @@ mod tests {
         data.push(tag);
         data.extend_from_slice(payload);
         inject(bytes, b"PROP", &data)
+    }
+
+    fn inventory_file(
+        class_count: u32,
+        instance_count: u32,
+        chunks: &[(&[u8; 4], Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut bytes = empty_model().unwrap()[..HEADER_LEN].to_vec();
+        bytes[16..20].copy_from_slice(&class_count.to_le_bytes());
+        bytes[20..24].copy_from_slice(&instance_count.to_le_bytes());
+        for (name, data) in chunks {
+            append_chunk(&mut bytes, name, data).unwrap();
+        }
+        append_chunk(&mut bytes, b"END\0", b"</roblox>").unwrap();
+        bytes
+    }
+
+    fn inventory_inst(type_id: u32, name: &[u8], format: u8, referents: &[i32]) -> Vec<u8> {
+        let mut data = Vec::new();
+        write_u32(&mut data, type_id);
+        write_string(&mut data, name).unwrap();
+        data.push(format);
+        write_u32(&mut data, referents.len() as u32);
+        write_references(&mut data, referents.iter().copied());
+        if format == 1 {
+            data.extend(std::iter::repeat_n(1, referents.len()));
+        }
+        data
+    }
+
+    fn inventory_prop(type_id: u32, name: &[u8], tag: Option<u8>, payload: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        write_u32(&mut data, type_id);
+        write_string(&mut data, name).unwrap();
+        data.extend(tag);
+        data.extend_from_slice(payload);
+        data
+    }
+
+    #[test]
+    fn native_inventory_sorts_classes_and_columns_without_merging_type_ids() {
+        let bytes = inventory_file(
+            3,
+            3,
+            &[
+                (b"INST", inventory_inst(9, b"ZFutureClass", 0, &[])),
+                (b"INST", inventory_inst(7, b"Folder", 0, &[1, 2])),
+                (b"INST", inventory_inst(3, b"Folder", 0, &[0])),
+                (b"PROP", inventory_prop(7, b"zRawProperty", Some(0x01), &[])),
+                (b"PROP", inventory_prop(7, b"ARawProperty", Some(0x13), &[])),
+                (b"PROP", inventory_prop(3, b"Name", Some(0x01), &[])),
+            ],
+        );
+        let inventory = inventory_native_properties(&bytes).unwrap();
+        assert_eq!(
+            serde_json::to_value(inventory).unwrap(),
+            serde_json::json!({
+                "classes": [
+                    {"className": "Folder", "typeId": 3, "instanceCount": 1,
+                     "properties": [{"name": "Name", "binaryType": 1, "supported": true}]},
+                    {"className": "Folder", "typeId": 7, "instanceCount": 2,
+                     "properties": [
+                        {"name": "ARawProperty", "binaryType": 19, "supported": true},
+                        {"name": "zRawProperty", "binaryType": 1, "supported": true}
+                     ]},
+                    {"className": "ZFutureClass", "typeId": 9, "instanceCount": 0,
+                     "properties": []}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn native_inventory_retains_unknown_and_missing_raw_type_tags() {
+        let bytes = inventory_file(
+            1,
+            1,
+            &[
+                (b"INST", inventory_inst(0, b"FutureClass", 0, &[0])),
+                (
+                    b"PROP",
+                    inventory_prop(0, b"FutureProperty", Some(0xfe), b"opaque"),
+                ),
+                (b"PROP", inventory_prop(0, b"NoType", None, &[])),
+            ],
+        );
+        let inventory = inventory_native_properties(&bytes).unwrap();
+        let properties = &inventory.classes[0].properties;
+        assert_eq!(properties[0].name, "FutureProperty");
+        assert_eq!(properties[0].binary_type, Some(0xfe));
+        assert!(!properties[0].supported);
+        assert_eq!(properties[1].name, "NoType");
+        assert_eq!(properties[1].binary_type, None);
+        assert!(!properties[1].supported);
+        let json = serde_json::to_value(inventory).unwrap();
+        assert!(json["classes"][0]["properties"][1]["binaryType"].is_null());
+    }
+
+    #[test]
+    fn native_inventory_never_decodes_or_outputs_values_ancestry_or_side_tables() {
+        const SENTINEL: &[u8] = b"VALUE_SENTINEL_DO_NOT_OUTPUT";
+        let bytes = fixture(Scope::Model).model_contents;
+        let model = Model::parse(&bytes).unwrap();
+        let type_id = model.instances[&model.roots[0]];
+        let bytes = modify_chunks(&bytes, |chunk, output| {
+            if &chunk.name == b"PRNT" {
+                for (name, tag) in [
+                    ("UnmappedReference", 0x13),
+                    ("Source", 0x01),
+                    ("AttributesSerialize", 0x01),
+                    ("FutureOpaque", 0xfe),
+                ] {
+                    let data = inventory_prop(type_id, name.as_bytes(), Some(tag), SENTINEL);
+                    append_chunk(output, b"PROP", &data).unwrap();
+                }
+                for name in [b"META", b"SSTR", b"SIGN", b"FUTR"] {
+                    append_chunk(output, name, SENTINEL).unwrap();
+                }
+                append_chunk(output, b"PRNT", SENTINEL).unwrap();
+            } else if &chunk.name == b"PROP" {
+                let (type_id, name, tag, _) = property_header(&chunk.data).unwrap();
+                let data = inventory_prop(type_id, name, tag, SENTINEL);
+                append_chunk(output, b"PROP", &data).unwrap();
+            } else {
+                output.extend_from_slice(chunk.encoded);
+            }
+        });
+        // The ordinary parser still validates Name/reference values; inventory does not.
+        assert!(Model::parse(&bytes).is_err());
+        let inventory = inventory_native_properties(&bytes).unwrap();
+        let properties = &inventory
+            .classes
+            .iter()
+            .find(|class| class.class_name == "Folder")
+            .unwrap()
+            .properties;
+        for name in [
+            "Name",
+            "UnmappedReference",
+            "Source",
+            "AttributesSerialize",
+            "FutureOpaque",
+        ] {
+            assert!(properties.iter().any(|property| property.name == name));
+        }
+        let output = serde_json::to_string(&inventory).unwrap();
+        assert!(!output.contains(std::str::from_utf8(SENTINEL).unwrap()));
+    }
+
+    #[test]
+    fn native_inventory_refuses_services_before_inspecting_property_headers_or_ancestry() {
+        for (name, format) in [
+            (b"Workspace".as_slice(), 1),
+            (b"DataModel".as_slice(), 0),
+            (b"DataModel".as_slice(), 1),
+            (b"ServerStorage".as_slice(), 0),
+            (b"ServerStorage".as_slice(), 1),
+        ] {
+            let bytes = inventory_file(
+                1,
+                1,
+                &[
+                    (b"PROP", b"MALFORMED_HEADER_SENTINEL".to_vec()),
+                    (b"PRNT", b"MALFORMED_ANCESTRY_SENTINEL".to_vec()),
+                    (b"INST", inventory_inst(0, name, format, &[0])),
+                ],
+            );
+            let error = format!("{:#}", inventory_native_properties(&bytes).unwrap_err());
+            assert!(error.contains("only public model declarations"), "{error}");
+            assert!(!error.contains("SENTINEL"));
+            assert!(!error.contains(std::str::from_utf8(name).unwrap()));
+        }
+    }
+
+    #[test]
+    fn native_inventory_rejects_malformed_inst_declarations_and_counts() {
+        let valid = inventory_inst(0, b"Folder", 0, &[0]);
+        let mut short_name = 0_u32.to_le_bytes().to_vec();
+        write_u32(&mut short_name, u32::MAX);
+        let mut excessive_count = valid.clone();
+        let count_offset = 4 + 4 + b"Folder".len() + 1;
+        excessive_count[count_offset..count_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        let mut truncated = valid.clone();
+        truncated.pop();
+        for data in [
+            short_name,
+            excessive_count,
+            trailing,
+            truncated,
+            inventory_inst(0, b"Folder", 2, &[0]),
+            inventory_inst(0, b"Folder", 0, &[-1]),
+            inventory_inst(0, &[0xff], 0, &[0]),
+            inventory_inst(0, &vec![b'x'; MAX_INVENTORY_NAME_BYTES + 1], 0, &[0]),
+        ] {
+            let bytes = inventory_file(1, 1, &[(b"INST", data)]);
+            assert!(inventory_native_properties(&bytes).is_err());
+        }
+        for (class_count, instance_count) in [(0, 1), (2, 1), (1, 0), (1, 2), (1, u32::MAX)] {
+            let bytes = inventory_file(class_count, instance_count, &[(b"INST", valid.clone())]);
+            assert!(inventory_native_properties(&bytes).is_err());
+        }
+        for second in [
+            inventory_inst(0, b"OtherClass", 0, &[1]),
+            inventory_inst(1, b"Folder", 0, &[0]),
+        ] {
+            let bytes = inventory_file(2, 2, &[(b"INST", valid.clone()), (b"INST", second)]);
+            assert!(inventory_native_properties(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn native_inventory_rejects_malformed_property_headers_duplicates_and_ordering() {
+        const SENTINEL: &[u8] = b"RAW_HEADER_SENTINEL";
+        let inst = inventory_inst(0, b"Folder", 0, &[0]);
+        let prop = inventory_prop(0, SENTINEL, Some(1), &[]);
+        let mut truncated_name = 0_u32.to_le_bytes().to_vec();
+        write_u32(&mut truncated_name, u32::MAX);
+        truncated_name.extend_from_slice(SENTINEL);
+        for data in [
+            Vec::new(),
+            vec![0; 3],
+            truncated_name,
+            inventory_prop(0, &[0xff], Some(1), &[]),
+            inventory_prop(0, &vec![b'x'; MAX_INVENTORY_NAME_BYTES + 1], Some(1), &[]),
+            inventory_prop(99, SENTINEL, Some(1), &[]),
+        ] {
+            let bytes = inventory_file(1, 1, &[(b"INST", inst.clone()), (b"PROP", data)]);
+            let error = format!("{:#}", inventory_native_properties(&bytes).unwrap_err());
+            assert!(!error.contains(std::str::from_utf8(SENTINEL).unwrap()));
+        }
+        let bytes = inventory_file(
+            1,
+            1,
+            &[
+                (b"INST", inst.clone()),
+                (b"PROP", prop.clone()),
+                (b"PROP", inventory_prop(0, SENTINEL, None, &[])),
+            ],
+        );
+        let error = format!("{:#}", inventory_native_properties(&bytes).unwrap_err());
+        assert!(error.contains("duplicate property declaration"));
+        assert!(!error.contains(std::str::from_utf8(SENTINEL).unwrap()));
+        let bytes = inventory_file(1, 1, &[(b"PROP", prop), (b"INST", inst)]);
+        let error = format!("{:#}", inventory_native_properties(&bytes).unwrap_err());
+        assert!(error.contains("precedes its INST declaration"));
+        assert!(!error.contains(std::str::from_utf8(SENTINEL).unwrap()));
+    }
+
+    #[test]
+    fn native_inventory_reuses_bounded_chunk_framing_validation() {
+        let bytes = fixture(Scope::Model).model_contents;
+        for length in [0, 1, 13, 14, 15, 16, 31, 32, bytes.len() - 1] {
+            assert!(inventory_native_properties(&bytes[..length]).is_err());
+        }
+        for (index, value) in [(0, 0), (14, 1), (24, 1), (44, 1)] {
+            let mut malformed = bytes.clone();
+            malformed[index] = value;
+            assert!(inventory_native_properties(&malformed).is_err());
+        }
+        for range in [36..40, 40..44] {
+            let mut malformed = bytes.clone();
+            malformed[range].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(inventory_native_properties(&malformed).is_err());
+        }
+        let malformed = modify_chunks(&bytes, |chunk, output| {
+            if &chunk.name == b"INST" {
+                output.extend_from_slice(b"INST");
+                write_u32(output, 1);
+                write_u32(output, 10);
+                write_u32(output, 0);
+                output.push(0xff);
+            } else {
+                output.extend_from_slice(chunk.encoded);
+            }
+        });
+        assert!(inventory_native_properties(&malformed).is_err());
+        let mut trailing = bytes;
+        trailing.extend_from_slice(b"trailing");
+        assert!(inventory_native_properties(&trailing).is_err());
     }
 
     fn metadata_payload() -> Vec<u8> {

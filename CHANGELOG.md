@@ -31,6 +31,10 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Added an offline property-header inventory for explicitly selected public binary model
+  files. Reports original native class, property and type metadata without decoding values
+  or traversing hierarchy, and refuses service-bearing or whole-place inputs.
+
 ## `7.7.1-horse.2.25`
 
 * Drained queued filesystem publications in one ordered worker instead of an unbounded
