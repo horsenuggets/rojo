@@ -22,6 +22,7 @@ struct CausalEffect {
     cursor: u32,
     origin: MessageOrigin,
     structural: HashSet<Ref>,
+    departed_parents: HashSet<Ref>,
     properties: HashSet<(Ref, Ustr)>,
 }
 
@@ -227,24 +228,28 @@ impl History {
         cursor: u32,
         origin: MessageOrigin,
         structural: HashSet<Ref>,
+        departed_parents: HashSet<Ref>,
         properties: HashSet<(Ref, Ustr)>,
     ) -> u64 {
         self.effect_sequence += 1;
         let sequence = self.effect_sequence;
-        if !structural.is_empty() || !properties.is_empty() {
-            self.effect_keys += structural.len() + properties.len();
+        if !structural.is_empty() || !departed_parents.is_empty() || !properties.is_empty() {
+            self.effect_keys += structural.len() + departed_parents.len() + properties.len();
             self.effects.push_back(CausalEffect {
                 sequence,
                 cursor,
                 origin,
                 structural,
+                departed_parents,
                 properties,
             });
             while self.effects.len() > CAUSAL_EFFECT_LIMIT
                 || self.effect_keys > CAUSAL_EFFECT_KEY_LIMIT
             {
                 let expired = self.effects.pop_front().unwrap();
-                self.effect_keys -= expired.structural.len() + expired.properties.len();
+                self.effect_keys -= expired.structural.len()
+                    + expired.departed_parents.len()
+                    + expired.properties.len();
                 self.effects_floor = self.effects_floor.max(expired.cursor);
             }
         }
@@ -410,6 +415,7 @@ impl MessageQueue {
                     revision,
                     origin,
                     structural_targets(patch).collect(),
+                    patch.departed_parents.clone(),
                     patch
                         .updated
                         .iter()
@@ -438,6 +444,20 @@ impl MessageQueue {
                         }
                     }
                 }
+            }
+            // A correction can reconcile a real disk removal or move even though
+            // the payload sent to Studio is a restoration, not an accepted write.
+            if self.track_writes
+                && matches!(origin, MessageOrigin::Correction)
+                && !patch.departed_parents.is_empty()
+            {
+                history.record_effect(
+                    revision,
+                    MessageOrigin::Filesystem,
+                    HashSet::new(),
+                    patch.departed_parents.clone(),
+                    HashSet::new(),
+                );
             }
             let mut published = patch.clone();
             published.origin = Some(match origin {
@@ -468,6 +488,7 @@ impl MessageQueue {
                     revision,
                     MessageOrigin::Filesystem,
                     structural_changes.iter().copied().collect(),
+                    HashSet::new(),
                     filesystem_properties.iter().copied().collect(),
                 );
             }
@@ -610,6 +631,7 @@ impl MessageQueue {
         history.effects.iter().any(|effect| {
             effect.cursor > cursor
                 && (!effect.structural.is_disjoint(targets)
+                    || !effect.departed_parents.is_disjoint(owners)
                     || effect
                         .properties
                         .iter()
@@ -990,6 +1012,64 @@ mod tests {
     use crate::snapshot::{AppliedPatchSet, AppliedPatchUpdate, InstanceMetadata};
 
     use super::*;
+
+    #[test]
+    fn departed_parents_keep_subtree_scope_and_causal_ownership_without_entering_the_wire() {
+        for origin in [
+            MessageOrigin::Filesystem,
+            MessageOrigin::Studio,
+            MessageOrigin::Correction,
+        ] {
+            let queue = MessageQueue::new();
+            let parent = Ref::new();
+            let sibling = Ref::new();
+            let cursor = queue.cursor();
+            let patch = AppliedPatchSet::combine([AppliedPatchSet {
+                removed: vec![Ref::new()],
+                departed_parents: HashSet::from([parent]),
+                ..AppliedPatchSet::new()
+            }]);
+            assert!(serde_json::to_value(&patch)
+                .unwrap()
+                .get("departed_parents")
+                .is_none());
+            let acknowledgement = queue
+                .publish_write([(&patch, origin)], &[], &[], None, true)
+                .unwrap();
+            let targets = HashSet::from([parent, sibling]);
+            let owners = HashSet::from([parent]);
+            assert!(queue.has_unproven_changes_touching(cursor, &targets, &owners, None));
+            assert_eq!(
+                queue.has_unproven_changes_touching(
+                    cursor,
+                    &targets,
+                    &owners,
+                    Some(&acknowledgement)
+                ),
+                !matches!(origin, MessageOrigin::Studio)
+            );
+            assert!(!queue.has_unproven_changes_touching(
+                cursor,
+                &targets,
+                &HashSet::from([sibling]),
+                None
+            ));
+        }
+    }
+
+    #[test]
+    fn departed_parent_history_obeys_the_retained_effect_budget() {
+        let queue = MessageQueue::new();
+        let cursor = queue.cursor();
+        queue.push_messages(&[AppliedPatchSet {
+            removed: vec![Ref::new()],
+            departed_parents: (0..=CAUSAL_EFFECT_KEY_LIMIT).map(|_| Ref::new()).collect(),
+            ..AppliedPatchSet::new()
+        }]);
+        let unrelated = HashSet::from([Ref::new()]);
+        assert!(queue.has_unproven_changes_touching(cursor, &unrelated, &unrelated, None));
+        assert!(!queue.has_unproven_changes_touching(queue.cursor(), &unrelated, &unrelated, None));
+    }
 
     #[test]
     fn filesystem_only_publications_skip_write_history_and_source_capture() {

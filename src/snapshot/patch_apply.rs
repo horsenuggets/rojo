@@ -143,6 +143,12 @@ pub fn try_apply_patch_set(
 ) -> anyhow::Result<AppliedPatchSet> {
     validate_patch_set(tree, &patch_set)?;
     let mut context = PatchApplyContext::default();
+    context.applied_patch_set.departed_parents.extend(
+        patch_set
+            .removed_instances
+            .iter()
+            .filter_map(|id| tree.get_instance(*id).map(|instance| instance.parent())),
+    );
     let root = tree.get_root_id();
 
     // Staging movers under the root breaks old ancestry without cloning or deleting
@@ -152,8 +158,11 @@ pub fn try_apply_patch_set(
         .iter()
         .filter_map(|update| {
             let parent = update.changed_parent?;
-            (tree.get_instance(update.id).unwrap().parent() != parent)
-                .then_some((update.id, parent))
+            let previous = tree.get_instance(update.id).unwrap().parent();
+            (previous != parent).then(|| {
+                context.applied_patch_set.departed_parents.insert(previous);
+                (update.id, parent)
+            })
         })
         .collect();
     for &(id, _) in &moves {
