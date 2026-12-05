@@ -3261,6 +3261,7 @@ impl JobThreadContext {
                     // Like any other write, a disk change Studio hasn't seen wins
                     // under Filesystem authority and is caught up with first under
                     // Studio authority. Returns whether the instance is gone.
+                    let mut departed_parents = HashSet::new();
                     let result = (|| -> anyhow::Result<bool> {
                         if !self.catch_up_stored(
                             &mut tree,
@@ -3271,9 +3272,10 @@ impl JobThreadContext {
                         )? {
                             return Ok(false);
                         }
-                        if tree.get_instance(id).is_none() {
+                        let Some(instance) = tree.get_instance(id) else {
                             return Ok(true);
-                        }
+                        };
+                        let parent = instance.parent();
                         let mut copy = StoredCopy::new(&tree, stored);
                         let removed = copy
                             .copy_of(id)
@@ -3281,6 +3283,7 @@ impl JobThreadContext {
                         copy.delete(removed);
                         let written = self.write_stored(&tree, stored, copy)?;
                         errors.extend(Self::apply_stored(&mut tree, written, &[]));
+                        departed_parents.insert(parent);
                         Ok(true)
                     })();
                     let restore = match result {
@@ -3291,6 +3294,7 @@ impl JobThreadContext {
                             messages.push(
                                 AppliedPatchSet {
                                     removed: vec![id],
+                                    departed_parents,
                                     ..AppliedPatchSet::new()
                                 },
                                 &tree,
@@ -3397,12 +3401,15 @@ impl JobThreadContext {
                                 instance: snapshot.clone(),
                             });
                             let disk_patch = compute_patch_set(Some(snapshot), &tree, id);
-                            self.apply_patch_with_source_baselines(&mut tree, disk_patch);
+                            let applied =
+                                self.apply_patch_with_source_baselines(&mut tree, disk_patch);
+                            messages.observe_filesystem(&applied);
                             // Studio already removed this subtree. Re-send it without replacing
                             // the server's instances, preserving IDs and reference targets.
                             messages.push_correction(AppliedPatchSet {
                                 removed: vec![id],
                                 added: vec![id],
+                                departed_parents: applied.departed_parents,
                                 updated: Vec::new(),
                                 ..AppliedPatchSet::new()
                             });
@@ -3433,10 +3440,13 @@ impl JobThreadContext {
                                         instance: snapshot.clone(),
                                     });
                                     let disk_patch = compute_patch_set(Some(snapshot), &tree, id);
-                                    self.apply_patch_with_source_baselines(&mut tree, disk_patch);
+                                    let applied = self
+                                        .apply_patch_with_source_baselines(&mut tree, disk_patch);
+                                    messages.observe_filesystem(&applied);
                                     messages.push_correction(AppliedPatchSet {
                                         removed: vec![id],
                                         added: vec![id],
+                                        departed_parents: applied.departed_parents,
                                         updated: Vec::new(),
                                         ..AppliedPatchSet::new()
                                     });
@@ -4197,11 +4207,14 @@ impl JobThreadContext {
         let Some(cursor) = context.cursor else {
             return true;
         };
+        let Some(instance) = tree.get_instance(id) else {
+            return true;
+        };
         // Removing a subtree depends on all its contents and its ancestry, not on
         // unrelated publications while Studio waits to flush the deletion batch.
         let owners: HashSet<Ref> = tree.descendants(id).map(|instance| instance.id()).collect();
         let mut targets = owners.clone();
-        let mut ancestor = tree.get_instance(id).map(|instance| instance.parent());
+        let mut ancestor = Some(instance.parent());
         while let Some(instance) = ancestor.and_then(|parent| tree.get_instance(parent)) {
             targets.insert(instance.id());
             ancestor = Some(instance.parent());
@@ -5528,12 +5541,13 @@ impl JobThreadContext {
                 }
             }
         }
-        if tree.get_instance(id).is_none() {
+        let Some(instance) = tree.get_instance(id) else {
             if context.authority == WriteAuthority::Studio {
                 outcome.errors.push(removed_on_disk(id));
             }
             return;
-        }
+        };
+        let previous_parent = instance.parent();
         match self.persist_stored_move(tree, update, context) {
             Ok(unsaved) => {
                 let instance = tree.get_instance(id);
@@ -5542,9 +5556,14 @@ impl JobThreadContext {
                     changed_name: update.changed_name.clone(),
                     ..empty_update(id)
                 };
-                outcome
-                    .messages
-                    .push(saved_change_message(tree, &moved), tree);
+                let mut publication = saved_change_message(tree, &moved);
+                if moved
+                    .changed_parent
+                    .is_some_and(|parent| parent != previous_parent)
+                {
+                    publication.departed_parents.insert(previous_parent);
+                }
+                outcome.messages.push(publication, tree);
                 outcome.accepted.updated_instances.push(moved);
                 outcome.errors.extend(unsaved);
                 persist_remaining(tree, outcome);
@@ -23726,6 +23745,168 @@ mod tests {
                 find(&job, &["Deep"]);
             }
             assert_disk_matches_server(&job, owner);
+        }
+    }
+
+    #[test]
+    fn deletion_publication_missing_deletion_targets_return_errors() {
+        let (job, _) = part_job();
+        let missing = Ref::new();
+        let (accepted, conflicts, errors) = job.handle_tree_event_at_cursor(
+            PatchSet {
+                removed_instances: vec![missing],
+                ..PatchSet::new()
+            },
+            Some(job.message_queue.cursor()),
+            WriteAuthority::Filesystem,
+        );
+        assert_eq!(accepted, PatchSet::new());
+        assert_eq!(conflicts, PatchSet::new());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains("unknown instance"), "{errors:?}");
+        assert!(job.tree.lock().is_ok());
+    }
+
+    #[test]
+    fn deletion_publication_directory_restorations_retain_filesystem_effects() {
+        for first_authority in [WriteAuthority::Filesystem, WriteAuthority::Studio] {
+            let (job, id) = part_job();
+            let cursor = job.message_queue.cursor();
+            let path = "/project/Part/init.meta.json";
+            job.vfs
+                .write(
+                    path,
+                    r#"{"className":"Part","properties":{"Transparency":0.75,"CanCollide":false}}"#,
+                )
+                .unwrap();
+            let error_path = first_authority == WriteAuthority::Studio;
+            if error_path {
+                job.vfs.write("/project/Part/notes.txt", "keep me").unwrap();
+            }
+            let deletion = PatchSet {
+                removed_instances: vec![id],
+                ..PatchSet::new()
+            };
+            let (accepted, conflicts, errors) =
+                job.handle_tree_event_at_cursor(deletion.clone(), Some(cursor), first_authority);
+            assert!(accepted.removed_instances.is_empty());
+            assert_eq!(conflicts.added_instances.len(), 1);
+            assert_eq!(errors.len(), usize::from(error_path), "{errors:?}");
+            if error_path {
+                job.vfs.remove_file("/project/Part/notes.txt").unwrap();
+            }
+            let before = job.vfs.read(path).unwrap();
+            let (accepted, conflicts, errors) =
+                job.handle_tree_event_at_cursor(deletion, Some(cursor), WriteAuthority::Filesystem);
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(accepted.removed_instances.is_empty());
+            assert_eq!(conflicts.added_instances.len(), 1);
+            assert_eq!(job.vfs.read(path).unwrap(), before);
+            assert!(job.tree.lock().unwrap().get_instance(id).is_some());
+        }
+    }
+
+    #[test]
+    fn deletion_publication_shared_file_studio_departures_block_competing_parent_deletions() {
+        for storage in ["inline", "model"] {
+            for departure in ["remove", "move", "unrelated"] {
+                for acknowledged in [false, true] {
+                    let meta = serde_json::json!({
+                        "className": "Folder",
+                        "children": [
+                            {"className": "Folder", "name": "Nested", "children": [
+                                {"className": "Folder", "name": "Deep"}
+                            ]},
+                            {"className": "Folder", "name": "Sibling"}
+                        ]
+                    });
+                    let (job, owner, prefix) = if storage == "inline" {
+                        let (job, owner) = inline_job_with_meta(&meta.to_string());
+                        (job, owner, Vec::new())
+                    } else {
+                        let (job, _) = script_job(
+                            vec![(
+                                "src",
+                                VfsSnapshot::dir([(
+                                    "Extra.model.json",
+                                    VfsSnapshot::file(meta.to_string()),
+                                )]),
+                            )],
+                            "/project/src",
+                        );
+                        let owner = find(&job, &["Extra"]);
+                        (job, owner, vec!["Extra"])
+                    };
+                    let nested = find(&job, &[prefix.as_slice(), &["Nested"]].concat());
+                    let deep = find(&job, &[prefix.as_slice(), &["Nested", "Deep"]].concat());
+                    let sibling = find(&job, &[prefix.as_slice(), &["Sibling"]].concat());
+                    let cursor = job.message_queue.cursor();
+                    let edit = if departure == "move" {
+                        PatchSet {
+                            updated_instances: vec![PatchUpdate {
+                                changed_parent: Some(owner),
+                                ..empty_update(deep)
+                            }],
+                            ..PatchSet::new()
+                        }
+                    } else {
+                        PatchSet {
+                            removed_instances: vec![if departure == "unrelated" {
+                                sibling
+                            } else {
+                                deep
+                            }],
+                            ..PatchSet::new()
+                        }
+                    };
+                    let ((accepted, conflicts, errors), proof) = job.handle_write_with_operation(
+                        edit,
+                        &HashMap::new(),
+                        Some(cursor),
+                        WriteAuthority::Filesystem,
+                        CausalWrite {
+                            operation_id: Some("shared-departure"),
+                            ..CausalWrite::default()
+                        },
+                    );
+                    let proof = proof.unwrap();
+                    assert!(errors.is_empty(), "{storage} {departure} {errors:?}");
+                    assert_eq!(conflicts, PatchSet::new(), "{storage} {departure}");
+                    assert_ne!(accepted, PatchSet::new(), "{storage} {departure}");
+                    let ((accepted, conflicts, errors), _) = job.handle_write_with_operation(
+                        PatchSet {
+                            removed_instances: vec![nested],
+                            ..PatchSet::new()
+                        },
+                        &HashMap::new(),
+                        Some(cursor),
+                        WriteAuthority::Filesystem,
+                        CausalWrite {
+                            operation_id: Some("parent-deletion"),
+                            predecessor: acknowledged.then_some(proof.as_str()),
+                            ..CausalWrite::default()
+                        },
+                    );
+                    assert!(errors.is_empty(), "{storage} {departure} {errors:?}");
+                    let deleted = acknowledged || departure == "unrelated";
+                    assert_eq!(
+                        accepted.removed_instances.contains(&nested),
+                        deleted,
+                        "{storage} {departure} acknowledged {acknowledged}"
+                    );
+                    assert_eq!(
+                        conflicts.added_instances.is_empty(),
+                        deleted,
+                        "{storage} {departure}"
+                    );
+                    assert_eq!(
+                        job.tree.lock().unwrap().get_instance(nested).is_none(),
+                        deleted,
+                        "{storage} {departure}"
+                    );
+                    assert_disk_matches_server(&job, owner);
+                }
+            }
         }
     }
 
