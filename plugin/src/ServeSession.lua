@@ -2560,6 +2560,48 @@ function ServeSession:start()
 					return Promise.reject(ServeSession.SYNC_CANCELLED)
 				end
 
+				local publicationQueue = {}
+				local publicationHead, publicationTail = 1, 0
+				local drainingPublications = false
+				local function awaitPublication(completion)
+					if completion ~= nil then
+						local success, problem = completion:await()
+						if not success then
+							error(problem or ServeSession.SYNC_CANCELLED, 0)
+						end
+					end
+				end
+				local function drainPublications()
+					local step = self:__syncStep(yieldBudget())
+					-- A pending patch can collect an arbitrary backlog. Drain it in one
+					-- worker, not recursively settling one Promise continuation per message.
+					while publicationHead <= publicationTail do
+						local packet = publicationQueue[publicationHead]
+						publicationQueue[publicationHead] = nil
+						publicationHead += 1
+						local success, problem = pcall(function()
+							for _, publication in packet.Messages do
+								step()
+								awaitPublication(self:__applyPatch(publication.Message, publication.Cursor, isCurrent))
+							end
+							step()
+							apiContext:setMessageCursor(packet.Cursor)
+							if self.__syncDirection ~= "fs-to-studio" then
+								awaitPublication(self:__releaseLocalProperties(packet.Cursor))
+								step()
+								self.__sourceHistory:consume(packet.Cursor)
+							end
+						end)
+						if not success and isCurrent() then
+							self.__resumeBlocked = true
+							self:__stopInternal(problem)
+						end
+						packet.Resolve()
+					end
+					publicationHead, publicationTail = 1, 0
+					drainingPublications = false
+				end
+
 				return apiContext:connectWebSocket({
 					["export"] = function(body)
 						if not isCurrent() then
@@ -2597,7 +2639,7 @@ function ServeSession:start()
 								permissions[index] = allowed
 							end
 						end
-						local chain = self.__lastPublication or Promise.resolve()
+						local publications = {}
 						for index, message in messagesPacket.messages do
 							local publicationCursor = messagesPacket.messageCursor - #messagesPacket.messages + index
 							-- Filter before recording consumption evidence or buffered corrections.
@@ -2630,14 +2672,7 @@ function ServeSession:start()
 									self:__rememberSourcePublication(message, publicationCursor)
 									self:__rememberStructuralPublication(message, publicationCursor)
 								end
-								chain = chain:andThen(function()
-									if not isCurrent() then
-										return Promise.reject(ServeSession.SYNC_CANCELLED)
-									end
-									-- The ownership fence must survive yielding hooks, since a
-									-- resumable disconnect retains the live instances it maps.
-									return self:__applyPatch(message, publicationCursor, isCurrent)
-								end)
+								table.insert(publications, { Message = message, Cursor = publicationCursor })
 							end
 						end
 						if permissions ~= nil then
@@ -2646,26 +2681,20 @@ function ServeSession:start()
 								return
 							end
 						end
-						self.__lastPublication = chain
-							:andThen(function()
-								if not isCurrent() then
-									return Promise.reject(ServeSession.SYNC_CANCELLED)
-								end
-								apiContext:setMessageCursor(messagesPacket.messageCursor)
-								if self.__syncDirection == "fs-to-studio" then
-									return nil
-								end
-								return Promise.resolve(self:__releaseLocalProperties(messagesPacket.messageCursor))
-									:andThen(function()
-										self.__sourceHistory:consume(messagesPacket.messageCursor)
-									end)
-							end)
-							:catch(function(err)
-								if isCurrent() then
-									self.__resumeBlocked = true
-									self:__stopInternal(err)
-								end
-							end)
+						local resolvePacket
+						self.__lastPublication = Promise.new(function(resolve)
+							resolvePacket = resolve
+						end)
+						publicationTail += 1
+						publicationQueue[publicationTail] = {
+							Messages = publications,
+							Cursor = messagesPacket.messageCursor,
+							Resolve = resolvePacket,
+						}
+						if not drainingPublications then
+							drainingPublications = true
+							task.spawn(drainPublications)
+						end
 					end,
 				})
 			end)
