@@ -22,7 +22,7 @@ use thiserror::Error;
 pub use self::build::BuildCommand;
 pub use self::doc::DocCommand;
 pub(crate) use self::export::ensure_upload_safe;
-pub use self::export::ExportCommand;
+pub use self::export::{ExportCommand, PropertyInventoryCommand};
 pub use self::fmt_project::FmtProjectCommand;
 pub use self::init::{InitCommand, InitKind};
 pub use self::plugin::{PluginCommand, PluginSubcommand};
@@ -55,6 +55,7 @@ impl Options {
             Subcommand::FmtProject(subcommand) => subcommand.run(),
             Subcommand::Doc(subcommand) => subcommand.run(),
             Subcommand::Plugin(subcommand) => subcommand.run(),
+            Subcommand::PropertyInventory(subcommand) => subcommand.run(),
             Subcommand::Syncback(subcommand) => subcommand.run(self.global),
         }
     }
@@ -130,6 +131,7 @@ pub enum Subcommand {
     FmtProject(FmtProjectCommand),
     Doc(DocCommand),
     Plugin(PluginCommand),
+    PropertyInventory(PropertyInventoryCommand),
     Syncback(SyncbackCommand),
 }
 

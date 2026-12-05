@@ -5,10 +5,11 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{bail, Context};
+use anyhow::{bail, ensure, Context};
 use clap::Parser;
 use rbx_dom_weak::WeakDom;
 use reqwest::blocking::{Client, Response};
+use sha2::{Digest, Sha256};
 
 use crate::web::{
     export::{CaptureResult, ExportRequest, Scope, CAPTURE_TIMEOUT},
@@ -123,6 +124,67 @@ impl ExportCommand {
     }
 }
 
+/// Inventories native property headers in an explicitly selected public model file.
+/// Never connects to Studio, decodes property values, or traverses instance ancestry.
+#[derive(Debug, Parser)]
+pub struct PropertyInventoryCommand {
+    /// Public source-control binary model (.rbxm), not a private or whole-place capture.
+    pub input: PathBuf,
+
+    /// Destination JSON report, written only after the complete inventory succeeds.
+    #[clap(long, short)]
+    pub output: PathBuf,
+}
+
+impl PropertyInventoryCommand {
+    pub fn run(self) -> anyhow::Result<()> {
+        ensure!(
+            self.input
+                .extension()
+                .and_then(|extension| extension.to_str())
+                == Some("rbxm"),
+            "Property inventory requires an explicitly selected public binary model (.rbxm)."
+        );
+        ensure!(
+            std::fs::metadata(&self.input)?.is_file(),
+            "The native property inventory input must be a regular file."
+        );
+        let input = std::fs::File::open(&self.input)?;
+        ensure!(
+            input.metadata()?.len() <= MAX_RESPONSE_SIZE,
+            "The native property inventory input exceeds the size limit."
+        );
+        if self.output.exists() {
+            ensure!(
+                std::fs::canonicalize(&self.input)? != std::fs::canonicalize(&self.output)?,
+                "The property inventory output must be different from the input."
+            );
+        }
+        let mut bytes = Vec::new();
+        input.take(MAX_RESPONSE_SIZE + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_RESPONSE_SIZE,
+            "The native property inventory input exceeds the size limit."
+        );
+        let output = property_inventory_json(&bytes)?;
+        write_output(&self.output, &output)
+    }
+}
+
+fn property_inventory_json(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let inventory = binary::inventory_native_properties(bytes)?;
+    let report = serde_json::json!({
+        "formatVersion": 1,
+        "scope": "native-model-property-headers",
+        "sourceBytes": bytes.len(),
+        "sourceSha256": format!("{:x}", Sha256::digest(bytes)),
+        "classes": inventory.classes,
+    });
+    let mut output = serde_json::to_vec_pretty(&report)?;
+    output.push(b'\n');
+    Ok(output)
+}
+
 /// Direction sessions only change live-sync traffic, so export works with both protocols.
 fn supports_export_protocol(version: u64) -> bool {
     version == PROTOCOL_VERSION || version == DIRECTIONAL_PROTOCOL_VERSION
@@ -210,6 +272,128 @@ mod tests {
     use crate::web::export::{CaptureManifest, CaptureRoot, CaptureService};
     use rbx_dom_weak::{types::Variant, ustr, InstanceBuilder};
     use std::collections::HashMap;
+
+    fn inventory_model_bytes() -> Vec<u8> {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("Folder")
+                .with_name("Do not output this instance name")
+                .with_property("UnrecognizedHeader", "Do not output this property value"),
+        );
+        let mut bytes = Vec::new();
+        rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn property_inventory_reports_original_headers_and_input_identity_without_values() {
+        let bytes = inventory_model_bytes();
+        let output = property_inventory_json(&bytes).unwrap();
+        assert_eq!(output, property_inventory_json(&bytes).unwrap());
+        let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(report["formatVersion"], 1);
+        assert_eq!(report["scope"], "native-model-property-headers");
+        assert_eq!(report["sourceBytes"], bytes.len());
+        assert_eq!(
+            report["sourceSha256"],
+            format!("{:x}", Sha256::digest(&bytes))
+        );
+        assert_eq!(report["classes"][0]["className"], "Folder");
+        let properties = report["classes"][0]["properties"].as_array().unwrap();
+        assert!(properties.iter().any(|property| {
+            property["name"] == "UnrecognizedHeader" && property["binaryType"] == 1
+        }));
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.contains("Do not output"));
+        assert!(output.ends_with('\n'));
+    }
+
+    #[test]
+    fn property_inventory_writes_atomically_and_preserves_output_after_refusal() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("input.rbxm");
+        let output = directory.path().join("inventory.json");
+        let bytes = inventory_model_bytes();
+        std::fs::write(&input, &bytes).unwrap();
+        PropertyInventoryCommand {
+            input: input.clone(),
+            output: output.clone(),
+        }
+        .run()
+        .unwrap();
+        let accepted = std::fs::read(&output).unwrap();
+        assert_eq!(accepted, property_inventory_json(&bytes).unwrap());
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+
+        std::fs::write(&input, b"Invalid native input with a sentinel value").unwrap();
+        assert!(PropertyInventoryCommand {
+            input: input.clone(),
+            output: output.clone(),
+        }
+        .run()
+        .is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), accepted);
+        std::fs::remove_file(&output).unwrap();
+        assert!(PropertyInventoryCommand {
+            input,
+            output: output.clone()
+        }
+        .run()
+        .is_err());
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn property_inventory_refuses_input_replacement_whole_places_and_oversized_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("input.rbxm");
+        let output = directory.path().join("inventory.json");
+        let bytes = inventory_model_bytes();
+        std::fs::write(&input, &bytes).unwrap();
+        let error = PropertyInventoryCommand {
+            input: input.clone(),
+            output: input.clone(),
+        }
+        .run()
+        .unwrap_err();
+        assert!(error.to_string().contains("different from the input"));
+        assert_eq!(std::fs::read(&input).unwrap(), bytes);
+
+        let place = directory.path().join("place.rbxl");
+        std::fs::write(&place, &bytes).unwrap();
+        assert!(PropertyInventoryCommand {
+            input: place,
+            output: output.clone(),
+        }
+        .run()
+        .is_err());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&input)
+            .unwrap()
+            .set_len(MAX_RESPONSE_SIZE + 1)
+            .unwrap();
+        let error = PropertyInventoryCommand {
+            input,
+            output: output.clone(),
+        }
+        .run()
+        .unwrap_err();
+        assert!(error.to_string().contains("size limit"));
+        assert!(!output.exists());
+
+        let directory_input = directory.path().join("directory.rbxm");
+        std::fs::create_dir(&directory_input).unwrap();
+        let error = PropertyInventoryCommand {
+            input: directory_input,
+            output: output.clone(),
+        }
+        .run()
+        .unwrap_err();
+        assert!(error.to_string().contains("regular file"));
+        assert!(!output.exists());
+    }
 
     fn capture(scope: Scope) -> CaptureResult {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
