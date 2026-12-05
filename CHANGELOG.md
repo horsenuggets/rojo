@@ -31,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.25`
+
 * Drained queued filesystem publications in one ordered worker instead of an unbounded
   Promise chain, preventing C stack overflows when a pending patch releases a large
   backlog or fails during reconciliation. Preserved publication cursors and stopped
