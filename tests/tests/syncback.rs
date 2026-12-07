@@ -450,7 +450,7 @@ fn native_property_metadata_survives_export_build_and_reexport() {
             Variant::String(source.into())
         );
         // Capturing this concrete class activates its existing explicit empty-GUID
-        // policy. Authored GUIDs remain exact, and missing policy evidence must refuse.
+        // policy. Without that evidence, absence must remain distinct from an empty GUID.
         let database = rbx_reflection_database::get().unwrap();
         let guid_default = &database.classes["ModuleScript"].default_properties["ScriptGuid"];
         assert!(database.classes["ModuleScript"]
@@ -483,15 +483,27 @@ fn native_property_metadata_survives_export_build_and_reexport() {
             .unwrap()
             .default_properties
             .remove("ScriptGuid");
-        let mut rejected = Vec::new();
-        let problem = rbx_binary::Serializer::new()
+        let mut preserved = Vec::new();
+        rbx_binary::Serializer::new()
             .reflection_database(&unavailable)
-            .serialize(&mut rejected, &dom, &[dom.root_ref()])
-            .unwrap_err()
-            .to_string();
-        assert!(rejected.is_empty());
-        assert!(problem.contains("ModuleScript.ScriptGuid"), "{problem}");
-        assert!(problem.contains("NoGuid"), "{problem}");
+            .serialize(&mut preserved, &dom, &[dom.root_ref()])
+            .unwrap();
+        let preserved = rbx_binary::from_reader(preserved.as_slice()).unwrap();
+        for name in ["ModuleScript", "NoGuid"] {
+            let script = preserved
+                .descendants()
+                .find(|instance| instance.name == name)
+                .unwrap();
+            let expected = (name == "ModuleScript").then_some(Variant::String(guid.into()));
+            assert_eq!(
+                script.properties.get(&ustr("ScriptGuid")),
+                expected.as_ref()
+            );
+            assert_eq!(
+                script.properties.get(&ustr("Source")),
+                Some(&Variant::String(source.into()))
+            );
+        }
         dom.destroy(no_guid);
         let input = temp.path().join("input.rbxm");
         rbx_binary::to_writer(fs::File::create(&input).unwrap(), &dom, &[dom.root_ref()]).unwrap();
