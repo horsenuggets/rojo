@@ -31,6 +31,12 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.26`
+
+* Preserved missing binary properties without inventing unavailable concrete defaults.
+  Instances with different property-presence patterns use separate native type groups,
+  retaining authored values, references, aliases and migration targets. Fixed place and
+  fixture builds with mixed Folder tags and MaterialVariant texture-pack Content.
 * Added an offline property-header inventory for explicitly selected public binary model
   files. Reports original native class, property and type metadata without decoding values
   or traversing hierarchy, and refuses service-bearing or whole-place inputs.
