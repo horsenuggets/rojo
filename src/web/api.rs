@@ -1381,7 +1381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn binary_serialization_refuses_unknown_cells_without_mutating_or_stopping_session() {
+    async fn binary_serialization_preserves_omitted_cells_without_mutating_session() {
         use memofs::{InMemoryFs, Vfs, VfsSnapshot};
 
         let mut backend = InMemoryFs::new();
@@ -1407,13 +1407,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(ids.len(), 2);
-        for (ids, expected) in [
-            (ids, StatusCode::INTERNAL_SERVER_ERROR),
-            (Vec::new(), StatusCode::OK),
-        ] {
+        for ids in [ids, Vec::new()] {
             let request = SerializeRequest {
                 session_id: session.session_id(),
-                ids: ids.into_iter().collect(),
+                ids: ids.clone(),
             };
             let response = call(
                 session.clone(),
@@ -1425,22 +1422,23 @@ mod tests {
                     .unwrap(),
             )
             .await;
-            assert_eq!(response.status(), expected);
+            assert_eq!(response.status(), StatusCode::OK);
             let bytes = body::to_bytes(response.into_body()).await.unwrap();
-            if expected == StatusCode::INTERNAL_SERVER_ERROR {
-                let error: serde_json::Value = deserialize_msgpack(&bytes).unwrap();
-                assert_eq!(error["kind"], "InternalError");
-                assert!(
-                    error["details"]
-                        .as_str()
-                        .unwrap()
-                        .contains("NumberValue.Value"),
-                    "{error}"
-                );
-            } else {
-                let response: SerializeResponse = deserialize_msgpack(&bytes).unwrap();
-                assert_eq!(response.session_id, session.session_id());
-                assert!(response.instances.is_empty());
+            let response: SerializeResponse = deserialize_msgpack(&bytes).unwrap();
+            assert_eq!(response.session_id, session.session_id());
+            assert_eq!(response.instances.len(), ids.len());
+            for id in ids {
+                let model = &response.instances[&id];
+                let dom = rbx_binary::from_reader(model.model_contents.as_slice()).unwrap();
+                let instance = dom.get_by_ref(dom.root().children()[0]).unwrap();
+                assert_eq!(instance.class, ustr("NumberValue"));
+                let expected = if instance.name == "Authored" {
+                    Some(Variant::Float64(7.0))
+                } else {
+                    assert_eq!(instance.name, "Unknown");
+                    None
+                };
+                assert_eq!(instance.properties.get(&ustr("Value")), expected.as_ref());
             }
         }
         let tree = session.tree();
