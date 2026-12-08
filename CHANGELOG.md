@@ -31,6 +31,15 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.27`
+
+* Fixed binary model syncback crashes caused by Decal and Texture color map migrations.
+  The CLI and plugin now share corrected native texture aliases without dropping
+  authored content. Canonical values take precedence over aliases and legacy migrations
+  regardless of input order, including deferred XML references and explicit nulls.
+* Invalid binary migration targets now return descriptive serialization errors instead
+  of panicking.
+
 ## `7.7.1-horse.2.26`
 
 * Preserved missing binary properties without inventing unavailable concrete defaults.
