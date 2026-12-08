@@ -386,6 +386,57 @@ mod test {
     }
 
     #[test]
+    fn binary_model_syncback_preserves_decal_color_map_content() {
+        use rbx_dom_weak::types::Content;
+
+        let (_temp, root) = project_on_disk();
+        let input = WeakDom::new(
+            InstanceBuilder::new("Folder").with_child(
+                InstanceBuilder::new("Folder")
+                    .with_name("Lobby")
+                    .with_children([
+                        InstanceBuilder::new("Decal").with_property(
+                            "ColorMap",
+                            Variant::ContentId("rbxassetid://123".into()),
+                        ),
+                        InstanceBuilder::new("Texture")
+                            .with_property(
+                                "ColorMap",
+                                Variant::ContentId("rbxassetid://456".into()),
+                            )
+                            .with_property(
+                                "ColorMapContent",
+                                Content::from_uri("rbxassetid://456"),
+                            ),
+                    ]),
+            ),
+        );
+        syncback(
+            &root,
+            r#"{"modelTrees":[{"pattern":"Lobby","format":"rbxm"}]}"#,
+            input,
+        )
+        .unwrap();
+        let bytes = std::fs::read(root.join("src/Lobby.rbxm")).unwrap();
+        let decoded = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+        let lobby = decoded.get_by_ref(decoded.root().children()[0]).unwrap();
+        assert_eq!(lobby.children().len(), 2);
+        for (referent, uri) in lobby
+            .children()
+            .iter()
+            .zip(["rbxassetid://123", "rbxassetid://456"])
+        {
+            let instance = decoded.get_by_ref(*referent).unwrap();
+            assert_eq!(
+                instance
+                    .properties
+                    .get(&rbx_dom_weak::ustr("TextureContent")),
+                Some(&Variant::Content(Content::from_uri(uri))),
+            );
+        }
+    }
+
+    #[test]
     fn terrain_is_a_binary_subtree_with_or_without_directory_layout() {
         for as_directories in [false, true] {
             let (_temp, root) = project_on_disk();
