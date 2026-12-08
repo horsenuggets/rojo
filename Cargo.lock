@@ -526,7 +526,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1535,7 +1535,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1932,7 +1932,7 @@ dependencies = [
 [[package]]
 name = "rbx_binary"
 version = "3.0.0"
-source = "git+https://github.com/horsenuggets/rbx-dom?rev=06fa9f951dae388a202915f9b3852187e86e30b8#06fa9f951dae388a202915f9b3852187e86e30b8"
+source = "git+https://github.com/horsenuggets/rbx-dom?rev=b03bdcea6976daf13f8b3e932e3265090c3122ab#b03bdcea6976daf13f8b3e932e3265090c3122ab"
 dependencies = [
  "ahash",
  "log",
@@ -1949,7 +1949,7 @@ dependencies = [
 [[package]]
 name = "rbx_dom_weak"
 version = "4.2.0"
-source = "git+https://github.com/horsenuggets/rbx-dom?rev=06fa9f951dae388a202915f9b3852187e86e30b8#06fa9f951dae388a202915f9b3852187e86e30b8"
+source = "git+https://github.com/horsenuggets/rbx-dom?rev=b03bdcea6976daf13f8b3e932e3265090c3122ab#b03bdcea6976daf13f8b3e932e3265090c3122ab"
 dependencies = [
  "ahash",
  "rbx_types",
@@ -1961,7 +1961,7 @@ dependencies = [
 [[package]]
 name = "rbx_reflection"
 version = "7.0.0"
-source = "git+https://github.com/horsenuggets/rbx-dom?rev=06fa9f951dae388a202915f9b3852187e86e30b8#06fa9f951dae388a202915f9b3852187e86e30b8"
+source = "git+https://github.com/horsenuggets/rbx-dom?rev=b03bdcea6976daf13f8b3e932e3265090c3122ab#b03bdcea6976daf13f8b3e932e3265090c3122ab"
 dependencies = [
  "rbx_types",
  "serde",
@@ -1971,7 +1971,7 @@ dependencies = [
 [[package]]
 name = "rbx_reflection_database"
 version = "3.0.0+roblox-728"
-source = "git+https://github.com/horsenuggets/rbx-dom?rev=06fa9f951dae388a202915f9b3852187e86e30b8#06fa9f951dae388a202915f9b3852187e86e30b8"
+source = "git+https://github.com/horsenuggets/rbx-dom?rev=b03bdcea6976daf13f8b3e932e3265090c3122ab#b03bdcea6976daf13f8b3e932e3265090c3122ab"
 dependencies = [
  "dirs 6.0.0",
  "log",
@@ -1983,7 +1983,7 @@ dependencies = [
 [[package]]
 name = "rbx_types"
 version = "3.1.0"
-source = "git+https://github.com/horsenuggets/rbx-dom?rev=06fa9f951dae388a202915f9b3852187e86e30b8#06fa9f951dae388a202915f9b3852187e86e30b8"
+source = "git+https://github.com/horsenuggets/rbx-dom?rev=b03bdcea6976daf13f8b3e932e3265090c3122ab#b03bdcea6976daf13f8b3e932e3265090c3122ab"
 dependencies = [
  "base64 0.13.1",
  "bitflags 2.13.2",
@@ -1997,7 +1997,7 @@ dependencies = [
 [[package]]
 name = "rbx_xml"
 version = "3.0.0"
-source = "git+https://github.com/horsenuggets/rbx-dom?rev=06fa9f951dae388a202915f9b3852187e86e30b8#06fa9f951dae388a202915f9b3852187e86e30b8"
+source = "git+https://github.com/horsenuggets/rbx-dom?rev=b03bdcea6976daf13f8b3e932e3265090c3122ab#b03bdcea6976daf13f8b3e932e3265090c3122ab"
 dependencies = [
  "ahash",
  "base64 0.13.1",
@@ -2890,7 +2890,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2fb391ac70462b3097a755618fbf9c8f95ecc1eb379a414f7b46f202ed10db1f"
 dependencies = [
  "cc",
- "windows-targets 0.48.5",
+ "windows-targets 0.52.6",
 ]
 
 [[package]]
