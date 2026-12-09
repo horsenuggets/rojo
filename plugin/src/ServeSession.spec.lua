@@ -6080,6 +6080,54 @@ return function()
 		edited:Destroy()
 	end)
 
+	-- An edit made while connecting must survive the initial catch-up and be sent
+	-- ahead of edits made later, while the rest of the catch-up still applies.
+	it("should hold edits made while connecting and keep them out of the catch-up", function()
+		local root = Instance.new("Folder")
+		local edited = Instance.new("Part")
+		edited.Name = "Edited"
+		edited.Parent = root
+		local other = Instance.new("Part")
+		other.Name = "Other"
+		other.Parent = root
+		local unmanaged = Instance.new("Part")
+		local pasted = Instance.new("Folder")
+		pasted.Name = "Pasted"
+		pasted.Parent = root
+		local session = sessionState({
+			__deferredChanges = { { instance = other, propertyName = "Name" } },
+			__instanceMap = { fromInstances = { [root] = "ROOT", [edited] = "EDITED", [other] = "OTHER" } },
+		}, ServeSession)
+		local catchUp = {
+			updated = {
+				{ id = "EDITED", changedName = "Server", changedProperties = { CFrame = "server" } },
+				{ id = "OTHER", changedProperties = { CFrame = "server", Anchored = "server" } },
+			},
+		}
+		session:__keepConnectingEdits(catchUp, {
+			{ child = pasted },
+			{ instance = edited, propertyName = "Name" },
+			{ instance = other, propertyName = "Name" },
+			{ instance = edited, propertyName = "CFrame" },
+			{ instance = other, propertyName = "Anchored" },
+			{ instance = edited, propertyName = "Source" },
+			{ instance = unmanaged, propertyName = "CFrame" },
+		})
+
+		expect(#catchUp.updated).to.equal(1)
+		expect(catchUp.updated[1].id).to.equal("OTHER")
+		expect(catchUp.updated[1].changedProperties.CFrame).to.equal("server")
+		expect(catchUp.updated[1].changedProperties.Anchored).to.equal(nil)
+		local held = {}
+		for _, change in session.__deferredChanges do
+			local target = change.child or change.instance
+			table.insert(held, target.Name .. "." .. (change.propertyName or "Added"))
+		end
+		expect(table.concat(held, ",")).to.equal("Pasted.Added,Edited.Name,Edited.CFrame,Other.Anchored,Other.Name")
+		root:Destroy()
+		unmanaged:Destroy()
+	end)
+
 	-- A rejected addition stops being tracked, root and all, and only the
 	-- additions the server rejected are affected. A failed write rejects all.
 	it("should stop tracking only the additions the server rejected", function()

@@ -31,6 +31,12 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Kept Studio edits made while a two-way session is still connecting. On a large place
+  the initial sync could take long enough for an edit to slip in first, and its catch-up
+  then undid it: moved or renamed instances were replaced by fresh copies, pasted ones
+  were deleted, and edited properties were put back. These edits now sync once the
+  session connects.
+
 ## `7.7.1-horse.2.28`
 
 * Fixed two-way sync rejecting Studio attribute edits on project-defined nodes such as

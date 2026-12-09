@@ -16,6 +16,7 @@ local Timer = require(script.Parent.Timer)
 
 local ChangeBatcher = require(script.Parent.ChangeBatcher)
 local Config = require(script.Parent.Config)
+local ConnectingEdits = require(script.Parent.ConnectingEdits)
 local DirectionPolicy = require(script.Parent.DirectionPolicy)
 local ForwardSyncPolicy = require(script.Parent.ForwardSyncPolicy)
 local encodePatchUpdate = require(script.Parent.ChangeBatcher.encodePatchUpdate)
@@ -778,6 +779,74 @@ function ServeSession:__releaseDeferredChanges()
 			self:__queueChange(change.instance, change.propertyName)
 		end
 	end
+end
+
+-- Holds the edits made while connecting like any edit made during the initial sync,
+-- ahead of the ones held since because they came first, and leaves the edited fields
+-- out of the initial catch-up so Studio's values are sent instead of overwritten.
+-- Source keeps its own draft handling.
+function ServeSession:__keepConnectingEdits(catchUpPatch, changes)
+	if next(changes) == nil then
+		return
+	end
+	local instanceMap = self.__instanceMap
+	local deferred = self.__deferredChanges or {}
+	-- Tracked instances report their own later edits, so skip what is already held.
+	local held = {}
+	for _, change in deferred do
+		held[change.child or change.instance] = held[change.child or change.instance] or {}
+		held[change.child or change.instance][change.propertyName or "Added"] = true
+	end
+	local kept, edited = {}, {}
+	for _, change in changes do
+		local target = change.child or change.instance
+		local kind = change.propertyName or "Added"
+		if held[target] and held[target][kind] then
+			continue
+		end
+		if change.child ~= nil then
+			if instanceMap.fromInstances[change.child.Parent] == nil then
+				continue
+			end
+		else
+			local id = instanceMap.fromInstances[change.instance]
+			if id == nil or change.propertyName == "Source" then
+				continue
+			end
+			edited[id] = edited[id] or {}
+			edited[id][change.propertyName] = true
+		end
+		table.insert(kept, change)
+	end
+	table.move(deferred, 1, #deferred, #kept + 1, kept)
+	self.__deferredChanges = kept
+
+	local updated = {}
+	for _, update in catchUpPatch.updated do
+		local properties = edited[update.id]
+		if properties ~= nil then
+			for propertyName in properties do
+				if propertyName == "Name" then
+					update.changedName = nil
+				elseif propertyName == "Parent" then
+					update.changedParent = nil
+				else
+					update.changedProperties[propertyName] = nil
+				end
+			end
+			if
+				next(update.changedProperties) == nil
+				and update.changedName == nil
+				and update.changedParent == nil
+				and update.changedClassName == nil
+				and update.changedMetadata == nil
+			then
+				continue
+			end
+		end
+		table.insert(updated, update)
+	end
+	catchUpPatch.updated = updated
 end
 
 -- Retain the revision preceding the first local change, even if a websocket
@@ -2511,6 +2580,9 @@ function ServeSession:start()
 		end
 		return
 	end
+	if self.__twoWaySync and not self.__suspended then
+		self.__connectingEdits = ConnectingEdits.start(game, yieldBudget(), Selection)
+	end
 
 	apiContext
 		:connect()
@@ -3749,17 +3821,40 @@ function ServeSession:__initialSync(serverInfo)
 		-- Studio's script timeout unless they yield along the way.
 		local step = self:__syncStep(yieldBudget())
 		local preview = self:__beginForwardPreview(PatchSet.newEmpty())
-		self.__reconciler:hydrate(readResponseBody.instances, serverInfo.rootInstanceId, game, step)
-		checkCurrent()
 
-		-- Calculate the initial patch to apply to the DataModel to catch us
-		-- up to what Rojo thinks the place should look like.
-		Log.trace("Computing changes that plugin needs to make to catch up to server...")
-		self:setLoadingText("Finding differences between server and Studio...")
+		-- Edits made while connecting would otherwise come out of the match below as
+		-- differences to undo, so it matches the place as it was when connecting
+		-- began. Protected sessions keep failing closed on them instead.
+		local connectingEdits = self.__connectingEdits
+		self.__connectingEdits = nil
+		if connectingEdits ~= nil and (not self.__twoWaySync or self.__forwardSyncPolicy ~= nil) then
+			connectingEdits:stop()
+			connectingEdits = nil
+		end
+		local structure = if connectingEdits ~= nil then connectingEdits:structure() else nil
+		local matched, success, catchUpPatch = pcall(function()
+			self.__reconciler:hydrate(readResponseBody.instances, serverInfo.rootInstanceId, game, step, structure)
+			checkCurrent()
+
+			-- Calculate the initial patch to apply to the DataModel to catch us
+			-- up to what Rojo thinks the place should look like.
+			Log.trace("Computing changes that plugin needs to make to catch up to server...")
+			self:setLoadingText("Finding differences between server and Studio...")
+			checkCurrent()
+			return self.__reconciler:diff(readResponseBody.instances, serverInfo.rootInstanceId, step, structure)
+		end)
+		if not matched then
+			if connectingEdits ~= nil then
+				connectingEdits:stop()
+			end
+			error(success, 0)
+		end
 		checkCurrent()
-		local success, catchUpPatch =
-			self.__reconciler:diff(readResponseBody.instances, serverInfo.rootInstanceId, step)
-		checkCurrent()
+		-- Taken before anything yields, so every later edit reaches the session
+		-- through the instances it now tracks.
+		if connectingEdits ~= nil then
+			self:__keepConnectingEdits(catchUpPatch, connectingEdits:finish())
+		end
 
 		-- Read-only sessions never submit a Source baseline. Hydration itself is not
 		-- consumption evidence for writable sessions with older unsaved documents.
@@ -3952,6 +4047,10 @@ function ServeSession:__stopInternal(err)
 		end
 	end
 	self.__apiContext:disconnect()
+	if self.__connectingEdits ~= nil then
+		self.__connectingEdits:stop()
+		self.__connectingEdits = nil
+	end
 	if not resumable then
 		self.__instanceMap:stop()
 		self.__changeBatcher:stop()
