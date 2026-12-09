@@ -187,6 +187,9 @@ pub(crate) fn snapshot_shallow_project_node(
     let mut snapshot =
         snapshot_project_node(&shallow, project_path, name, node, vfs, parent_class)?;
     if let Some(snapshot) = &mut snapshot {
+        if let Some(require_context) = &context.require_context {
+            prepare_requires(snapshot, vfs, require_context)?;
+        }
         clear_shallow(snapshot);
     }
     Ok(snapshot)
