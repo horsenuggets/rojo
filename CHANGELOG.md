@@ -31,6 +31,10 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Fixed misleading nil-reference warnings during scoped syncback when existing portable
+  target markers preserve references outside the temporary tree. Genuinely unresolved
+  references still warn, and explicit reference clears still remove stale markers.
+
 ## `7.7.1-horse.2.27`
 
 * Fixed binary model syncback crashes caused by Decal and Texture color map migrations.
