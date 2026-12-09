@@ -31,6 +31,18 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.28`
+
+* Fixed two-way sync rejecting Studio attribute edits on project-defined nodes such as
+  Workspace. Attribute changes now persist to the declaring project's `$attributes`
+  without changing mounted children or unrelated declarations. Project attribute writes
+  respect `ignoreTrees` exclusions for the edited instance and its ancestors.
+* Prevented incoming part CFrame updates from dragging connected anchored roots and
+  producing unintended syncback transforms. Detached parts retain their existing setter.
+* Fixed misleading nil-reference warnings during scoped syncback when existing portable
+  target markers preserve references outside the temporary tree. Genuinely unresolved
+  references still warn, and explicit reference clears still remove stale markers.
+
 ## `7.7.1-horse.2.27`
 
 * Fixed binary model syncback crashes caused by Decal and Texture color map migrations.

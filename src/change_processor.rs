@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use crate::{
     message_queue::{structural_targets, MessageOrigin, MessageQueue},
     project::Project,
-    resolution::normalize_json_variant,
+    resolution::{normalize_json_variant, UnresolvedValue},
     rojo_ref::merge_link_attributes,
     serve_session::SyncDirection,
     snapshot::{
@@ -24,7 +24,8 @@ use crate::{
         RojoTree, SnapshotReferents,
     },
     snapshot_middleware::{
-        snapshot_from_vfs, snapshot_project_node, snapshot_shallow_from_vfs, Middleware,
+        snapshot_from_vfs, snapshot_project_node, snapshot_shallow_from_vfs,
+        snapshot_shallow_project_node, Middleware,
     },
     syncback::{
         can_write_property, decide_property_write, drop_duplicate_ids, drop_ignored_properties,
@@ -6134,6 +6135,9 @@ impl JobThreadContext {
         context: &WriteContext,
         attempt: u32,
     ) {
+        // Project attribute overrides belong to their declarations, even when
+        // the instance's payload is stored in a model file.
+        let project_attributes = ProjectAttributeTarget::for_update(tree, update);
         // Model files store their whole subtree, so their edits rewrite it. A
         // reference set on an instance in a directory's metadata needs the
         // same rewrite, which links it through attributes.
@@ -6145,6 +6149,7 @@ impl JobThreadContext {
             .get_metadata(update.id)
             .and_then(|metadata| metadata.middleware);
         let stored = match stored_in(tree, update.id) {
+            _ if project_attributes.is_some() => None,
             Some(StoredIn::Model(model)) => Some(StoredIn::Model(model)),
             Some(StoredIn::Inline(owner)) if sets_reference => Some(StoredIn::Inline(owner)),
             _ if is_model_middleware(middleware) => Some(StoredIn::Model(update.id)),
@@ -6181,10 +6186,14 @@ impl JobThreadContext {
         let inline_owner = inline_owner(tree, id);
         let owner_id = inline_owner.unwrap_or(id);
         let owner = tree.get_instance(owner_id).unwrap();
-        let path = match owner.metadata().instigating_source.as_ref() {
-            // Instances made by a project file can't be written back, and checking
-            // them would re-snapshot the whole project, so they're rejected first.
-            Some(InstigatingSource::Path(path))
+        let path = match (
+            project_attributes.as_ref(),
+            owner.metadata().instigating_source.as_ref(),
+        ) {
+            (Some(target), _) => &target.path,
+            // Other project-defined edits remain unsupported without snapshotting
+            // the project and all the files mounted below it.
+            (None, Some(InstigatingSource::Path(path)))
                 if owner.metadata().middleware != Some(Middleware::Project) =>
             {
                 path
@@ -6215,7 +6224,23 @@ impl JobThreadContext {
         let validates_imports = update.changed_properties.contains_key(&ustr("Source"))
             && owner.metadata().context.captures_import_inputs();
         let served_import_inputs = owner.metadata().import_inputs.clone();
+        let snapshot_owner =
+            |context: &InstanceContext, vfs: &Vfs, path: &Path| match &project_attributes {
+                Some(target) => target.snapshot(context, vfs),
+                None => snapshot_shallow_from_vfs(context, vfs, path),
+            };
         let mut validation_paths = owner.metadata().relevant_paths.clone();
+        if project_attributes.is_some() {
+            validation_paths.extend(
+                owner
+                    .metadata()
+                    .context
+                    .served_projects
+                    .0
+                    .iter()
+                    .map(|project| project.file_location.clone()),
+            );
+        }
         if validates_imports {
             validation_paths.extend(
                 served_import_inputs
@@ -6267,7 +6292,7 @@ impl JobThreadContext {
         }
         // Only the owner's own file matters here, so its separately stored
         // children aren't read, which keeps writes to large folders fast.
-        let snapshot = match snapshot_shallow_from_vfs(&owner.metadata().context, &self.vfs, path) {
+        let snapshot = match snapshot_owner(&owner.metadata().context, &self.vfs, path) {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 errors.push(WriteError {
@@ -6364,10 +6389,12 @@ impl JobThreadContext {
                 .extend(restoration.updated_instances);
             return;
         }
-        if matches!(
-            owner.metadata().middleware,
-            Some(Middleware::Rbxm | Middleware::Rbxmx | Middleware::JsonModel)
-        ) {
+        if project_attributes.is_none()
+            && matches!(
+                owner.metadata().middleware,
+                Some(Middleware::Rbxm | Middleware::Rbxmx | Middleware::JsonModel)
+            )
+        {
             errors.push(WriteError {
                 kind: None,
                 id,
@@ -6556,7 +6583,9 @@ impl JobThreadContext {
         let name = accepted_name.as_deref().unwrap_or(disk_name);
         // A directory's metadata file also holds its inline descendants, so it is
         // rewritten from all of them rather than from the edited instance alone.
-        let new_tree = if inline_owner.is_some() || has_inline_children(tree, id) {
+        let new_tree = if project_attributes.is_none()
+            && (inline_owner.is_some() || has_inline_children(tree, id))
+        {
             inline_subtree(
                 tree,
                 owner_id,
@@ -6587,19 +6616,37 @@ impl JobThreadContext {
                 baseline
             });
         let baseline = historical_tree.as_ref().unwrap_or(tree);
-        let serialized =
-            if inline_owner.is_none() && accepted_properties.contains_key(&ustr("RunContext")) {
-                crate::syncback::syncback_script_migration(
-                    &self.vfs,
-                    baseline,
-                    &self.project(),
-                    owner_id,
-                    new_tree,
-                )
+        let serialized = if let Some(target) = &project_attributes {
+            let instance_path = baseline.inner().full_path_of(id, "/");
+            if self.project().syncback_rules.as_ref().is_some_and(|rules| {
+                rules
+                    .ignore_trees
+                    .iter()
+                    .any(|ignored| instance_path.starts_with(ignored))
+            }) {
+                Err(anyhow::anyhow!(
+                    "This instance is excluded by the project's syncback rules"
+                ))
             } else {
-                syncback_instance(&self.vfs, baseline, &self.project(), owner_id, new_tree)
+                target
+                    .serialize(
+                        &self.vfs,
+                        new_tree.root().properties.get(&ustr("Attributes")),
+                    )
                     .map(|snapshot| (snapshot, None))
-            };
+            }
+        } else if inline_owner.is_none() && accepted_properties.contains_key(&ustr("RunContext")) {
+            crate::syncback::syncback_script_migration(
+                &self.vfs,
+                baseline,
+                &self.project(),
+                owner_id,
+                new_tree,
+            )
+        } else {
+            syncback_instance(&self.vfs, baseline, &self.project(), owner_id, new_tree)
+                .map(|snapshot| (snapshot, None))
+        };
         let (mut staged, migration) = match serialized {
             Ok(output) => output,
             Err(err) => {
@@ -6688,7 +6735,9 @@ impl JobThreadContext {
                 }
             }
         }
-        if let Some(payload_property) = payload_property.filter(|_| migration.is_none()) {
+        if let Some(payload_property) =
+            payload_property.filter(|_| migration.is_none() && project_attributes.is_none())
+        {
             let source = source_file(&owner);
             if !accepted_properties.contains_key(&payload_property) {
                 // The payload may be script Source, text Value, or table Contents.
@@ -6735,7 +6784,7 @@ impl JobThreadContext {
                 .extend(disk_restoration(tree, owner_id, update, snapshot).updated_instances);
             return;
         }
-        let latest = match snapshot_shallow_from_vfs(&owner.metadata().context, &self.vfs, &path) {
+        let latest = match snapshot_owner(&owner.metadata().context, &self.vfs, &path) {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 errors.push(WriteError {
@@ -6752,7 +6801,7 @@ impl JobThreadContext {
             match expected_filesystem(&expected, Some(&staged), self.project().folder_location())
                 .map_err(anyhow::Error::from)
                 .and_then(|vfs| {
-                    let snapshot = snapshot_shallow_from_vfs(&owner_context, &vfs, &readback_path)?;
+                    let snapshot = snapshot_owner(&owner_context, &vfs, &readback_path)?;
                     Ok((vfs, snapshot))
                 }) {
                 Ok(output) => output,
@@ -6891,19 +6940,19 @@ impl JobThreadContext {
                     }
                 }
                 let owner_context = tree.get_metadata(owner_id).unwrap().context.clone();
-                let saved_snapshot =
-                    match snapshot_shallow_from_vfs(&owner_context, &self.vfs, &readback_path) {
-                        Ok(snapshot) => snapshot,
-                        Err(err) => {
-                            errors.push(WriteError {
-                                kind: None,
-                                id,
-                                property: None,
-                                message: format!("Could not read saved filesystem state: {err:#}"),
-                            });
-                            return;
-                        }
-                    };
+                let saved_snapshot = match snapshot_owner(&owner_context, &self.vfs, &readback_path)
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(err) => {
+                        errors.push(WriteError {
+                            kind: None,
+                            id,
+                            property: None,
+                            message: format!("Could not read saved filesystem state: {err:#}"),
+                        });
+                        return;
+                    }
+                };
                 if let Err(err) = messages.observe_independent_bytes(
                     tree,
                     owner_id,
@@ -6987,7 +7036,7 @@ impl JobThreadContext {
             },
         }
         // Read again, since the disk may have moved on since the last read.
-        match snapshot_shallow_from_vfs(&owner_context, &self.vfs, &path) {
+        match snapshot_owner(&owner_context, &self.vfs, &path) {
             Ok(latest) => {
                 let restoration = disk_restoration(tree, owner_id, update, latest);
                 conflicts.updated_instances.retain(|patch| patch.id != id);
@@ -7246,6 +7295,182 @@ fn retarget_refs(dom: &mut WeakDom, copies: &HashMap<Ref, Ref>) {
                 }
             }
         }
+    }
+}
+
+/// A declaration address, not a whole-project syncback target. Attribute edits must
+/// not serialize children or rewrite the files mounted below a service.
+struct ProjectAttributeTarget {
+    path: PathBuf,
+    nodes: Vec<ProjectAttributeNode>,
+    parent_class: Option<String>,
+    containing: Option<Box<Self>>,
+}
+
+struct ProjectAttributeNode {
+    name: String,
+    path: Option<crate::project::PathNode>,
+    class_name: Option<Ustr>,
+    id: Option<String>,
+}
+
+impl ProjectAttributeTarget {
+    fn for_update(tree: &RojoTree, update: &PatchUpdate) -> Option<Self> {
+        if update.changed_name.is_some()
+            || update.changed_parent.is_some()
+            || update.changed_class_name.is_some()
+            || update.changed_metadata.is_some()
+            || update.changed_properties.len() != 1
+            || !update.changed_properties.contains_key(&ustr("Attributes"))
+        {
+            return None;
+        }
+        Self::for_instance(tree, update.id)
+    }
+
+    fn for_instance(tree: &RojoTree, id: Ref) -> Option<Self> {
+        let Some(InstigatingSource::ProjectNode {
+            path, parent_class, ..
+        }) = &tree.get_metadata(id)?.instigating_source
+        else {
+            return None;
+        };
+        let mut nodes = Vec::new();
+        let mut current = id;
+        while let Some(instance) = tree.get_instance(current) {
+            match &instance.metadata().instigating_source {
+                Some(InstigatingSource::ProjectNode {
+                    path: declaration,
+                    name,
+                    node,
+                    ..
+                }) if declaration == path => {
+                    nodes.push(ProjectAttributeNode {
+                        name: name.clone(),
+                        path: node.path.clone(),
+                        class_name: node.class_name,
+                        id: node.id.clone(),
+                    });
+                    current = instance.parent();
+                }
+                _ => break,
+            }
+        }
+        nodes.reverse();
+        Some(Self {
+            path: path.clone(),
+            nodes,
+            parent_class: parent_class.clone(),
+            containing: std::iter::successors(tree.get_instance(current), |instance| {
+                tree.get_instance(instance.parent())
+            })
+            .find_map(|instance| Self::for_instance(tree, instance.id()))
+            .map(Box::new),
+        })
+    }
+
+    fn read_project<'a>(
+        &self,
+        projects: &'a HashMap<PathBuf, Project>,
+    ) -> anyhow::Result<Option<&'a Project>> {
+        // A still-existing nested declaration is not writable if its containing
+        // mount has moved to another project while the watcher is catching up.
+        if let Some(containing) = &self.containing {
+            if containing.read_project(projects)?.is_none() {
+                return Ok(None);
+            }
+        }
+        let project = projects
+            .get(&self.path)
+            .context("The served project declaration is unavailable")?;
+        let mut node = &project.tree;
+        for declared in &self.nodes {
+            let Some(child) = node.children.get(&declared.name) else {
+                return Ok(None);
+            };
+            anyhow::ensure!(
+                child.path == declared.path
+                    && child.class_name == declared.class_name
+                    && child.id == declared.id,
+                "The project declaration changed ownership. Apply its filesystem update before editing attributes"
+            );
+            node = child;
+        }
+        Ok(Some(project))
+    }
+
+    fn snapshot(
+        &self,
+        context: &InstanceContext,
+        vfs: &Vfs,
+    ) -> anyhow::Result<Option<InstanceSnapshot>> {
+        // Several projects can share one root instance, so the instance ancestry
+        // alone cannot witness every containing declaration boundary.
+        let projects = context.served_projects.0.iter().map(|served| {
+            let current = Project::load_exact(vfs, &served.file_location, served.name.as_deref())?;
+            anyhow::ensure!(
+                current.tree.path == served.tree.path
+                    && current.tree.class_name == served.tree.class_name
+                    && current.tree.id == served.tree.id,
+                "The project root changed ownership. Apply its filesystem update before editing attributes"
+            );
+            Ok((current.file_location.clone(), current))
+        }).collect::<anyhow::Result<HashMap<_, _>>>()?;
+        let Some(project) = self.read_project(&projects)? else {
+            return Ok(None);
+        };
+        let node = self.nodes.iter().fold(&project.tree, |node, declared| {
+            &node.children[&declared.name]
+        });
+        let mut context = context.clone();
+        if let Some(index) = context
+            .served_projects
+            .0
+            .iter()
+            .position(|served| served.file_location == self.path)
+        {
+            Arc::make_mut(&mut context.served_projects.0)[index] = Arc::new(project.clone());
+        }
+        snapshot_shallow_project_node(
+            &context,
+            &self.path,
+            &self.nodes.last().unwrap().name,
+            node,
+            vfs,
+            self.parent_class.as_deref(),
+        )
+    }
+
+    fn serialize(&self, vfs: &Vfs, attributes: Option<&Variant>) -> anyhow::Result<FsSnapshot> {
+        let attributes = match attributes {
+            Some(Variant::Attributes(attributes)) => attributes
+                .iter()
+                .filter(|(name, _)| !name.starts_with("RBX"))
+                .map(|(name, value)| {
+                    (
+                        name.clone(),
+                        UnresolvedValue::from_variant_unambiguous(value.clone()),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            None => Default::default(),
+            _ => anyhow::bail!("Attributes must be an attribute dictionary"),
+        };
+        let mut project = crate::json::parse_value(&vfs.read_to_string(&self.path)?)?;
+        let mut node = project.get_mut("tree").context("Project tree is missing")?;
+        for declared in &self.nodes {
+            node = node
+                .get_mut(&declared.name)
+                .context("Project node is missing")?;
+        }
+        // An explicit empty override prevents $path metadata from resurrecting
+        // attributes after Studio deletes the last one.
+        node.as_object_mut()
+            .context("Project node must be an object")?
+            .insert("$attributes".into(), serde_json::to_value(attributes)?);
+        let mut staged = FsSnapshot::new();
+        staged.add_file(&self.path, crate::json::to_vec_pretty(&project)?);
+        Ok(staged)
     }
 }
 
@@ -11203,6 +11428,637 @@ mod tests {
             project: Arc::new(project).into(),
             sync_direction: None,
         }
+    }
+
+    #[test]
+    fn workspace_attributes_persist_to_the_project_declaration() {
+        for mounted in [false, true] {
+            let mut project = serde_json::json!({"name":"Test", "tree": {
+                "$className":"DataModel",
+                "Workspace": {"$className":"Workspace", "$attributes":{"Old":true},
+                    "Untouched":{"$className":"Folder"}},
+                "ReplicatedStorage":{"$className":"ReplicatedStorage", "$attributes":{"Keep":42}}
+            }});
+            if mounted {
+                project["tree"]["Workspace"]["$path"] = "world".into();
+            }
+            let job = project_job(
+                "default.project.json",
+                &project.to_string(),
+                vec![(
+                    "world",
+                    VfsSnapshot::dir([(
+                        "init.meta.json",
+                        VfsSnapshot::file(r#"{"attributes":{"Inherited":"disk"}}"#),
+                    )]),
+                )],
+            );
+            let id = find(&job, &["Workspace"]);
+            let child = find(&job, &["Workspace", "Untouched"]);
+            for attributes in [
+                Attributes::new().with("Count", Variant::Float64(3.0)),
+                Attributes::new().with("Count", Variant::Float64(4.0)),
+                Attributes::new(),
+            ] {
+                let mut update = empty_update(id);
+                update
+                    .changed_properties
+                    .insert(ustr("Attributes"), Some(attributes.clone().into()));
+                let (accepted, conflicts, errors) = studio_write(
+                    &job,
+                    PatchSet {
+                        updated_instances: vec![update],
+                        ..PatchSet::new()
+                    },
+                );
+                assert!(errors.is_empty(), "{errors:?}");
+                assert_eq!(conflicts, PatchSet::new());
+                assert_eq!(accepted.updated_instances.len(), 1);
+                let written: serde_json::Value =
+                    serde_json::from_slice(&job.vfs.read("/project/default.project.json").unwrap())
+                        .unwrap();
+                assert_eq!(
+                    written["tree"]["ReplicatedStorage"],
+                    project["tree"]["ReplicatedStorage"]
+                );
+                assert_eq!(
+                    written["tree"]["Workspace"]["Untouched"],
+                    project["tree"]["Workspace"]["Untouched"]
+                );
+                assert!(written["tree"]["Workspace"]["$attributes"].is_object());
+                job.apply_patches(PathBuf::from("/project/default.project.json"));
+                assert_eq!(find(&job, &["Workspace"]), id);
+                assert_eq!(find(&job, &["Workspace", "Untouched"]), child);
+                let tree = job.tree.lock().unwrap();
+                assert_eq!(
+                    tree.get_instance(id)
+                        .unwrap()
+                        .properties()
+                        .get(&ustr("Attributes")),
+                    Some(&attributes.clone().into())
+                );
+                drop(tree);
+                let fresh = snapshot_from_vfs(
+                    &Default::default(),
+                    &job.vfs,
+                    Path::new("/project/default.project.json"),
+                )
+                .unwrap()
+                .unwrap();
+                let workspace = fresh
+                    .children
+                    .iter()
+                    .find(|instance| instance.name == "Workspace")
+                    .unwrap();
+                assert_eq!(
+                    workspace.properties.get(&ustr("Attributes")),
+                    Some(&attributes.into())
+                );
+            }
+            assert_eq!(
+                &*job.vfs.read("/project/world/init.meta.json").unwrap(),
+                br#"{"attributes":{"Inherited":"disk"}}"#
+            );
+        }
+    }
+
+    #[test]
+    fn project_attribute_writes_respect_ignored_trees() {
+        for ignored in ["Test", "Test/Workspace"] {
+            let project = serde_json::json!({
+                "name": "Test",
+                "syncbackRules": {"ignoreTrees": [ignored]},
+                "tree": {
+                    "$className": "DataModel",
+                    "Workspace": {"$className": "Workspace", "$attributes": {"Old": true}}
+                }
+            })
+            .to_string();
+            let job = project_job("default.project.json", &project, vec![]);
+            let id = find(&job, &["Workspace"]);
+            let mut update = empty_update(id);
+            update.changed_properties.insert(
+                ustr("Attributes"),
+                Some(Attributes::new().with("New", true).into()),
+            );
+            let (accepted, conflicts, errors) = studio_write(
+                &job,
+                PatchSet {
+                    updated_instances: vec![update],
+                    ..PatchSet::new()
+                },
+            );
+            assert!(accepted.updated_instances.is_empty());
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].message.contains("excluded"), "{errors:?}");
+            assert_eq!(
+                conflicts.updated_instances[0].changed_properties[&ustr("Attributes")],
+                Some(Attributes::new().with("Old", true).into())
+            );
+            assert_eq!(
+                job.vfs
+                    .read_to_string("/project/default.project.json")
+                    .unwrap()
+                    .as_str(),
+                project.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_attributes_respect_nested_declaration_ownership_without_reading_children() {
+        let project = r#"{"name":"Test","tree":{"$className":"DataModel",
+            "Workspace":{"$className":"Workspace","$path":"world.project.json",
+                "Outer":{"$className":"Folder","$path":"child"}}}}"#;
+        let nested = r#"{"tree":{"$className":"Folder",
+            "Inner":{"$className":"Folder","$path":"child"}}}"#;
+        let job = project_job(
+            "default.project.json",
+            project,
+            vec![
+                ("world.project.json", VfsSnapshot::file(nested)),
+                (
+                    "child",
+                    VfsSnapshot::dir([("init.meta.json", VfsSnapshot::file("{}"))]),
+                ),
+            ],
+        );
+        // Both authored and mounted descendants must remain unread for an edit
+        // on their parent, even across a nested project boundary.
+        job.vfs
+            .write("/project/child/init.meta.json", "invalid JSON")
+            .unwrap();
+        for (names, declaration, node) in [
+            (vec!["Workspace"], "default.project.json", vec!["Workspace"]),
+            (
+                vec!["Workspace", "Outer"],
+                "default.project.json",
+                vec!["Workspace", "Outer"],
+            ),
+            (
+                vec!["Workspace", "Inner"],
+                "world.project.json",
+                vec!["Inner"],
+            ),
+        ] {
+            // Descendant edits need their own metadata, unlike the parent edit.
+            if names.len() > 1 {
+                job.vfs
+                    .write("/project/child/init.meta.json", "{}")
+                    .unwrap();
+            }
+            let path = PathBuf::from("/project").join(declaration);
+            let before: serde_json::Value =
+                crate::json::parse_value(&job.vfs.read_to_string(&path).unwrap()).unwrap();
+            let id = find(&job, &names);
+            let mut update = empty_update(id);
+            let attributes = Attributes::new().with("Enabled", true);
+            update
+                .changed_properties
+                .insert(ustr("Attributes"), Some(attributes.into()));
+            let (accepted, conflicts, errors) = studio_write(
+                &job,
+                PatchSet {
+                    updated_instances: vec![update],
+                    ..PatchSet::new()
+                },
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(conflicts, PatchSet::new());
+            assert_eq!(accepted.updated_instances.len(), 1);
+            let mut expected = before;
+            let mut entry = &mut expected["tree"];
+            for name in node {
+                entry = &mut entry[name];
+            }
+            entry["$attributes"] = serde_json::json!({"Enabled": true});
+            let written =
+                crate::json::parse_value(&job.vfs.read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(written, expected);
+        }
+        job.apply_patches(PathBuf::from("/project/default.project.json"));
+        for names in [
+            vec!["Workspace"],
+            vec!["Workspace", "Outer"],
+            vec!["Workspace", "Inner"],
+        ] {
+            let id = find(&job, &names);
+            assert_eq!(
+                job.tree
+                    .lock()
+                    .unwrap()
+                    .get_instance(id)
+                    .unwrap()
+                    .properties()
+                    .get(&ustr("Attributes")),
+                Some(&Attributes::new().with("Enabled", true).into())
+            );
+        }
+    }
+
+    #[test]
+    fn project_attribute_writes_preserve_mounted_model_and_script_payloads() {
+        let model = WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("Folder")
+                    .with_name("World")
+                    .with_child(InstanceBuilder::new("Part").with_name("Retained")),
+            ),
+        );
+        let model_bytes = encode_native_link_model("rbxm", &model);
+        let project = r#"{"name":"Test","tree":{"$className":"DataModel",
+            "Workspace":{"$className":"Workspace","$path":"World.rbxm"},
+            "ReplicatedStorage":{"$className":"ReplicatedStorage",
+                "Code":{"$path":"Module.luau"},"Label":{"$path":"Label.txt"}}}}"#;
+        let source = b"-- Preserve this formatting.\nreturn 1\n";
+        let text = b"Unchanged text.\n";
+        let job = project_job(
+            "default.project.json",
+            project,
+            vec![
+                ("World.rbxm", VfsSnapshot::file(model_bytes.as_slice())),
+                ("Module.luau", VfsSnapshot::file(source)),
+                ("Label.txt", VfsSnapshot::file(text)),
+            ],
+        );
+        let retained = find(&job, &["Workspace", "Retained"]);
+        for names in [
+            vec!["Workspace"],
+            vec!["ReplicatedStorage", "Code"],
+            vec!["ReplicatedStorage", "Label"],
+        ] {
+            let id = find(&job, &names);
+            let mut update = empty_update(id);
+            let attributes = Attributes::new().with("Enabled", true);
+            update
+                .changed_properties
+                .insert(ustr("Attributes"), Some(attributes.clone().into()));
+            let (accepted, conflicts, errors) = studio_write(
+                &job,
+                PatchSet {
+                    updated_instances: vec![update],
+                    ..PatchSet::new()
+                },
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(accepted.updated_instances.len(), 1);
+            assert_eq!(conflicts, PatchSet::new());
+            job.apply_patches(PathBuf::from("/project/default.project.json"));
+            assert_eq!(find(&job, &names), id);
+            assert_eq!(
+                job.tree
+                    .lock()
+                    .unwrap()
+                    .get_instance(id)
+                    .unwrap()
+                    .properties()
+                    .get(&ustr("Attributes")),
+                Some(&attributes.into())
+            );
+        }
+        assert_eq!(find(&job, &["Workspace", "Retained"]), retained);
+        assert_eq!(&*job.vfs.read("/project/World.rbxm").unwrap(), &model_bytes);
+        assert_eq!(&*job.vfs.read("/project/Module.luau").unwrap(), source);
+        assert_eq!(&*job.vfs.read("/project/Label.txt").unwrap(), text);
+    }
+
+    #[test]
+    fn workspace_attribute_writes_guard_concurrent_project_edits() {
+        for authority in [WriteAuthority::Studio, WriteAuthority::Filesystem] {
+            let project = r#"{"name":"Test","tree":{"$className":"DataModel",
+                "Workspace":{"$className":"Workspace","$attributes":{"Count":0}},
+                "ReplicatedStorage":{"$className":"ReplicatedStorage"}}}"#;
+            let job = project_job("default.project.json", project, vec![]);
+            let id = find(&job, &["Workspace"]);
+            let mut changed = crate::json::parse_value(project).unwrap();
+            changed["tree"]["ReplicatedStorage"]["$attributes"] =
+                serde_json::json!({"Concurrent":true});
+            changed["tree"]["Workspace"]["$attributes"] = serde_json::json!({"Count":2});
+            BEFORE_PROPERTY_COMMIT.with_borrow_mut(|hook| {
+                *hook = Some(Box::new(move |vfs| {
+                    vfs.write("/project/default.project.json", changed.to_string())
+                        .unwrap();
+                }));
+            });
+            let mut update = empty_update(id);
+            update.changed_properties.insert(
+                ustr("Attributes"),
+                Some(Attributes::new().with("Count", 3.0).into()),
+            );
+            let (accepted, conflicts, errors) = job.handle_tree_event_at_cursor(
+                PatchSet {
+                    updated_instances: vec![update],
+                    ..PatchSet::new()
+                },
+                Some(job.message_queue.cursor()),
+                authority,
+            );
+            assert!(BEFORE_PROPERTY_COMMIT.with_borrow(|hook| hook.is_none()));
+            let written = crate::json::parse_value(
+                &job.vfs
+                    .read_to_string("/project/default.project.json")
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                written["tree"]["ReplicatedStorage"]["$attributes"],
+                serde_json::json!({"Concurrent":true})
+            );
+            match authority {
+                WriteAuthority::Studio => {
+                    assert!(errors.is_empty(), "{errors:?}");
+                    assert_eq!(accepted.updated_instances.len(), 1);
+                    assert_eq!(conflicts, PatchSet::new());
+                    assert_eq!(
+                        written["tree"]["Workspace"]["$attributes"],
+                        serde_json::json!({"Count":3})
+                    );
+                }
+                WriteAuthority::Filesystem => {
+                    assert!(accepted.updated_instances.is_empty());
+                    assert!(errors.is_empty(), "{errors:?}");
+                    assert_eq!(
+                        written["tree"]["Workspace"]["$attributes"],
+                        serde_json::json!({"Count":2})
+                    );
+                    assert_eq!(
+                        conflicts.updated_instances[0].changed_properties[&ustr("Attributes")],
+                        Some(Attributes::new().with("Count", 2.0).into())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_attribute_writes_refuse_changed_containing_project_mounts() {
+        for (during_commit, directory) in [(false, false), (true, false), (true, true)] {
+            let project = if directory {
+                r#"{"name":"Test","tree":{"$className":"DataModel",
+                    "Workspace":{"$className":"Workspace","$path":"world"}}}"#
+            } else {
+                r#"{"name":"Test","tree":{"$className":"DataModel",
+                    "Workspace":{"$className":"Workspace","$path":"world.project.json"}}}"#
+            };
+            let nested = r#"{"name":"World","tree":{"$className":"Folder",
+                "Inner":{"$className":"Folder"}}}"#;
+            let job = project_job(
+                "default.project.json",
+                project,
+                vec![
+                    ("world.project.json", VfsSnapshot::file(nested)),
+                    ("other.project.json", VfsSnapshot::file(nested)),
+                    (
+                        "world",
+                        VfsSnapshot::dir([(
+                            "Nested",
+                            VfsSnapshot::dir([("default.project.json", VfsSnapshot::file(nested))]),
+                        )]),
+                    ),
+                ],
+            );
+            let id = find(
+                &job,
+                if directory {
+                    &["Workspace", "World", "Inner"]
+                } else {
+                    &["Workspace", "Inner"]
+                },
+            );
+            let mut changed = crate::json::parse_value(project).unwrap();
+            changed["tree"]["Workspace"]["$path"] = "other.project.json".into();
+            if during_commit {
+                BEFORE_PROPERTY_COMMIT.with_borrow_mut(|hook| {
+                    *hook = Some(Box::new(move |vfs| {
+                        vfs.write("/project/default.project.json", changed.to_string())
+                            .unwrap();
+                    }));
+                });
+            } else {
+                job.vfs
+                    .write("/project/default.project.json", changed.to_string())
+                    .unwrap();
+            }
+            let mut update = empty_update(id);
+            update.changed_properties.insert(
+                ustr("Attributes"),
+                Some(Attributes::new().with("Enabled", true).into()),
+            );
+            let (accepted, _, errors) = studio_write(
+                &job,
+                PatchSet {
+                    updated_instances: vec![update],
+                    ..PatchSet::new()
+                },
+            );
+            assert!(BEFORE_PROPERTY_COMMIT.with_borrow(|hook| hook.is_none()));
+            assert_eq!(accepted, PatchSet::new());
+            assert!(!errors.is_empty());
+            let nested_path = if directory {
+                "/project/world/Nested/default.project.json"
+            } else {
+                "/project/world.project.json"
+            };
+            assert_eq!(&*job.vfs.read(nested_path).unwrap(), nested.as_bytes());
+            assert_eq!(
+                &*job.vfs.read("/project/other.project.json").unwrap(),
+                nested.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn project_attribute_writes_guard_collapsed_and_path_sourced_boundaries() {
+        for (root_mount, during_commit) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let project = if root_mount {
+                r#"{"name":"Test","tree":{"$path":"bridge.project.json"}}"#
+            } else {
+                r#"{"name":"Test","tree":{"$className":"DataModel",
+                    "Workspace":{"$className":"Workspace","$path":"bridge.project.json"}}}"#
+            };
+            let bridge = r#"{"name":"Bridge","tree":{"$path":"leaf.project.json"}}"#;
+            let leaf =
+                r#"{"name":"Leaf","tree":{"$className":"Folder","Child":{"$className":"Folder"}}}"#;
+            let job = project_job(
+                "default.project.json",
+                project,
+                vec![
+                    ("bridge.project.json", VfsSnapshot::file(bridge)),
+                    ("leaf.project.json", VfsSnapshot::file(leaf)),
+                    ("other.project.json", VfsSnapshot::file(leaf)),
+                ],
+            );
+            let id = find(
+                &job,
+                if root_mount {
+                    &["Child"]
+                } else {
+                    &["Workspace", "Child"]
+                },
+            );
+            let path = if root_mount {
+                "/project/default.project.json"
+            } else {
+                "/project/bridge.project.json"
+            };
+            let mut changed =
+                crate::json::parse_value(if root_mount { project } else { bridge }).unwrap();
+            changed["tree"]["$path"] = "other.project.json".into();
+            if during_commit {
+                BEFORE_PROPERTY_COMMIT.with_borrow_mut(|hook| {
+                    *hook = Some(Box::new(move |vfs| {
+                        vfs.write(path, changed.to_string()).unwrap();
+                    }));
+                });
+            } else {
+                job.vfs.write(path, changed.to_string()).unwrap();
+            }
+            let mut update = empty_update(id);
+            update.changed_properties.insert(
+                ustr("Attributes"),
+                Some(Attributes::new().with("Enabled", true).into()),
+            );
+            let (accepted, _, errors) = studio_write(
+                &job,
+                PatchSet {
+                    updated_instances: vec![update],
+                    ..PatchSet::new()
+                },
+            );
+            assert!(BEFORE_PROPERTY_COMMIT.with_borrow(|hook| hook.is_none()));
+            assert_eq!(accepted, PatchSet::new());
+            assert!(!errors.is_empty());
+            assert_eq!(
+                &*job.vfs.read("/project/leaf.project.json").unwrap(),
+                leaf.as_bytes()
+            );
+            assert_eq!(
+                &*job.vfs.read("/project/other.project.json").unwrap(),
+                leaf.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn project_attribute_writes_preserve_emitted_source_overrides() {
+        for authority in [WriteAuthority::Studio, WriteAuthority::Filesystem] {
+            let authored = "return require(\"@shared/Util\")\n";
+            let project = serde_json::json!({"name":"Test","tree":{
+                "$className":"DataModel", "ReplicatedStorage":{
+                    "$className":"ReplicatedStorage", "Shared":{"$path":"Shared"},
+                    "Code":{"$path":"App.luau", "$properties":{"Source":authored}}
+                }
+            }});
+            let job = project_job(
+                "default.project.json",
+                &project.to_string(),
+                vec![
+                    (
+                        ".luaurc",
+                        VfsSnapshot::file(r#"{"aliases":{"shared":"Shared"}}"#),
+                    ),
+                    ("App.luau", VfsSnapshot::file("return 0\n")),
+                    (
+                        "Shared",
+                        VfsSnapshot::dir([("Util.luau", VfsSnapshot::file("return 1\n"))]),
+                    ),
+                ],
+            );
+            let mut context = InstanceContext::default();
+            context.set_reserved_cache_path(PathBuf::from("/project/.rojo"));
+            let mut snapshot = snapshot_from_vfs(&context, &job.vfs, &job.project().file_location)
+                .unwrap()
+                .unwrap();
+            let require_context =
+                crate::serve_session::build_require_context(&snapshot, Path::new("/project"))
+                    .unwrap();
+            crate::snapshot_middleware::prepare_requires(&mut snapshot, &job.vfs, &require_context)
+                .unwrap();
+            *job.tree.lock().unwrap() = RojoTree::new(
+                InstanceSnapshot::new()
+                    .name("Root")
+                    .children(vec![snapshot]),
+            );
+            let id = find(&job, &["ReplicatedStorage", "Code"]);
+            let before = job
+                .tree
+                .lock()
+                .unwrap()
+                .get_instance(id)
+                .unwrap()
+                .properties()[&ustr("Source")]
+                .clone();
+            assert_ne!(before, Variant::String(authored.into()));
+            let cursor = job.message_queue.cursor();
+            let mut update = empty_update(id);
+            update.changed_properties.insert(
+                ustr("Attributes"),
+                Some(Attributes::new().with("Enabled", true).into()),
+            );
+            let (accepted, conflicts, errors) = job.handle_tree_event_at_cursor(
+                PatchSet {
+                    updated_instances: vec![update],
+                    ..PatchSet::new()
+                },
+                Some(cursor),
+                authority,
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(conflicts, PatchSet::new());
+            assert_eq!(accepted.updated_instances.len(), 1);
+            assert_eq!(
+                job.tree
+                    .lock()
+                    .unwrap()
+                    .get_instance(id)
+                    .unwrap()
+                    .properties()[&ustr("Source")],
+                before
+            );
+            assert!(messages_since(&job, cursor)
+                .iter()
+                .flat_map(|message| &message.updated)
+                .all(|update| !update.changed_properties.contains_key(&ustr("Source"))));
+            assert_eq!(&*job.vfs.read("/project/App.luau").unwrap(), b"return 0\n");
+            let written = crate::json::parse_value(
+                &job.vfs
+                    .read_to_string("/project/default.project.json")
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                written["tree"]["ReplicatedStorage"]["Code"]["$properties"]["Source"],
+                authored
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_attribute_support_keeps_other_project_properties_rejected() {
+        let project = r#"{"name":"Test","tree":{"$className":"DataModel",
+            "Workspace":{"$className":"Workspace"}}}"#;
+        let job = project_job("default.project.json", project, vec![]);
+        let id = find(&job, &["Workspace"]);
+        let mut update = empty_update(id);
+        update
+            .changed_properties
+            .insert(ustr("Gravity"), Some(Variant::Float32(100.0)));
+        let (accepted, _, errors) = studio_write(
+            &job,
+            PatchSet {
+                updated_instances: vec![update],
+                ..PatchSet::new()
+            },
+        );
+        assert_eq!(accepted, PatchSet::new());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains("Project-defined nodes"));
+        assert_eq!(
+            &*job.vfs.read("/project/default.project.json").unwrap(),
+            project.as_bytes()
+        );
     }
 
     #[test]

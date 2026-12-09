@@ -36,7 +36,10 @@ use crate::{
     resolution::canonical_property_name,
     snapshot::{InstanceWithMeta, RojoTree},
     snapshot_middleware::{dir_init_files, DirectoryChildOrder, Middleware},
-    syncback::ref_properties::{attribute_ids, collect_referents, ids_on_disk, link_referents},
+    syncback::ref_properties::{
+        attribute_ids, collect_referents, collect_referents_with_preserved, ids_on_disk,
+        link_referents,
+    },
     Project, REF_POINTER_ATTRIBUTE_PREFIX,
 };
 
@@ -672,8 +675,8 @@ pub fn syncback_model_file(
 
 /// Links the references between instances in `dom` through `Rojo_Id` and
 /// `Rojo_Target_*` attributes, like a full syncback does, unless the project
-/// opts out. Instances keep the IDs they already carry. References to
-/// instances outside `dom` can't be linked and become nil.
+/// opts out. Instances keep the IDs they already carry. References outside
+/// `dom` retain their existing target markers unless their properties were cleared.
 pub(crate) fn link_scoped_referents(project: &Project, dom: &mut WeakDom) -> anyhow::Result<()> {
     let ignore_referents = project
         .syncback_rules
@@ -688,6 +691,7 @@ pub(crate) fn link_scoped_referents(project: &Project, dom: &mut WeakDom) -> any
     // that points outside `dom`, held by the attribute alone, must stay.
     let mut kept = Vec::new();
     let mut cleared = Vec::new();
+    let mut preserved = HashSet::new();
     for referent in descendants(dom, dom.root_ref()) {
         let instance = dom.get_by_ref(referent).unwrap();
         let Some(Variant::Attributes(attributes)) = instance.properties.get(&ustr("Attributes"))
@@ -703,7 +707,17 @@ pub(crate) fn link_scoped_referents(project: &Project, dom: &mut WeakDom) -> any
                     cleared.push((referent, name.clone()))
                 }
                 Some(Variant::Ref(target)) if dom.get_by_ref(*target).is_some() => {}
-                _ => kept.push((referent, name.clone(), value.clone())),
+                _ => {
+                    let usable = match value {
+                        Variant::String(_) => true,
+                        Variant::BinaryString(value) => std::str::from_utf8(value.as_ref()).is_ok(),
+                        _ => false,
+                    };
+                    if usable {
+                        preserved.insert((referent, ustr(property)));
+                    }
+                    kept.push((referent, name.clone(), value.clone()));
+                }
             }
         }
     }
@@ -715,7 +729,7 @@ pub(crate) fn link_scoped_referents(project: &Project, dom: &mut WeakDom) -> any
             attributes.remove(name.as_str());
         }
     }
-    let links = collect_referents(dom);
+    let links = collect_referents_with_preserved(dom, &preserved);
     link_referents(links, dom, &HashMap::new())?;
     for (referent, name, value) in kept {
         if let Some(Variant::Attributes(attributes)) = dom

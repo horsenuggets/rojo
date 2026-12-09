@@ -31,6 +31,15 @@ struct RefLink {
 ///
 /// They can be linked to a dom later using `link_referents`.
 pub fn collect_referents(dom: &WeakDom) -> RefLinks {
+    collect_referents_with_preserved(dom, &HashSet::new())
+}
+
+/// The caller restores target markers for these exact instance/property pairs after linking.
+/// Missing targets for those preserved references do not imply a nil value on disk.
+pub(super) fn collect_referents_with_preserved(
+    dom: &WeakDom,
+    preserved: &HashSet<(Ref, Ustr)>,
+) -> RefLinks {
     let mut ids = HashMap::new();
     let mut need_rewrite = HashSet::new();
     let mut links = MultiMap::new();
@@ -67,11 +76,13 @@ pub fn collect_referents(dom: &WeakDom) -> RefLinks {
                     // well be `nil`. Roblox and us never produce these values
                     // but syncback prunes trees without adjusting ref
                     // properties for performance reasons.
-                    log::warn!(
-                        "Property {}.{} will be `nil` on the disk because the actual value is not being included in syncback",
-                        inst_path(dom, inst_ref),
-                        prop_name
-                    );
+                    if !preserved.contains(&(inst_ref, *prop_name)) {
+                        log::warn!(
+                            "Property {}.{} will be `nil` on the disk because the actual value is not being included in syncback",
+                            inst_path(dom, inst_ref),
+                            prop_name
+                        );
+                    }
                     continue;
                 }
             };
@@ -333,9 +344,179 @@ pub(crate) fn get_existing_id(inst: &Instance) -> Option<&str> {
 
 #[cfg(test)]
 mod test {
+    use std::cell::RefCell;
+
     use rbx_dom_weak::InstanceBuilder;
 
     use super::*;
+
+    struct ReferenceWarnings;
+
+    thread_local! {
+        static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    impl log::Log for ReferenceWarnings {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() == log::Level::Warn
+                && metadata.target().ends_with("syncback::ref_properties")
+        }
+
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                WARNINGS.with(|warnings| warnings.borrow_mut().push(record.args().to_string()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn capture_warnings(f: impl FnOnce()) -> Vec<String> {
+        WARNINGS.with(|warnings| warnings.borrow_mut().clear());
+        f();
+        WARNINGS.with(|warnings| warnings.take())
+    }
+
+    #[test]
+    fn scoped_references_warn_only_when_no_usable_marker_is_preserved() {
+        const CHILD_ENV: &str = "ROJO_SCOPED_REFERENCE_WARNING_TEST_CHILD";
+        // Other tests install env_logger. Capture actual diagnostics in a separate
+        // process rather than racing them for the process-global logger.
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "syncback::ref_properties::test::scoped_references_warn_only_when_no_usable_marker_is_preserved",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        log::set_logger(&ReferenceWarnings).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+
+        let vfs = memofs::Vfs::new(memofs::InMemoryFs::new());
+        vfs.set_watch_enabled(false);
+        vfs.create_dir_all("/project").unwrap();
+        vfs.write(
+            "/project/default.project.json",
+            r#"{"name":"Test","tree":{"$className":"Folder"}}"#,
+        )
+        .unwrap();
+        let project = crate::Project::load_exact(
+            &vfs,
+            std::path::Path::new("/project/default.project.json"),
+            None,
+        )
+        .unwrap();
+        let mut dom = WeakDom::new(InstanceBuilder::new("Folder"));
+        let mut rig_attributes = Attributes::new();
+        rig_attributes.insert(
+            "Rojo_Target_PrimaryPart".into(),
+            Variant::String("primary-target".into()),
+        );
+        rig_attributes.insert("User".into(), Variant::String("untouched".into()));
+        let rig = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("Model")
+                .with_name("Rig")
+                .with_property("PrimaryPart", Variant::Ref(Ref::new()))
+                .with_property("Attributes", rig_attributes),
+        );
+        let mut joint_attributes = Attributes::new();
+        joint_attributes.insert(
+            "Rojo_Target_Part0".into(),
+            Variant::BinaryString(b"joint-target".to_vec().into()),
+        );
+        let joint = dom.insert(
+            rig,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Joint")
+                .with_property("Part0", Variant::Ref(Ref::new()))
+                .with_property("Part1", Variant::Ref(Ref::new()))
+                .with_property("Attributes", joint_attributes),
+        );
+        let other = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("Model")
+                .with_name("Other")
+                .with_property("PrimaryPart", Variant::Ref(Ref::new())),
+        );
+        let mut invalid_attributes = Attributes::new();
+        invalid_attributes.insert("Rojo_Target_PrimaryPart".into(), Variant::Bool(true));
+        let invalid = dom.insert(
+            dom.root_ref(),
+            InstanceBuilder::new("Model")
+                .with_name("Invalid")
+                .with_property("PrimaryPart", Variant::Ref(Ref::new()))
+                .with_property("Attributes", invalid_attributes),
+        );
+        let original_rig = dom.get_by_ref(rig).unwrap().properties.clone();
+        let original_joint = dom.get_by_ref(joint).unwrap().properties.clone();
+
+        let full_warnings = capture_warnings(|| {
+            collect_referents(&dom);
+        });
+        assert_eq!(full_warnings.len(), 5);
+
+        let warnings = capture_warnings(|| {
+            crate::syncback::link_scoped_referents(&project, &mut dom).unwrap();
+        });
+        assert_eq!(warnings.len(), 3, "{warnings:#?}");
+        for property in [
+            "Rig/Joint.Part1",
+            "Other.PrimaryPart",
+            "Invalid.PrimaryPart",
+        ] {
+            assert!(warnings.iter().any(|warning| warning.contains(property)));
+        }
+        assert_eq!(dom.get_by_ref(rig).unwrap().properties, original_rig);
+        assert_eq!(dom.get_by_ref(joint).unwrap().properties, original_joint);
+
+        for (referent, property) in [
+            (rig, "PrimaryPart"),
+            (joint, "Part0"),
+            (joint, "Part1"),
+            (other, "PrimaryPart"),
+            (invalid, "PrimaryPart"),
+        ] {
+            dom.get_by_ref_mut(referent)
+                .unwrap()
+                .properties
+                .insert(ustr(property), Variant::Ref(Ref::none()));
+        }
+        let warnings = capture_warnings(|| {
+            crate::syncback::link_scoped_referents(&project, &mut dom).unwrap();
+        });
+        assert!(warnings.is_empty());
+        for referent in [rig, joint, invalid] {
+            let Variant::Attributes(attributes) =
+                &dom.get_by_ref(referent).unwrap().properties[&ustr("Attributes")]
+            else {
+                panic!("Existing attributes must be retained.");
+            };
+            assert!(!attributes
+                .iter()
+                .any(|(name, _)| name.starts_with(REF_POINTER_ATTRIBUTE_PREFIX)));
+        }
+        let Variant::Attributes(attributes) =
+            &dom.get_by_ref(rig).unwrap().properties[&ustr("Attributes")]
+        else {
+            unreachable!();
+        };
+        assert_eq!(
+            attributes.get("User"),
+            Some(&Variant::String("untouched".into()))
+        );
+    }
 
     fn with_id(builder: InstanceBuilder, id: &str) -> InstanceBuilder {
         let mut attributes = Attributes::new();

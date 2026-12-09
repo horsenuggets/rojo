@@ -7,6 +7,56 @@ return function()
 
 	local container = Instance.new("Folder")
 
+	it("should not enqueue an anchored-root change while applying a connected-part CFrame", function()
+		const world = Instance.new("WorldModel")
+		const root = Instance.new("Part")
+		root.Anchored = true
+		root.CFrame = CFrame.new(10, 5, 0)
+		root.Parent = world
+		const torso = Instance.new("Part")
+		torso.CFrame = root.CFrame
+		torso.Parent = world
+		const joint = Instance.new("Motor6D")
+		joint.Part0 = root
+		joint.Part1 = torso
+		joint.Parent = root
+		world.Parent = workspace
+		const map = InstanceMap.new()
+		map.__isGameRunning = function()
+			return false
+		end
+		map:insert("ROOT", root)
+		map:insert("TORSO", torso)
+		local rootChanges = 0
+		map.onInstanceChanged = function(instance, propertyName)
+			if instance == root and propertyName == "CFrame" then
+				rootChanges += 1
+			end
+		end
+		const original = root.CFrame
+		const success, problem = pcall(function()
+			root.CFrame = original + Vector3.new(1, 0, 0)
+			task.wait()
+			expect(rootChanges > 0).to.equal(true)
+			root.CFrame = original
+			task.wait()
+			rootChanges = 0
+			const encodedSuccess, encoded =
+				require(script.Parent.Parent.Parent.Packages.RbxDom).EncodedValue.encodeNaive(CFrame.new(30, 5, 0))
+			expect(encodedSuccess).to.equal(true)
+			const patch = PatchSet.newEmpty()
+			patch.updated = { { id = "TORSO", changedProperties = { CFrame = encoded } } }
+			expect(PatchSet.isEmpty(applyPatch(map, patch))).to.equal(true)
+			task.wait()
+			expect(root.CFrame).to.equal(original)
+			expect(torso.CFrame).to.equal(original)
+			expect(rootChanges).to.equal(0)
+		end)
+		map:stop()
+		world:Destroy()
+		assert(success, problem)
+	end)
+
 	it(
 		"should report direct and container joint activation moves as unapplied without changing ordinary sync",
 		function()

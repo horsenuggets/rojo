@@ -272,7 +272,11 @@ pub fn snapshot_project_node(
         }
     };
 
-    let project_children: Vec<_> = node.children.iter().collect();
+    let project_children: Vec<_> = if context.shallow {
+        Vec::new()
+    } else {
+        node.children.iter().collect()
+    };
     let snapshot_child = |(child_name, child_project_node): &(&String, &ProjectNode)| {
         snapshot_project_node(
             context,
