@@ -16,6 +16,7 @@ local Timer = require(script.Parent.Timer)
 
 local ChangeBatcher = require(script.Parent.ChangeBatcher)
 local Config = require(script.Parent.Config)
+local ConnectingEdits = require(script.Parent.ConnectingEdits)
 local DirectionPolicy = require(script.Parent.DirectionPolicy)
 local ForwardSyncPolicy = require(script.Parent.ForwardSyncPolicy)
 local encodePatchUpdate = require(script.Parent.ChangeBatcher.encodePatchUpdate)
@@ -778,6 +779,45 @@ function ServeSession:__releaseDeferredChanges()
 			self:__queueChange(change.instance, change.propertyName)
 		end
 	end
+end
+
+-- Leaves properties edited while connecting out of the initial catch-up and holds
+-- them like any other edit made during the initial sync, so Studio's values are sent
+-- instead of being overwritten. Source keeps its own draft handling.
+function ServeSession:__keepEditedProperties(catchUpPatch, editedProperties)
+	local edited = {}
+	for _, edit in editedProperties do
+		local id = self.__instanceMap.fromInstances[edit.Instance]
+		if id == nil or edit.PropertyName == "Source" then
+			continue
+		end
+		edited[id] = edited[id] or {}
+		edited[id][edit.PropertyName] = true
+		table.insert(self.__deferredChanges, { instance = edit.Instance, propertyName = edit.PropertyName })
+	end
+	if next(edited) == nil then
+		return
+	end
+	local updated = {}
+	for _, update in catchUpPatch.updated do
+		local properties = edited[update.id]
+		if properties ~= nil then
+			for propertyName in properties do
+				update.changedProperties[propertyName] = nil
+			end
+			if
+				next(update.changedProperties) == nil
+				and update.changedName == nil
+				and update.changedParent == nil
+				and update.changedClassName == nil
+				and update.changedMetadata == nil
+			then
+				continue
+			end
+		end
+		table.insert(updated, update)
+	end
+	catchUpPatch.updated = updated
 end
 
 -- Retain the revision preceding the first local change, even if a websocket
@@ -2511,6 +2551,9 @@ function ServeSession:start()
 		end
 		return
 	end
+	if self.__twoWaySync and not self.__suspended then
+		self.__connectingEdits = ConnectingEdits.start(game, yieldBudget(), Selection)
+	end
 
 	apiContext
 		:connect()
@@ -3749,17 +3792,39 @@ function ServeSession:__initialSync(serverInfo)
 		-- Studio's script timeout unless they yield along the way.
 		local step = self:__syncStep(yieldBudget())
 		local preview = self:__beginForwardPreview(PatchSet.newEmpty())
-		self.__reconciler:hydrate(readResponseBody.instances, serverInfo.rootInstanceId, game, step)
-		checkCurrent()
 
-		-- Calculate the initial patch to apply to the DataModel to catch us
-		-- up to what Rojo thinks the place should look like.
-		Log.trace("Computing changes that plugin needs to make to catch up to server...")
-		self:setLoadingText("Finding differences between server and Studio...")
+		-- Edits made while connecting would otherwise come out of the match below as
+		-- differences to undo. Protected sessions keep failing closed on them instead.
+		local connectingEdits, rewound = self.__connectingEdits, nil
+		self.__connectingEdits = nil
+		if connectingEdits ~= nil and (not self.__twoWaySync or self.__forwardSyncPolicy ~= nil) then
+			connectingEdits:stop()
+			connectingEdits = nil
+		end
+		local matched, success, catchUpPatch = pcall(function()
+			if connectingEdits ~= nil then
+				rewound = connectingEdits:rewind()
+			end
+			self.__reconciler:hydrate(readResponseBody.instances, serverInfo.rootInstanceId, game, step)
+			checkCurrent()
+
+			-- Calculate the initial patch to apply to the DataModel to catch us
+			-- up to what Rojo thinks the place should look like.
+			Log.trace("Computing changes that plugin needs to make to catch up to server...")
+			self:setLoadingText("Finding differences between server and Studio...")
+			checkCurrent()
+			return self.__reconciler:diff(readResponseBody.instances, serverInfo.rootInstanceId, step)
+		end)
+		-- Redone even when the sync was cancelled, so the edits are never left undone.
+		local editedProperties = if rewound ~= nil then connectingEdits:redo(rewound) else {}
+		if connectingEdits ~= nil and rewound == nil then
+			connectingEdits:stop()
+		end
+		if not matched then
+			error(success, 0)
+		end
 		checkCurrent()
-		local success, catchUpPatch =
-			self.__reconciler:diff(readResponseBody.instances, serverInfo.rootInstanceId, step)
-		checkCurrent()
+		self:__keepEditedProperties(catchUpPatch, editedProperties)
 
 		-- Read-only sessions never submit a Source baseline. Hydration itself is not
 		-- consumption evidence for writable sessions with older unsaved documents.
@@ -3952,6 +4017,10 @@ function ServeSession:__stopInternal(err)
 		end
 	end
 	self.__apiContext:disconnect()
+	if self.__connectingEdits ~= nil then
+		self.__connectingEdits:stop()
+		self.__connectingEdits = nil
+	end
 	if not resumable then
 		self.__instanceMap:stop()
 		self.__changeBatcher:stop()
