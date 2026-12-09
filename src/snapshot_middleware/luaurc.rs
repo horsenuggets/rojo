@@ -82,7 +82,8 @@ impl ImportInputCache {
         if let Some(inputs) = self.directories.get(start_dir) {
             return Ok(inputs.clone());
         }
-        let mut nearest = None;
+        let mut nearest: Option<PathBuf> = None;
+        let mut aliases = HashMap::new();
         let mut witness = crate::snapshot::ImportInputs::new();
         for current in start_dir.ancestors() {
             let path = current.join(".luaurc");
@@ -100,31 +101,50 @@ impl ImportInputCache {
                 self.files.insert(path.clone(), bytes.clone());
                 bytes
             };
-            if nearest.is_none() {
-                if let Some(bytes) = &contents {
-                    // Parse the very bytes retained in the witness, never a later read.
-                    let rc = if let Some(rc) = self.parsed.get(&path) {
-                        rc.clone()
+            if let Some(bytes) = &contents {
+                // Parse the very bytes retained in the witness, never a later read.
+                let rc = if let Some(rc) = self.parsed.get(&path) {
+                    rc.clone()
+                } else {
+                    let rc: LuauRc = serde_json::from_slice(bytes)
+                        .with_context(|| format!("failed to parse {}", path.display()))?;
+                    let rc = Arc::new(rc);
+                    self.parsed.insert(path.clone(), rc.clone());
+                    rc
+                };
+                nearest.get_or_insert_with(|| current.to_path_buf());
+                // Like Luau, every ancestor configuration contributes aliases and nearer
+                // ones override by name. A relative target belongs to the folder of the
+                // configuration that declares it, so anchor it there before merging.
+                let mut inherited = Vec::new();
+                for (name, target) in &rc.aliases {
+                    if aliases
+                        .keys()
+                        .any(|nearer: &String| nearer.eq_ignore_ascii_case(name))
+                    {
+                        continue;
+                    }
+                    let target = if is_home_alias_target(target) {
+                        target.clone()
                     } else {
-                        let rc: LuauRc = serde_json::from_slice(bytes)
-                            .with_context(|| format!("failed to parse {}", path.display()))?;
-                        let rc = Arc::new(rc);
-                        self.parsed.insert(path.clone(), rc.clone());
-                        rc
+                        current
+                            .join(target)
+                            .to_str()
+                            .with_context(|| {
+                                format!("Non-UTF8 alias target in {}", path.display())
+                            })?
+                            .to_owned()
                     };
-                    nearest = Some((rc, current.to_path_buf()));
+                    inherited.push((name.clone(), target));
                 }
+                aliases.extend(inherited);
             }
             if self.capture {
-                // Guard outer probes too. Removing the nearest configuration must
-                // not expose an independently edited outer alias during commit.
                 witness.insert(path, contents);
-            } else if nearest.is_some() {
-                break;
             }
         }
         let inputs = Arc::new(LuauRcInputs {
-            nearest,
+            nearest: nearest.map(|directory| (Arc::new(LuauRc { aliases }), directory)),
             witness: self.capture.then(|| Arc::new(witness)),
         });
         self.directories
@@ -1175,6 +1195,11 @@ fn token_end(token: &Token) -> usize {
     token.end_position().bytes()
 }
 
+/// A folder that merely starts with `~` (like `~packages`) is still project-relative.
+fn is_home_alias_target(target: &str) -> bool {
+    target == "~" || target.starts_with("~/") || target.starts_with("~\\")
+}
+
 /// Resolve a single alias require and produce a Replacement.
 fn resolve_alias_require(
     call: (&str, Range<usize>),
@@ -1207,9 +1232,7 @@ fn resolve_alias_require(
     if let Some(alias_target) = alias_target {
         // Aliases into the home folder (like Lune's `~/.lune/.typedefs/`) point outside
         // the project, so they can't become part of the place and are left as they are.
-        // A folder that merely starts with `~` (like `~packages`) is still project-relative.
-        if alias_target == "~" || alias_target.starts_with("~/") || alias_target.starts_with("~\\")
-        {
+        if is_home_alias_target(alias_target) {
             return None;
         }
 
@@ -2058,6 +2081,31 @@ mod test {
 
         let result = resolve_requires(source, &info).unwrap();
         assert_eq!(result, source);
+    }
+
+    #[test]
+    fn nested_luaurc_inherits_outer_aliases_and_overrides_by_name() {
+        let vfs = make_test_vfs(&[
+            (
+                "/project/.luaurc",
+                r#"{"aliases":{"lune":"~/.lune/.typedefs/","Packages":"Packages","shared":"Shared"}}"#,
+            ),
+            (
+                "/project/Packages/_Index/Pkg/.luaurc",
+                r#"{"aliases":{"packages":"./"}}"#,
+            ),
+        ]);
+        let info = ResolveInfo {
+            file_path: Path::new("/project/Packages/_Index/Pkg/Source/Code.luau"),
+            path_mappings: &[],
+            project_root: Path::new("/project"),
+            vfs: &vfs,
+        };
+        let source = r#"require("@lune/fs"); require("@packages/Dep"); require("@shared/Util")"#;
+        assert_eq!(
+            resolve_requires(source, &info).unwrap(),
+            r#"require("@lune/fs"); require("../Dep"); require("../../../../Shared/Util")"#
+        );
     }
 
     fn make_test_vfs(files: &[(&str, &str)]) -> Vfs {
