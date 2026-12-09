@@ -27,6 +27,11 @@ return function()
 								and (className == "Weld" or className == "Motor" or className == "Motor6D")
 							)
 					end
+				elseif key == "FindFirstAncestorWhichIsA" then
+					return function(_, ancestorClass)
+						expect(ancestorClass).to.equal("WorldRoot")
+						return nil
+					end
 				elseif key == "GetDescendants" then
 					return function()
 						return children
@@ -65,6 +70,28 @@ return function()
 				return queries
 			end,
 		}
+	end
+
+	const function jointedFixture()
+		const world = Instance.new("WorldModel")
+		const model = Instance.new("Model")
+		const root = Instance.new("Part")
+		root.Name = "HumanoidRootPart"
+		root.Anchored = true
+		root.CFrame = CFrame.new(10, 5, 0)
+		root.Parent = model
+		const torso = Instance.new("Part")
+		torso.Name = "Torso"
+		torso.CFrame = root.CFrame
+		torso.Parent = model
+		const joint = Instance.new("Motor6D")
+		joint.Part0 = root
+		joint.Part1 = torso
+		joint.Parent = root
+		model.PrimaryPart = root
+		model.Parent = world
+		world.Parent = workspace
+		return { Root = root, Torso = torso, World = world }
 	end
 
 	local function privateIdentity()
@@ -303,6 +330,45 @@ return function()
 		expect(success).to.equal(false)
 		expect(fixture.Queries()).to.equal(0)
 		expect(fixture.Writes()).to.equal(0)
+	end)
+
+	it("should preserve the anchored root when reconciling a stale connected-part CFrame", function()
+		const fixture = jointedFixture()
+		const original = fixture.Root.CFrame
+		const success, problem = pcall(function()
+			expect(setProperty(fixture.Torso, "CFrame", CFrame.new(30, 5, 0))).to.equal(true)
+			expect(fixture.Root.CFrame).to.equal(original)
+			expect(fixture.Torso.CFrame).to.equal(original)
+		end)
+		fixture.World:Destroy()
+		assert(success, problem)
+	end)
+
+	it("should retain an explicit root transform on a jointed rig", function()
+		const fixture = jointedFixture()
+		const desired = CFrame.new(30, 5, 0)
+		const success, problem = pcall(function()
+			expect(setProperty(fixture.Root, "CFrame", desired)).to.equal(true)
+			expect(fixture.Root.CFrame).to.equal(desired)
+			expect(fixture.Torso.CFrame).to.equal(desired)
+		end)
+		fixture.World:Destroy()
+		assert(success, problem)
+	end)
+
+	it("should move an unjoined part in a WorldRoot", function()
+		const world = Instance.new("WorldModel")
+		const part = Instance.new("Part")
+		part.Anchored = true
+		part.Parent = world
+		world.Parent = workspace
+		const desired = CFrame.new(12, 23, 34)
+		const success, problem = pcall(function()
+			expect(setProperty(part, "CFrame", desired)).to.equal(true)
+			expect(part.CFrame).to.equal(desired)
+		end)
+		world:Destroy()
+		assert(success, problem)
 	end)
 
 	it("should allow isolated transforms and leave ordinary joined assignments unchanged", function()
