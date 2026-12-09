@@ -6617,12 +6617,24 @@ impl JobThreadContext {
             });
         let baseline = historical_tree.as_ref().unwrap_or(tree);
         let serialized = if let Some(target) = &project_attributes {
-            target
-                .serialize(
-                    &self.vfs,
-                    new_tree.root().properties.get(&ustr("Attributes")),
-                )
-                .map(|snapshot| (snapshot, None))
+            let instance_path = baseline.inner().full_path_of(id, "/");
+            if self.project().syncback_rules.as_ref().is_some_and(|rules| {
+                rules
+                    .ignore_trees
+                    .iter()
+                    .any(|ignored| instance_path.starts_with(ignored))
+            }) {
+                Err(anyhow::anyhow!(
+                    "This instance is excluded by the project's syncback rules"
+                ))
+            } else {
+                target
+                    .serialize(
+                        &self.vfs,
+                        new_tree.root().properties.get(&ustr("Attributes")),
+                    )
+                    .map(|snapshot| (snapshot, None))
+            }
         } else if inline_owner.is_none() && accepted_properties.contains_key(&ustr("RunContext")) {
             crate::syncback::syncback_script_migration(
                 &self.vfs,
@@ -11506,6 +11518,49 @@ mod tests {
             assert_eq!(
                 &*job.vfs.read("/project/world/init.meta.json").unwrap(),
                 br#"{"attributes":{"Inherited":"disk"}}"#
+            );
+        }
+    }
+
+    #[test]
+    fn project_attribute_writes_respect_ignored_trees() {
+        for ignored in ["Test", "Test/Workspace"] {
+            let project = serde_json::json!({
+                "name": "Test",
+                "syncbackRules": {"ignoreTrees": [ignored]},
+                "tree": {
+                    "$className": "DataModel",
+                    "Workspace": {"$className": "Workspace", "$attributes": {"Old": true}}
+                }
+            })
+            .to_string();
+            let job = project_job("default.project.json", &project, vec![]);
+            let id = find(&job, &["Workspace"]);
+            let mut update = empty_update(id);
+            update.changed_properties.insert(
+                ustr("Attributes"),
+                Some(Attributes::new().with("New", true).into()),
+            );
+            let (accepted, conflicts, errors) = studio_write(
+                &job,
+                PatchSet {
+                    updated_instances: vec![update],
+                    ..PatchSet::new()
+                },
+            );
+            assert!(accepted.updated_instances.is_empty());
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].message.contains("excluded"), "{errors:?}");
+            assert_eq!(
+                conflicts.updated_instances[0].changed_properties[&ustr("Attributes")],
+                Some(Attributes::new().with("Old", true).into())
+            );
+            assert_eq!(
+                job.vfs
+                    .read_to_string("/project/default.project.json")
+                    .unwrap()
+                    .as_str(),
+                project.as_str()
             );
         }
     }
