@@ -91,7 +91,24 @@ local function setProperty(instance, propertyName, value, instanceMap, serverOpe
 			end
 			writeSuccess, err = descriptor:writeGuarded(instance, value, checkAccess)
 		else
-			writeSuccess, err = descriptor:write(instance, value)
+			const worldRoot = if descriptor.name == "CFrame" and instance:IsA("BasePart")
+				then instance:FindFirstAncestorWhichIsA("WorldRoot")
+				else nil
+			if worldRoot then
+				-- Scalar CFrame writes can drag other joined parts outside this patch.
+				writeSuccess, err = pcall(
+					worldRoot.BulkMoveTo,
+					worldRoot,
+					{ instance },
+					{ value },
+					Enum.BulkMoveMode.FireCFrameChanged
+				)
+				if not writeSuccess then
+					err = RbxDom.Error.new(RbxDom.Error.Kind.Roblox, tostring(err))
+				end
+			else
+				writeSuccess, err = descriptor:write(instance, value)
+			end
 		end
 	end
 

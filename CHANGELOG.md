@@ -31,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Prevented incoming part CFrame updates from dragging connected anchored roots and
+  producing unintended syncback transforms. Detached parts retain their existing setter.
 * Fixed misleading nil-reference warnings during scoped syncback when existing portable
   target markers preserve references outside the temporary tree. Genuinely unresolved
   references still warn, and explicit reference clears still remove stale markers.
