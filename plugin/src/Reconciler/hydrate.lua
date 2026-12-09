@@ -9,6 +9,7 @@ local Log = require(Packages.Log)
 local invariant = require(script.Parent.Parent.invariant)
 local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
 local countMatchingProperties = require(script.Parent.countMatchingProperties)
+local liveStructure = require(script.Parent.liveStructure)
 local services = require(script.Parent.services)
 
 -- When several existing children share a Name and ClassName we disambiguate
@@ -20,7 +21,7 @@ local services = require(script.Parent.services)
 -- group regardless of how large the group is.
 local MAX_CANDIDATES_TO_SCORE = 32
 
-local function structuralProfiles(bucket, virtualInstances, step, policy)
+local function structuralProfiles(bucket, virtualInstances, step, policy, structure)
 	if bucket.structuralPrepared then
 		return bucket.structuralProfiles
 	end
@@ -110,9 +111,7 @@ local function structuralProfiles(bucket, virtualInstances, step, policy)
 			not ForwardSyncPolicy.excludesInstance(policy, instance),
 			"Structural scoring reached a protected Studio-only subtree."
 		)
-		local success, children = pcall(function()
-			return instance:GetChildren()
-		end)
+		local success, children = pcall(structure.children, instance)
 		if not success then
 			return nil
 		end
@@ -131,7 +130,7 @@ local function structuralProfiles(bucket, virtualInstances, step, policy)
 				"Structural scoring entered a protected Studio-only subtree."
 			)
 			local accessible, name, className = pcall(function()
-				return child.Name, child.ClassName
+				return structure.name(child), child.ClassName
 			end)
 			if not accessible then
 				return nil
@@ -161,7 +160,7 @@ local function structuralProfiles(bucket, virtualInstances, step, policy)
 	return result
 end
 
-local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootInstance, step)
+local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootInstance, step, structure)
 	local virtualInstance = virtualInstances[rootId]
 
 	if virtualInstance == nil then
@@ -181,7 +180,7 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 		"Hydration entered a protected Studio-only subtree."
 	)
 
-	local existingChildren = rootInstance:GetChildren()
+	local existingChildren = structure.children(rootInstance)
 
 	-- Group existing children by Name then ClassName so each virtual child can
 	-- find its candidate matches without scanning every sibling. This is what
@@ -209,7 +208,7 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 		-- We guard accessing Name and ClassName in order to avoid tripping over
 		-- children of DataModel that Rojo won't have permissions to access at all.
 		local accessSuccess, name, className = pcall(function()
-			return childInstance.Name, childInstance.ClassName
+			return structure.name(childInstance), childInstance.ClassName
 		end)
 		if not accessSuccess then
 			continue
@@ -270,7 +269,7 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 			local service = services.getService(rootInstance, virtualChild.ClassName)
 			if service ~= nil and not visited[service] then
 				visited[service] = true
-				hydrateInner(stats, instanceMap, virtualInstances, childId, service, step)
+				hydrateInner(stats, instanceMap, virtualInstances, childId, service, step, structure)
 				continue
 			end
 
@@ -361,7 +360,8 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 				end
 				match = bestCandidates[1]
 				if #bestCandidates > 1 then
-					local profiles = structuralProfiles(bucket, virtualInstances, step, instanceMap.forwardSyncPolicy)
+					local profiles =
+						structuralProfiles(bucket, virtualInstances, step, instanceMap.forwardSyncPolicy, structure)
 					if profiles then
 						for _, childInstance in bestCandidates do
 							step()
@@ -387,7 +387,7 @@ local function hydrateInner(stats, instanceMap, virtualInstances, rootId, rootIn
 		end
 
 		visited[match] = true
-		hydrateInner(stats, instanceMap, virtualInstances, childId, match, step)
+		hydrateInner(stats, instanceMap, virtualInstances, childId, match, step, structure)
 	end
 end
 
@@ -395,8 +395,8 @@ local function noStep() end
 
 -- `step` is called for every instance the walk touches, matched or not, so a
 -- caller walking a large place can yield along the way. Without one, hydration
--- never yields.
-local function hydrate(instanceMap, virtualInstances, rootId, rootInstance, step)
+-- never yields. `structure` defaults to the live place (see liveStructure).
+local function hydrate(instanceMap, virtualInstances, rootId, rootInstance, step, structure)
 	-- Tallies of the work hydration did, surfaced in a single debug log below so
 	-- the cost of property-based disambiguation is visible without per-node spam.
 	local stats = {
@@ -406,7 +406,7 @@ local function hydrate(instanceMap, virtualInstances, rootId, rootInstance, step
 	}
 
 	ForwardSyncPolicy.validateVirtual(instanceMap.forwardSyncPolicy, virtualInstances, rootId, step)
-	hydrateInner(stats, instanceMap, virtualInstances, rootId, rootInstance, step or noStep)
+	hydrateInner(stats, instanceMap, virtualInstances, rootId, rootInstance, step or noStep, structure or liveStructure)
 
 	Log.debug(
 		"Hydrated {} instances ({} ambiguous name+class groups, {} candidates scored)",

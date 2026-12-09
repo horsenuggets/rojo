@@ -10,6 +10,7 @@ local invariant = require(script.Parent.Parent.invariant)
 local ForwardSyncPolicy = require(script.Parent.Parent.ForwardSyncPolicy)
 local getProperty = require(script.Parent.getProperty)
 local Error = require(script.Parent.Error)
+local liveStructure = require(script.Parent.liveStructure)
 local decodeValue = require(script.Parent.decodeValue)
 local trueEquals = require(script.Parent.trueEquals)
 local services = require(script.Parent.services)
@@ -31,9 +32,11 @@ local function noStep() end
 
 -- `step` is called for every instance the walk touches, whether it is diffed,
 -- added, or unknown, so a caller walking a large place can yield along the
--- way. Without one, diffing never yields.
-local function diff(instanceMap, virtualInstances, rootId, step)
+-- way. Without one, diffing never yields. `structure` defaults to the live place
+-- (see liveStructure).
+local function diff(instanceMap, virtualInstances, rootId, step, structure)
 	step = step or noStep
+	structure = structure or liveStructure
 	ForwardSyncPolicy.validateVirtual(instanceMap.forwardSyncPolicy, virtualInstances, rootId, step)
 
 	-- Authorizing the property owner does not authorize its referents. Do not let
@@ -100,7 +103,7 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 		end
 
 		local changedName = nil
-		if virtualInstance.Name ~= instance.Name then
+		if virtualInstance.Name ~= structure.name(instance) then
 			changedName = virtualInstance.Name
 		end
 
@@ -108,7 +111,7 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 		if
 			id ~= rootId
 			and virtualInstance.Parent ~= nil
-			and instanceMap.fromInstances[instance.Parent] ~= virtualInstance.Parent
+			and instanceMap.fromInstances[structure.parent(instance)] ~= virtualInstance.Parent
 		then
 			changedParent = virtualInstance.Parent
 		end
@@ -192,7 +195,7 @@ local function diff(instanceMap, virtualInstances, rootId, step)
 		-- Traverse the list of children in the DOM. Any instance that has no
 		-- corresponding virtual instance should be removed. Any instance that
 		-- does have a corresponding virtual instance is recursively diffed.
-		for _, childInstance in ipairs(instance:GetChildren()) do
+		for _, childInstance in ipairs(structure.children(instance)) do
 			-- Unknown children are only recorded here and never recursed into,
 			-- so a wide folder of them needs its own chances to yield.
 			step()
