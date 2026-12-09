@@ -31,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.28`
+
 * Fixed two-way sync rejecting Studio attribute edits on project-defined nodes such as
   Workspace. Attribute changes now persist to the declaring project's `$attributes`
   without changing mounted children or unrelated declarations.
