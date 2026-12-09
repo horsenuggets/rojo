@@ -31,6 +31,9 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Fixed two-way sync rejecting Studio attribute edits on project-defined nodes such as
+  Workspace. Attribute changes now persist to the declaring project's `$attributes`
+  without changing mounted children or unrelated declarations.
 * Prevented incoming part CFrame updates from dragging connected anchored roots and
   producing unintended syncback transforms. Detached parts retain their existing setter.
 * Fixed misleading nil-reference warnings during scoped syncback when existing portable

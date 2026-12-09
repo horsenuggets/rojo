@@ -172,6 +172,29 @@ pub fn snapshot_shallow_from_vfs(
     Ok(snapshot)
 }
 
+/// Reads one declaration without traversing its authored or filesystem children.
+/// Retain the complete declaration as the ownership witness for later snapshots.
+pub(crate) fn snapshot_shallow_project_node(
+    context: &InstanceContext,
+    project_path: &Path,
+    name: &str,
+    node: &crate::project::ProjectNode,
+    vfs: &Vfs,
+    parent_class: Option<&str>,
+) -> anyhow::Result<Option<InstanceSnapshot>> {
+    let mut shallow = context.clone();
+    shallow.shallow = true;
+    let mut snapshot =
+        snapshot_project_node(&shallow, project_path, name, node, vfs, parent_class)?;
+    if let Some(snapshot) = &mut snapshot {
+        if let Some(require_context) = &context.require_context {
+            prepare_requires(snapshot, vfs, require_context)?;
+        }
+        clear_shallow(snapshot);
+    }
+    Ok(snapshot)
+}
+
 fn clear_shallow(snapshot: &mut InstanceSnapshot) {
     snapshot.metadata.context.shallow = false;
     for child in &mut snapshot.children {
