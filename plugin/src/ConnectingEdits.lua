@@ -2,20 +2,21 @@
 	Keeps the Studio edits made while a session is still connecting.
 
 	On a large place the initial sync spends many seconds downloading and decoding the
-	server's tree before it matches Studio's instances to it by name and parent. Nothing
+	server's tree, and more matching Studio's instances to it by name and parent. Nothing
 	is tracked until that match, so an edit made meanwhile would come out of the initial
 	sync as a difference to undo: a moved or renamed instance stops matching and is
 	replaced by a fresh copy, a new instance is removed, and an edited property is put
 	back.
 
-	This records the place the moment the session starts connecting. Before the match it
-	puts moved and renamed instances back and sets new ones aside, so the match sees the
-	place as it was loaded. Once the session knows every instance, it redoes those edits,
-	which then reach the session like any other Studio edit, and reports the other
-	properties that were edited so the initial sync leaves them alone.
+	This records the place's names, parents and children the moment the session starts
+	connecting, and the initial sync matches against that record instead of the live
+	place, which keeps changing while the walk yields. The place itself is never
+	touched. Once the match is done, the edits made since are handed back to the session
+	like any other Studio edit.
 ]]
 
 local UnmanagedAttributes = require(script.Parent.Reconciler.unmanagedAttributes)
+local liveStructure = require(script.Parent.Reconciler.liveStructure)
 
 local STRUCTURAL = { Name = true, Parent = true }
 
@@ -32,28 +33,42 @@ ConnectingEdits.__index = ConnectingEdits
 function ConnectingEdits.start(root, step, selection)
 	local self = setmetatable({
 		__additions = {},
-		__applying = false,
+		__additionOrder = {},
+		__children = {},
 		__connections = {},
-		__edits = {},
+		__descendants = root:GetDescendants(),
 		__editOrder = {},
+		__edits = {},
 		__names = {},
 		__parents = {},
+		__root = root,
 		__stopped = false,
 		__watched = {},
 	}, ConnectingEdits)
 
-	local descendants = root:GetDescendants()
-	for _, instance in descendants do
+	self.__children[root] = {}
+	for _, instance in self.__descendants do
+		local parent = instance.Parent
 		self.__names[instance] = instance.Name
-		self.__parents[instance] = instance.Parent
+		self.__parents[instance] = parent
+		self.__children[instance] = self.__children[instance] or {}
+		-- A parent the plugin can't see is left out of GetDescendants.
+		local siblings = self.__children[parent]
+		if siblings == nil then
+			siblings = {}
+			self.__children[parent] = siblings
+		end
+		table.insert(siblings, instance)
 	end
+
 	-- Moving a recorded instance also fires DescendantAdded, so only unrecorded
 	-- instances count as new.
 	table.insert(
 		self.__connections,
 		root.DescendantAdded:Connect(function(instance)
-			if not self.__applying and self.__names[instance] == nil then
+			if self.__names[instance] == nil and not self.__additions[instance] then
 				self.__additions[instance] = true
+				table.insert(self.__additionOrder, instance)
 			end
 		end)
 	)
@@ -82,7 +97,7 @@ function ConnectingEdits.start(root, step, selection)
 		)
 		task.spawn(watchSelected)
 	end
-	task.spawn(watchAll, descendants)
+	task.spawn(watchAll, self.__descendants)
 	return self
 end
 
@@ -94,7 +109,7 @@ function ConnectingEdits:__watchProperties(instance)
 	end
 	self.__watched[instance] = true
 	local function changed(propertyName)
-		if self.__applying or STRUCTURAL[propertyName] then
+		if STRUCTURAL[propertyName] then
 			return
 		end
 		local edits = self.__edits[instance]
@@ -104,7 +119,7 @@ function ConnectingEdits:__watchProperties(instance)
 		end
 		if not edits[propertyName] then
 			edits[propertyName] = true
-			table.insert(self.__editOrder, { Instance = instance, PropertyName = propertyName })
+			table.insert(self.__editOrder, { instance = instance, propertyName = propertyName })
 		end
 	end
 
@@ -129,98 +144,54 @@ function ConnectingEdits:__watchProperties(instance)
 	)
 end
 
--- Puts moved and renamed instances back where they were loaded and sets new ones
--- aside. Returns what `redo` needs to put the edits back.
-function ConnectingEdits:rewind()
-	assert(not self.__stopped, "Cannot rewind stopped connecting edits.")
-	local rewound = { Structural = {}, Additions = {} }
-	self.__applying = true
+-- The recorded place, in the shape hydration and diffing read. Instances added since
+-- the record are left out, as if they didn't exist yet.
+function ConnectingEdits:structure()
+	local names, parents, children = self.__names, self.__parents, self.__children
+	return {
+		children = function(instance)
+			local recorded = children[instance]
+			if recorded == nil then
+				return liveStructure.children(instance)
+			end
+			return recorded
+		end,
+		name = function(instance)
+			return names[instance] or liveStructure.name(instance)
+		end,
+		parent = function(instance)
+			if names[instance] == nil then
+				return liveStructure.parent(instance)
+			end
+			return parents[instance]
+		end,
+	}
+end
 
-	-- Only the topmost new instance needs to leave; its descendants go with it. This
-	-- comes first so a moved instance inside a new one is found where the user put it.
-	for instance in self.__additions do
+-- Stops watching and returns every edit made since the record, oldest kind first, as
+-- held changes: `{ child }` for a new instance, `{ instance, propertyName }` for an
+-- edit. New instances come first so a move into one can refer to it.
+function ConnectingEdits:finish()
+	local changes = {}
+	for _, instance in self.__additionOrder do
 		local parent = instance.Parent
 		if parent ~= nil and not self.__additions[parent] then
-			local detached = pcall(function()
-				instance.Parent = nil
-			end)
-			if detached then
-				table.insert(rewound.Additions, { Instance = instance, Parent = parent })
-			end
+			table.insert(changes, { child = instance })
 		end
 	end
-
-	for instance, loadedName in self.__names do
-		local loadedParent = self.__parents[instance]
-		local name, parent = instance.Name, instance.Parent
-		if name == loadedName and parent == loadedParent then
-			continue
+	for _, instance in self.__descendants do
+		if instance.Name ~= self.__names[instance] then
+			table.insert(changes, { instance = instance, propertyName = "Name" })
 		end
-		-- A deleted instance stays deleted; the initial sync treats it as missing,
-		-- exactly as it would have without this.
-		if parent == nil then
-			continue
-		end
-		local moved = pcall(function()
-			instance.Parent = loadedParent
-			instance.Name = loadedName
-		end)
-		if moved then
-			table.insert(rewound.Structural, {
-				Instance = instance,
-				Name = name,
-				Parent = parent,
-				LoadedName = loadedName,
-				LoadedParent = loadedParent,
-			})
+		if instance.Parent ~= self.__parents[instance] then
+			table.insert(changes, { instance = instance, propertyName = "Parent" })
 		end
 	end
-
-	self.__applying = false
-	return rewound
-end
-
--- Redoes the edits `rewind` put back, unless they were edited again in between, and
--- stops watching. Returns the other edited properties in the order they were first
--- edited, as `{ Instance, PropertyName }` entries.
-function ConnectingEdits:redo(rewound)
-	self:stop()
-	for _, addition in rewound.Additions do
-		if addition.Instance.Parent == nil then
-			pcall(function()
-				addition.Instance.Parent = addition.Parent
-			end)
-		end
-	end
-	for _, edit in rewound.Structural do
-		local instance = edit.Instance
-		if instance.Parent == edit.LoadedParent and instance.Name == edit.LoadedName then
-			pcall(function()
-				instance.Name = edit.Name
-				instance.Parent = edit.Parent
-			end)
-		end
-	end
-
-	local properties = {}
 	for _, entry in self.__editOrder do
-		if not self:__isAddition(entry.Instance) then
-			table.insert(properties, entry)
-		end
+		table.insert(changes, entry)
 	end
-	return properties
-end
-
--- New instances are sent whole, so their own property edits are not reported.
-function ConnectingEdits:__isAddition(instance)
-	local current = instance
-	while current ~= nil do
-		if self.__additions[current] then
-			return true
-		end
-		current = current.Parent
-	end
-	return false
+	self:stop()
+	return changes
 end
 
 function ConnectingEdits:stop()
@@ -232,7 +203,6 @@ function ConnectingEdits:stop()
 		connection:Disconnect()
 	end
 	self.__connections = {}
-	self.__names, self.__parents, self.__watched = {}, {}, {}
 end
 
 return ConnectingEdits
