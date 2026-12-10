@@ -37,7 +37,9 @@ Making a new release? Simply add the new header with the version and date undern
   the initial sync could take long enough for an edit to slip in first, and its catch-up
   then undid it: moved or renamed instances were replaced by fresh copies, pasted ones
   were deleted, and edited properties were put back. These edits now sync once the
-  session connects.
+  session connects. Recording starts only after a two-way direction is negotiated and
+  never during playtests, so protected sessions don't scan excluded content and
+  simulation changes are never written back.
 * Fixed nested `.luaurc` files hiding aliases declared further up. Like Luau, Rojo now
   layers every ancestor configuration, with nearer files overriding aliases of the same
   name, and resolves each relative target from the file that declares it. Scripts in
