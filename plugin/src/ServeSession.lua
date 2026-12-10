@@ -801,9 +801,6 @@ function ServeSession:__keepConnectingEdits(catchUpPatch, changes)
 	for _, change in changes do
 		local target = change.child or change.instance
 		local kind = change.propertyName or "Added"
-		if held[target] and held[target][kind] then
-			continue
-		end
 		if change.child ~= nil then
 			if instanceMap.fromInstances[change.child.Parent] == nil then
 				continue
@@ -813,10 +810,13 @@ function ServeSession:__keepConnectingEdits(catchUpPatch, changes)
 			if id == nil or change.propertyName == "Source" then
 				continue
 			end
+			-- Already held edits still need protecting from the catch-up.
 			edited[id] = edited[id] or {}
 			edited[id][change.propertyName] = true
 		end
-		table.insert(kept, change)
+		if not (held[target] and held[target][kind]) then
+			table.insert(kept, change)
+		end
 	end
 	table.move(deferred, 1, #deferred, #kept + 1, kept)
 	self.__deferredChanges = kept
@@ -2560,6 +2560,11 @@ function ServeSession:start()
 	self.__changeBatcher.__suspended = true
 	local startup, apiContext = {}, self.__apiContext
 	self.__startup = startup
+	-- A superseded startup skips teardown, so its recorder would otherwise stay connected.
+	if self.__connectingEdits ~= nil then
+		self.__connectingEdits:stop()
+		self.__connectingEdits = nil
+	end
 	local function ownsStartup()
 		return self.__startup == startup and self.__apiContext == apiContext
 	end
@@ -2580,10 +2585,6 @@ function ServeSession:start()
 		end
 		return
 	end
-	if self.__twoWaySync and not self.__suspended then
-		self.__connectingEdits = ConnectingEdits.start(game, yieldBudget(), Selection)
-	end
-
 	apiContext
 		:connect()
 		:andThen(function(serverInfo)
@@ -2609,6 +2610,17 @@ function ServeSession:start()
 				return Promise.reject(ServeSession.SYNC_CANCELLED)
 			end
 			local resuming = self.__suspended == true
+			-- Recording follows the negotiated policy, so protected sessions never scan
+			-- excluded subtrees, and a running playtest's simulation is never recorded as
+			-- edits, matching InstanceMap's running-game guard.
+			if
+				not resuming
+				and self.__twoWaySync
+				and self.__forwardSyncPolicy == nil
+				and not self.__instanceMap:__isGameRunning()
+			then
+				self.__connectingEdits = ConnectingEdits.start(game, yieldBudget(), Selection)
+			end
 			local initial = if resuming then Promise.resolve() else self:__initialSync(serverInfo)
 			return initial:andThen(function()
 				if not isCurrent() then
@@ -3827,10 +3839,6 @@ function ServeSession:__initialSync(serverInfo)
 		-- began. Protected sessions keep failing closed on them instead.
 		local connectingEdits = self.__connectingEdits
 		self.__connectingEdits = nil
-		if connectingEdits ~= nil and (not self.__twoWaySync or self.__forwardSyncPolicy ~= nil) then
-			connectingEdits:stop()
-			connectingEdits = nil
-		end
 		local structure = if connectingEdits ~= nil then connectingEdits:structure() else nil
 		local matched, success, catchUpPatch = pcall(function()
 			self.__reconciler:hydrate(readResponseBody.instances, serverInfo.rootInstanceId, game, step, structure)
