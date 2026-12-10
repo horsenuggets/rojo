@@ -43,6 +43,9 @@ return function()
 			__status = ServeSession.Status.NotStarted,
 			__connections = {},
 			__instanceMap = { stop = function() end },
+			__isGameRunning = function()
+				return control.running == true
+			end,
 			__changeBatcher = { stop = function() end },
 			__apiContext = {
 				connect = function()
@@ -633,6 +636,33 @@ return function()
 		expect(control.connected).to.equal(1)
 		expect(control.appliedIds).to.equal(1)
 		expect(control.sockets).to.equal(1)
+		session:stop()
+	end)
+
+	-- Recording scans the whole place, so it waits for the negotiated direction, and a
+	-- running playtest's simulation must never come back as edits to write.
+	it("should record connecting edits only for a negotiated two-way session outside playtests", function()
+		for _, case in { "twoWay", "readOnly", "running" } do
+			local session, control = startupSession()
+			control.running = case == "running"
+			session.__twoWaySync = case ~= "readOnly"
+			session:start()
+			expect(session.__connectingEdits).to.equal(nil)
+			control.answerInfo(1)
+			expect(session.__connectingEdits ~= nil).to.equal(case == "twoWay")
+			session:stop()
+			expect(session.__connectingEdits).to.equal(nil)
+		end
+	end)
+
+	it("should stop a superseded startup's recorder before starting again", function()
+		local session, control = startupSession()
+		session:start()
+		control.answerInfo(1)
+		local superseded = session.__connectingEdits
+		session:start()
+		expect(superseded.__stopped).to.equal(true)
+		expect(session.__connectingEdits).to.equal(nil)
 		session:stop()
 	end)
 
@@ -6078,6 +6108,60 @@ return function()
 		end
 		created:Destroy()
 		edited:Destroy()
+	end)
+
+	-- An edit made while connecting must survive the initial catch-up and be sent
+	-- ahead of edits made later, while the rest of the catch-up still applies.
+	it("should hold edits made while connecting and keep them out of the catch-up", function()
+		local root = Instance.new("Folder")
+		local edited = Instance.new("Part")
+		edited.Name = "Edited"
+		edited.Parent = root
+		local other = Instance.new("Part")
+		other.Name = "Other"
+		other.Parent = root
+		local unmanaged = Instance.new("Part")
+		local pasted = Instance.new("Folder")
+		pasted.Name = "Pasted"
+		pasted.Parent = root
+		local session = sessionState({
+			__deferredChanges = { { instance = other, propertyName = "Name" } },
+			__instanceMap = { fromInstances = { [root] = "ROOT", [edited] = "EDITED", [other] = "OTHER" } },
+		}, ServeSession)
+		local catchUp = {
+			updated = {
+				{ id = "EDITED", changedName = "Server", changedProperties = { CFrame = "server" } },
+				{
+					id = "OTHER",
+					changedName = "Server",
+					changedProperties = { CFrame = "server", Anchored = "server" },
+				},
+			},
+		}
+		session:__keepConnectingEdits(catchUp, {
+			{ child = pasted },
+			{ instance = edited, propertyName = "Name" },
+			{ instance = other, propertyName = "Name" },
+			{ instance = edited, propertyName = "CFrame" },
+			{ instance = other, propertyName = "Anchored" },
+			{ instance = edited, propertyName = "Source" },
+			{ instance = unmanaged, propertyName = "CFrame" },
+		})
+
+		expect(#catchUp.updated).to.equal(1)
+		expect(catchUp.updated[1].id).to.equal("OTHER")
+		expect(catchUp.updated[1].changedProperties.CFrame).to.equal("server")
+		expect(catchUp.updated[1].changedProperties.Anchored).to.equal(nil)
+		-- Already held, but still protected from the catch-up.
+		expect(catchUp.updated[1].changedName).to.equal(nil)
+		local held = {}
+		for _, change in session.__deferredChanges do
+			local target = change.child or change.instance
+			table.insert(held, target.Name .. "." .. (change.propertyName or "Added"))
+		end
+		expect(table.concat(held, ",")).to.equal("Pasted.Added,Edited.Name,Edited.CFrame,Other.Anchored,Other.Name")
+		root:Destroy()
+		unmanaged:Destroy()
 	end)
 
 	-- A rejected addition stops being tracked, root and all, and only the

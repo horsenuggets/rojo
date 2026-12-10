@@ -41,9 +41,9 @@ end
 -- the caller can yield or stop the walk by raising an error. The timer is
 -- stopped either way, so a cancelled walk doesn't leave it running. An opaque
 -- step can yield at any point, so only walks without one can use a CPU scope.
-function Reconciler:hydrate(virtualInstances, rootId, rootInstance, step)
+function Reconciler:hydrate(virtualInstances, rootId, rootInstance, step, structure)
 	Timer.start("Reconciler:hydrate", if step then "wall" else "cpu")
-	local ok, result = pcall(hydrate, self.__instanceMap, virtualInstances, rootId, rootInstance, step)
+	local ok, result = pcall(hydrate, self.__instanceMap, virtualInstances, rootId, rootInstance, step, structure)
 	Timer.stop()
 
 	if not ok then
@@ -52,9 +52,9 @@ function Reconciler:hydrate(virtualInstances, rootId, rootInstance, step)
 	return result
 end
 
-function Reconciler:diff(virtualInstances, rootId, step)
+function Reconciler:diff(virtualInstances, rootId, step, structure)
 	Timer.start("Reconciler:diff", if step then "wall" else "cpu")
-	local ok, success, result = pcall(diff, self.__instanceMap, virtualInstances, rootId, step)
+	local ok, success, result = pcall(diff, self.__instanceMap, virtualInstances, rootId, step, structure)
 	Timer.stop()
 
 	if not ok then
