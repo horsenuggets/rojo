@@ -34,12 +34,14 @@ use crate::{
     change_processor::TreeMutation,
     rojo_ref::merge_link_attributes,
     serve_session::{ServeSession, SyncDirection},
-    snapshot::{InstanceWithMeta, PatchSet, PatchUpdate},
+    session_id::SessionId,
+    snapshot::{InstanceWithMeta, PatchSet, PatchUpdate, RojoTree},
     web::{
         interface::{
             ErrorResponse, Instance, MessagesPacket, OpenResponse, ReadResponse,
-            ServerInfoResponse, SocketPacket, SocketPacketBody, SocketPacketType, SubscribeMessage,
-            WriteAuthority, WriteError, WriteRequest, WriteResponse, DIRECTIONAL_PROTOCOL_VERSION,
+            ServerInfoResponse, SocketPacket, SocketPacketBody, SocketPacketType,
+            StructureInstance, StructureResponse, SubscribeMessage, WriteAuthority, WriteError,
+            WriteRequest, WriteResponse, DIRECTIONAL_PROTOCOL_VERSION,
             FORWARD_SYNC_PROTOCOL_VERSION, PROTOCOL_VERSION, SERVER_VERSION,
         },
         origin::canonical,
@@ -114,6 +116,9 @@ pub async fn call(
         (&Method::GET, "/api/rojo") => service.handle_api_rojo(request).await,
         (&Method::GET, path) if path.starts_with("/api/read/") => {
             service.handle_api_read(request).await
+        }
+        (&Method::GET, path) if path.starts_with("/api/structure/") => {
+            service.handle_api_structure(request).await
         }
         (&Method::GET, path) if path.starts_with("/api/socket/") => {
             if is_upgrade_request(&request) {
@@ -697,7 +702,54 @@ impl ApiService {
     }
 
     async fn handle_api_read(&self, request: Request<Body>) -> Response<Body> {
-        let argument = &request.uri().path()["/api/read/".len()..];
+        self.read_subtrees(
+            &request,
+            "/api/read/",
+            |session_id, message_cursor, tree, ids| {
+                let mut instances = HashMap::new();
+                for instance in subtree_instances(tree, ids) {
+                    instances.insert(instance.id(), Instance::from_rojo_instance(instance));
+                }
+                msgpack_ok(ReadResponse {
+                    session_id,
+                    message_cursor,
+                    instances,
+                })
+            },
+        )
+    }
+
+    /// Like `/api/read`, but without property values. See `StructureInstance`.
+    async fn handle_api_structure(&self, request: Request<Body>) -> Response<Body> {
+        self.read_subtrees(
+            &request,
+            "/api/structure/",
+            |session_id, message_cursor, tree, ids| {
+                let mut instances = HashMap::new();
+                for instance in subtree_instances(tree, ids) {
+                    instances.insert(
+                        instance.id(),
+                        StructureInstance::from_rojo_instance(instance),
+                    );
+                }
+                msgpack_ok(StructureResponse {
+                    session_id,
+                    message_cursor,
+                    instances,
+                })
+            },
+        )
+    }
+
+    /// Parses the comma-separated IDs after `prefix` and hands `respond` the tree with
+    /// the message cursor it matches.
+    fn read_subtrees(
+        &self,
+        request: &Request<Body>,
+        prefix: &str,
+        respond: impl FnOnce(SessionId, u32, &RojoTree, &[Ref]) -> Response<Body>,
+    ) -> Response<Body> {
+        let argument = &request.uri().path()[prefix.len()..];
         let requested_ids: Result<Vec<Ref>, _> = argument.split(',').map(Ref::from_str).collect();
 
         let requested_ids = match requested_ids {
@@ -719,24 +771,12 @@ impl ApiService {
             );
         }
         let message_cursor = self.serve_session.message_queue().cursor();
-
-        let mut instances = HashMap::new();
-
-        for id in requested_ids {
-            if let Some(instance) = tree.get_instance(id) {
-                instances.insert(id, Instance::from_rojo_instance(instance));
-
-                for descendant in tree.descendants(id) {
-                    instances.insert(descendant.id(), Instance::from_rojo_instance(descendant));
-                }
-            }
-        }
-
-        msgpack_ok(ReadResponse {
-            session_id: self.serve_session.session_id(),
+        respond(
+            self.serve_session.session_id(),
             message_cursor,
-            instances,
-        })
+            &tree,
+            &requested_ids,
+        )
     }
 
     /// Returns an ID-keyed native buffer for each requested instance. Shared transport
@@ -1009,6 +1049,17 @@ impl ApiService {
             session_id: self.serve_session.session_id(),
         })
     }
+}
+
+/// Every instance in the subtrees rooted at `ids`, skipping IDs the tree doesn't have.
+fn subtree_instances<'a>(
+    tree: &'a RojoTree,
+    ids: &'a [Ref],
+) -> impl Iterator<Item = InstanceWithMeta<'a>> {
+    ids.iter()
+        .copied()
+        .filter(|&id| tree.get_instance(id).is_some())
+        .flat_map(|id| tree.descendants(id))
 }
 
 /// If this instance is represented by a script, try to find the correct .lua or .luau
@@ -1577,7 +1628,11 @@ mod tests {
                     .class_name("Folder"),
             );
         }
-        for uri in ["/api/rojo".to_owned(), format!("/api/read/{root}")] {
+        for uri in [
+            "/api/rojo".to_owned(),
+            format!("/api/read/{root}"),
+            format!("/api/structure/{root}"),
+        ] {
             let response = call(
                 session.clone(),
                 remote,
@@ -3890,6 +3945,82 @@ mod tests {
         assert!(response.errors.is_empty(), "{:?}", response.errors);
         assert_eq!(response.conflicts, PatchSet::new());
         assert!(response.acknowledgement.is_some());
+    }
+
+    #[tokio::test]
+    async fn structure_reads_match_full_reads_without_property_values() {
+        async fn get(session: &Arc<ServeSession>, uri: String) -> Response<Body> {
+            let request = Request::get(uri).body(Body::empty()).unwrap();
+            call(session.clone(), "127.0.0.1:1".parse().unwrap(), request).await
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("src");
+        fs::create_dir_all(source.join("Nested")).unwrap();
+        fs::write(source.join("Module.luau"), "return 1\n").unwrap();
+        fs::write(
+            source.join("Nested").join("Inner.server.luau"),
+            "print(1)\n",
+        )
+        .unwrap();
+        // A model script has no Source property, so no source baseline can resolve.
+        fs::write(
+            source.join("Embedded.model.json"),
+            r#"{"className":"Script"}"#,
+        )
+        .unwrap();
+        let project = directory.path().join("default.project.json");
+        fs::write(
+            &project,
+            r#"{"name":"Structure","tree":{"$className":"Folder","$path":"src"}}"#,
+        )
+        .unwrap();
+        let session =
+            Arc::new(ServeSession::new(memofs::Vfs::new_default().unwrap(), &project).unwrap());
+        let root = session.tree().get_root_id();
+
+        let full = get(&session, format!("/api/read/{root}")).await;
+        let full = body::to_bytes(full.into_body()).await.unwrap();
+        let full: ReadResponse<'_> = deserialize_msgpack(&full).unwrap();
+        let response = get(&session, format!("/api/structure/{root}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = body::to_bytes(response.into_body()).await.unwrap();
+        let structure: StructureResponse<'_> = deserialize_msgpack(&bytes).unwrap();
+
+        assert_eq!(structure.session_id, full.session_id);
+        assert_eq!(structure.message_cursor, full.message_cursor);
+        assert_eq!(structure.instances.len(), full.instances.len());
+        for (id, instance) in &full.instances {
+            let shape = &structure.instances[id];
+            assert_eq!(shape.name, instance.name);
+            assert_eq!(shape.class_name, instance.class_name);
+            assert_eq!(shape.children, instance.children);
+            assert_eq!(
+                shape.has_source,
+                matches!(
+                    instance.properties.get(&ustr("Source")).map(AsRef::as_ref),
+                    Some(Variant::String(_))
+                ),
+                "{}",
+                instance.name
+            );
+        }
+        let with_source = structure
+            .instances
+            .values()
+            .filter(|instance| instance.has_source)
+            .map(|instance| instance.name.as_ref())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(with_source, ["Inner", "Module"].into());
+        // Property values are what made the full read slow, so none may leak in.
+        assert!(!String::from_utf8_lossy(&bytes).contains("return 1"));
+
+        let missing = get(&session, format!("/api/structure/{}", Ref::new())).await;
+        let missing = body::to_bytes(missing.into_body()).await.unwrap();
+        let missing: StructureResponse<'_> = deserialize_msgpack(&missing).unwrap();
+        assert!(missing.instances.is_empty());
+        let malformed = get(&session, "/api/structure/nope".to_owned()).await;
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
