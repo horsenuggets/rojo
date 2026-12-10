@@ -47,7 +47,7 @@ pub(crate) struct ImportInputCache {
 
 #[derive(Debug)]
 struct LuauRcInputs {
-    nearest: Option<(Arc<LuauRc>, PathBuf)>,
+    nearest: Option<(Arc<HashMap<String, PathBuf>>, PathBuf)>,
     witness: Option<Arc<crate::snapshot::ImportInputs>>,
 }
 
@@ -124,16 +124,11 @@ impl ImportInputCache {
                     {
                         continue;
                     }
+                    let target = Path::new(target);
                     let target = if is_home_alias_target(target) {
-                        target.clone()
+                        target.to_path_buf()
                     } else {
-                        current
-                            .join(target)
-                            .to_str()
-                            .with_context(|| {
-                                format!("Non-UTF8 alias target in {}", path.display())
-                            })?
-                            .to_owned()
+                        current.join(target)
                     };
                     inherited.push((name.clone(), target));
                 }
@@ -144,7 +139,7 @@ impl ImportInputCache {
             }
         }
         let inputs = Arc::new(LuauRcInputs {
-            nearest: nearest.map(|directory| (Arc::new(LuauRc { aliases }), directory)),
+            nearest: nearest.map(|directory| (Arc::new(aliases), directory)),
             witness: self.capture.then(|| Arc::new(witness)),
         });
         self.directories
@@ -377,7 +372,7 @@ fn resolve_requires_from_inputs(
     datamodel: bool,
     package_dependencies: Option<&Path>,
     index: Option<&PathMappingIndex>,
-    luaurc: &Option<(Arc<LuauRc>, PathBuf)>,
+    luaurc: &Option<(Arc<HashMap<String, PathBuf>>, PathBuf)>,
 ) -> anyhow::Result<String> {
     profiling::scope!(
         "Rojo.ResolveSourceImports",
@@ -401,19 +396,13 @@ fn resolve_requires_from_inputs(
 
     let mut aliases = luaurc
         .as_ref()
-        .map(|(rc, _)| rc.aliases.clone())
+        .map(|(aliases, _)| (**aliases).clone())
         .unwrap_or_default();
     if let Some(directory) = package_dependencies {
         // Package ownership changes only this namespace. Other authored aliases
         // still resolve from the original source configuration, not its stale copy.
         aliases.retain(|name, _| !name.eq_ignore_ascii_case("packages"));
-        aliases.insert(
-            "packages".into(),
-            directory
-                .to_str()
-                .context("Non-UTF8 package dependency directory")?
-                .to_owned(),
-        );
+        aliases.insert("packages".into(), directory.to_path_buf());
     }
 
     if aliases.is_empty() {
@@ -817,7 +806,7 @@ fn diff_paths(target: &Path, base: &Path) -> Option<PathBuf> {
 fn find_require_replacements(
     source: &str,
     script_dir: &Path,
-    aliases: &HashMap<String, String>,
+    aliases: &HashMap<String, PathBuf>,
     luaurc_dir: &Path,
     path_mappings: &[(PathBuf, Vec<String>)],
     project_root: &Path,
@@ -840,7 +829,7 @@ fn find_require_replacements(
 fn find_require_replacements_with_mappings(
     source: &str,
     script_dir: &Path,
-    aliases: &HashMap<String, String>,
+    aliases: &HashMap<String, PathBuf>,
     luaurc_dir: &Path,
     mappings: PathMappings,
     is_init: bool,
@@ -1196,15 +1185,17 @@ fn token_end(token: &Token) -> usize {
 }
 
 /// A folder that merely starts with `~` (like `~packages`) is still project-relative.
-fn is_home_alias_target(target: &str) -> bool {
-    target == "~" || target.starts_with("~/") || target.starts_with("~\\")
+fn is_home_alias_target(target: &Path) -> bool {
+    target.to_str().is_some_and(|target| {
+        target == "~" || target.starts_with("~/") || target.starts_with("~\\")
+    })
 }
 
 /// Resolve a single alias require and produce a Replacement.
 fn resolve_alias_require(
     call: (&str, Range<usize>),
     script_dir: &Path,
-    aliases: &HashMap<String, String>,
+    aliases: &HashMap<String, PathBuf>,
     luaurc_dir: &Path,
     mappings: PathMappings,
     is_init: bool,
@@ -1337,7 +1328,7 @@ mod test {
             find_require_replacements(
                 source,
                 Path::new("/project/Scripts"),
-                &[("shared".to_owned(), target.to_owned())].into(),
+                &[("shared".to_owned(), PathBuf::from(target))].into(),
                 Path::new("/project"),
                 &[],
                 Path::new("/project"),
@@ -2981,7 +2972,7 @@ return {}"#,
     /// Returns the replacement text for every alias require found in `source`, for a
     /// script in /project/Source with `@packages` pointing at /project/Packages.
     fn replaced_requires(source: &str) -> Vec<String> {
-        let aliases = HashMap::from([("packages".to_string(), "Packages".to_string())]);
+        let aliases = HashMap::from([("packages".to_string(), PathBuf::from("Packages"))]);
         find_require_replacements(
             source,
             Path::new("/project/Source"),
@@ -3000,9 +2991,9 @@ return {}"#,
     #[test]
     fn leaves_native_aliases_untouched_even_when_configured() {
         let aliases = HashMap::from([
-            ("game".to_string(), "NotTheDataModel".to_string()),
-            ("self".to_string(), "NotTheScript".to_string()),
-            ("packages".to_string(), "Packages".to_string()),
+            ("game".to_string(), PathBuf::from("NotTheDataModel")),
+            ("self".to_string(), PathBuf::from("NotTheScript")),
+            ("packages".to_string(), PathBuf::from("Packages")),
         ]);
         for alias in ["game", "Game", "GAME", "self", "Self", "SELF"] {
             let source = format!("return require(\"@{alias}/Module\")");
@@ -3120,7 +3111,7 @@ return {}"#,
 
     #[test]
     fn rewrites_project_folders_that_start_with_a_tilde() {
-        let aliases = HashMap::from([("pkgs".to_string(), "~packages".to_string())]);
+        let aliases = HashMap::from([("pkgs".to_string(), PathBuf::from("~packages"))]);
         let replacements = find_require_replacements(
             "local t = require(\"@pkgs/t\")\nreturn t\n",
             Path::new("/project/Source"),
@@ -3137,8 +3128,10 @@ return {}"#,
 
     #[test]
     fn leaves_home_folder_aliases_alone() {
-        let aliases =
-            HashMap::from([("lune".to_string(), "~/.lune/.typedefs/0.11.1/".to_string())]);
+        let aliases = HashMap::from([(
+            "lune".to_string(),
+            PathBuf::from("~/.lune/.typedefs/0.11.1/"),
+        )]);
         let replacements = find_require_replacements(
             "local fs = require(\"@lune/fs\")\nreturn fs\n",
             Path::new("/project/Source"),
@@ -3155,7 +3148,7 @@ return {}"#,
     /// Returns the source with every alias require rewritten, for the same setup as
     /// `replaced_requires`.
     fn rewritten_source(source: &str) -> String {
-        let aliases = HashMap::from([("packages".to_string(), "Packages".to_string())]);
+        let aliases = HashMap::from([("packages".to_string(), PathBuf::from("Packages"))]);
         let mut replacements = find_require_replacements(
             source,
             Path::new("/project/Source"),
