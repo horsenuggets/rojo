@@ -207,6 +207,8 @@ local validateServeOptions = t.strictInterface({
 	-- conflicts in favor of the filesystem without changing the user's setting.
 	twoWaySyncAuthority = t.optional(t.string),
 	liveEditMarker = t.optional(t.table),
+	-- The message cursor a session-bound live edit place says it was exported at.
+	liveEditExportCursor = t.optional(t.number),
 	expectedServerIdentity = t.optional(t.strictInterface({
 		projectName = t.string,
 		sessionId = t.optional(t.string),
@@ -317,6 +319,7 @@ function ServeSession.new(options)
 		__configuredTwoWaySync = options.twoWaySync,
 		__twoWaySyncAuthority = options.twoWaySyncAuthority,
 		__liveEditMarker = options.liveEditMarker,
+		__liveEditExportCursor = options.liveEditExportCursor,
 		__expectedServerIdentity = options.expectedServerIdentity,
 		__reconciler = reconciler,
 		__instanceMap = instanceMap,
@@ -3804,8 +3807,31 @@ function ServeSession:__initialSync(serverInfo)
 	if not isCurrent() then
 		return Promise.reject(ServeSession.SYNC_CANCELLED)
 	end
-	return apiContext:read({ serverInfo.rootInstanceId }):andThen(function(readResponseBody)
+
+	-- A live edit place this server exported already holds every value it serves, so
+	-- its first connect only needs the structure to map IDs onto it. Downloading and
+	-- diffing every property takes most of the connect on a large place. The cursor is
+	-- consumed here, so any retry below reads and diffs the whole tree.
+	local exportCursor = self.__liveEditExportCursor
+	self.__liveEditExportCursor = nil
+	local marker = self.__liveEditMarker
+	local exported = exportCursor ~= nil
+		and self.__forwardSyncPolicy == nil
+		and marker ~= nil
+		and marker.sessionId == serverInfo.sessionId
+	local function fullSync(reason)
+		Log.debug("The initial sync is reading the whole tree because {}.", reason)
 		checkCurrent()
+		return self:__initialSync(serverInfo)
+	end
+	local read = if exported
+		then apiContext:readStructure({ serverInfo.rootInstanceId })
+		else apiContext:read({ serverInfo.rootInstanceId })
+	return read:andThen(function(readResponseBody)
+		checkCurrent()
+		if exported and readResponseBody.messageCursor ~= exportCursor then
+			return fullSync("the server changed after exporting the place")
+		end
 		-- Tell the API Context that we're up-to-date with the version of
 		-- the tree defined in this response.
 		apiContext:setMessageCursor(readResponseBody.messageCursor)
@@ -3836,6 +3862,14 @@ function ServeSession:__initialSync(serverInfo)
 			self.__reconciler:hydrate(readResponseBody.instances, serverInfo.rootInstanceId, game, step, structure)
 			checkCurrent()
 
+			if exported then
+				-- Nothing to catch up on, but only if hydration found every exported
+				-- instance a diff would add. Studio could have dropped one while loading.
+				local complete =
+					self.__reconciler:hydratedAll(readResponseBody.instances, serverInfo.rootInstanceId, step)
+				return true, if complete then PatchSet.newEmpty() else nil
+			end
+
 			-- Calculate the initial patch to apply to the DataModel to catch us
 			-- up to what Rojo thinks the place should look like.
 			Log.trace("Computing changes that plugin needs to make to catch up to server...")
@@ -3850,6 +3884,12 @@ function ServeSession:__initialSync(serverInfo)
 			error(success, 0)
 		end
 		checkCurrent()
+		if exported and catchUpPatch == nil then
+			-- The full sync matches again from scratch, against the same record.
+			self.__instanceMap:stop()
+			self.__connectingEdits = connectingEdits
+			return fullSync("Studio is missing an instance the place was exported with")
+		end
 		-- Taken before anything yields, so every later edit reaches the session
 		-- through the instances it now tracks.
 		if connectingEdits ~= nil then
@@ -3862,6 +3902,16 @@ function ServeSession:__initialSync(serverInfo)
 			for id, virtual in readResponseBody.instances do
 				checkCurrent()
 				local instance = self.__instanceMap.fromIds[id]
+				if exported then
+					-- Studio loaded the exported Source itself. An edit made while
+					-- connecting still bases its text on that version.
+					if virtual.HasSource and instance ~= nil and instance:IsA("LuaSourceContainer") then
+						self.__sourceBaselines[instance] =
+							{ Cursor = readResponseBody.messageCursor, Revision = self:__sourceRevision(id, instance) }
+					end
+					step()
+					continue
+				end
 				local source = virtual.Properties and virtual.Properties.Source
 				if instance ~= nil and source ~= nil and instance:IsA("LuaSourceContainer") then
 					local revision = self:__sourceRevision(id, instance)

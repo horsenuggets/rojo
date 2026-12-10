@@ -73,6 +73,7 @@ function App:init()
 	self.knownProjects = {}
 	self.notifId = 0
 	self.liveEditConnection = self:readLiveEditMarker()
+	self.liveEditExportCursor = self:takeLiveEditExportCursor()
 	self.sessionGeneration = 0
 
 	self.waypointConnection = ChangeHistoryService.OnUndo:Connect(function(action: string)
@@ -619,6 +620,24 @@ function App:readLiveEditMarker()
 end
 
 --[[
+	Takes the cursor a live edit place was exported at, removing it from the place.
+	It vouches for the place only as Studio loaded it, so it's cleared before anything
+	can change the place. A plugin reloaded later, or the place reopened after a
+	save, finds nothing and diffs the place in full.
+]]
+function App:takeLiveEditExportCursor()
+	if not RunService:IsEdit() then
+		return nil
+	end
+	local cursor = workspace:GetAttribute(Config.liveEditExportCursorAttribute)
+	if cursor == nil then
+		return nil
+	end
+	workspace:SetAttribute(Config.liveEditExportCursorAttribute, nil)
+	return if type(cursor) == "number" then cursor else nil
+end
+
+--[[
 	Whether a session is the one this place was built for. A manual session to another
 	project must keep the user's settings and its confirmation.
 ]]
@@ -782,6 +801,9 @@ function App:startSession(reconnectInfo)
 	end
 	self.sessionGeneration = (self.sessionGeneration or 0) + 1
 	local generation = self.sessionGeneration
+	-- Only the first session of a freshly opened place may trust its export.
+	local exportCursor = self.liveEditExportCursor
+	self.liveEditExportCursor = nil
 	self.liveEditConnection = self:readLiveEditMarker()
 	if self.liveEditMarkerError ~= nil then
 		self:setState({ appStatus = AppStatus.Error, errorMessage = self.liveEditMarkerError })
@@ -858,6 +880,7 @@ function App:startSession(reconnectInfo)
 			twoWaySync = twoWaySync,
 			twoWaySyncAuthority = if liveEdit then "Filesystem" else nil,
 			liveEditMarker = marker,
+			liveEditExportCursor = if marker ~= nil and marker.sessionId ~= nil then exportCursor else nil,
 			expectedServerIdentity = if recovering
 				then {
 					projectName = recovery.projectName,

@@ -16,6 +16,7 @@ local GET_RETRY_DELAY = 0.25
 local CONNECTION_CLOSED = "The connection is closed."
 local validateApiInfo = Types.ifEnabled(Types.ApiInfoResponse)
 local validateApiRead = Types.ifEnabled(Types.ApiReadResponse)
+local validateApiStructure = Types.ifEnabled(Types.ApiStructureResponse)
 local validateApiSocketPacket = Types.ifEnabled(Types.ApiSocketPacket)
 local validateApiSerialize = Types.ApiSerializeResponse
 local validateApiRefPatch = Types.ifEnabled(Types.ApiRefPatchResponse)
@@ -320,7 +321,15 @@ function ApiContext:connect()
 end
 
 function ApiContext:read(ids)
-	local endpoint = ("/api/read/%s"):format(table.concat(ids, ","))
+	return self:__readTree(("/api/read/%s"):format(table.concat(ids, ",")), validateApiRead)
+end
+
+-- Like `read`, but each instance has only Name, ClassName, Children and HasSource.
+function ApiContext:readStructure(ids)
+	return self:__readTree(("/api/structure/%s"):format(table.concat(ids, ",")), validateApiStructure)
+end
+
+function ApiContext:__readTree(endpoint, validate)
 	local cancelled = false
 	local request
 	return self:__trackRequest(Promise.new(function(resolve, _, onCancel)
@@ -344,7 +353,7 @@ function ApiContext:read(ids)
 			if body.sessionId ~= self.__sessionId then
 				return Promise.reject("Server changed ID")
 			end
-			assert(validateApiRead(body))
+			assert(validate(body))
 			return body
 		end)
 		resolve(request)

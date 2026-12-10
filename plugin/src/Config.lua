@@ -37,4 +37,7 @@ return strict("Config", {
 	liveEditDirectionAttribute = "__RojoPlus_LiveEditDirection",
 	-- Saved with the place so a new plugin lifetime cannot silently rehydrate by name.
 	liveEditBootstrapAttribute = "__RojoPlus_LiveEditBootstrapped",
+	-- The message cursor the server exported the place at. Cleared when the plugin
+	-- loads, so only the first connect of a pristine place can trust it.
+	liveEditExportCursorAttribute = "__RojoPlus_LiveEditExportCursor",
 })

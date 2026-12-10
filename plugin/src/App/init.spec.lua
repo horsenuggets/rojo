@@ -399,6 +399,48 @@ return function()
 		expect(App.isLiveEditEndpoint(secure, "localhost", "34901")).to.equal(false)
 	end)
 
+	-- The export vouches only for the place as Studio loaded it, so a reconnect, or a
+	-- place whose server has no session to bind it to, must diff in full.
+	for _, bound in { true, false } do
+		it(`should give the export cursor only to the first session with a bound marker {bound}`, function()
+			withSessions(function(app, sessions)
+				app.liveEditConnection.sessionId = if bound then "SESSION" else nil
+				app.liveEditConnection.direction = if bound then "bidirectional" else nil
+				app.liveEditExportCursor = 5
+				app:startSession()
+				expect(sessions[1].config.liveEditExportCursor).to.equal(if bound then 5 else nil)
+				app:endSession()
+				app:startSession()
+				expect(#sessions).to.equal(2)
+				expect(sessions[2].config.liveEditExportCursor).to.equal(nil)
+			end)
+		end)
+	end
+
+	it("should remove the export cursor from the place when taking it", function()
+		local RunService = game:GetService("RunService")
+		local Config = require(Plugin.Config)
+		local attribute = Config.liveEditExportCursorAttribute
+		local original = workspace:GetAttribute(attribute)
+		local success, problem = pcall(function()
+			for _, value in { 5, "5" } do
+				workspace:SetAttribute(attribute, value)
+				local taken = App.takeLiveEditExportCursor({})
+				if RunService:IsEdit() then
+					expect(taken).to.equal(if type(value) == "number" then value else nil)
+					expect(workspace:GetAttribute(attribute)).to.equal(nil)
+				else
+					-- A playtest copy must leave the edit place's marker alone.
+					expect(taken).to.equal(nil)
+					expect(workspace:GetAttribute(attribute)).to.equal(value)
+				end
+				expect(App.takeLiveEditExportCursor({})).to.equal(nil)
+			end
+		end)
+		workspace:SetAttribute(attribute, original)
+		assert(success, problem)
+	end)
+
 	describe("session ownership", function()
 		local PatchTree = require(Plugin.PatchTree)
 		local InstanceMap = require(Plugin.InstanceMap)
