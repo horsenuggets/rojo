@@ -2556,6 +2556,12 @@ function ServeSession:hookPostcommit(callback)
 	end
 end
 
+-- Kept separate, as in InstanceMap, so tests running in a running game can still
+-- exercise connecting edit recording.
+function ServeSession:__isGameRunning()
+	return RunService:IsRunning()
+end
+
 function ServeSession:start()
 	self.__changeBatcher.__suspended = true
 	local startup, apiContext = {}, self.__apiContext
@@ -2617,7 +2623,7 @@ function ServeSession:start()
 				not resuming
 				and self.__twoWaySync
 				and self.__forwardSyncPolicy == nil
-				and not self.__instanceMap:__isGameRunning()
+				and not self:__isGameRunning()
 			then
 				self.__connectingEdits = ConnectingEdits.start(game, yieldBudget(), Selection)
 			end

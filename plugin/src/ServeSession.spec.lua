@@ -42,12 +42,10 @@ return function()
 			__twoWaySync = true,
 			__status = ServeSession.Status.NotStarted,
 			__connections = {},
-			__instanceMap = {
-				stop = function() end,
-				__isGameRunning = function()
-					return control.running == true
-				end,
-			},
+			__instanceMap = { stop = function() end },
+			__isGameRunning = function()
+				return control.running == true
+			end,
 			__changeBatcher = { stop = function() end },
 			__apiContext = {
 				connect = function()
