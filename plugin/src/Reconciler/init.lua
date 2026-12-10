@@ -11,6 +11,7 @@ local Timer = require(Plugin.Timer)
 local applyPatch = require(script.applyPatch)
 local hydrate = require(script.hydrate)
 local diff = require(script.diff)
+local services = require(script.services)
 
 local Reconciler = {}
 Reconciler.__index = Reconciler
@@ -61,6 +62,32 @@ function Reconciler:diff(virtualInstances, rootId, step, structure)
 		error(success, 0)
 	end
 	return success, result
+end
+
+--[[
+	Whether hydration found every virtual instance that a diff would otherwise add.
+	Like `diff`, this passes over services under the DataModel that a plugin can't
+	reach or create, along with everything inside them.
+]]
+function Reconciler:hydratedAll(virtualInstances, rootId, step)
+	local fromIds = self.__instanceMap.fromIds
+	if fromIds[rootId] == nil then
+		return false
+	end
+	local pending = { rootId }
+	while #pending > 0 do
+		step()
+		local id = table.remove(pending)
+		local isDataModel = fromIds[id]:IsA("DataModel")
+		for _, childId in virtualInstances[id].Children do
+			if fromIds[childId] ~= nil then
+				table.insert(pending, childId)
+			elseif not isDataModel or services.isCreatable(virtualInstances[childId].ClassName) then
+				return false
+			end
+		end
+	end
+	return true
 end
 
 return Reconciler

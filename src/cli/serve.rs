@@ -22,7 +22,7 @@ use crate::{
 
 use super::{
     display,
-    live_edit_place::{self, LiveEditPlace, OutputOwnership},
+    live_edit_place::{self, LiveEditPlace, OutputOwnership, SessionMarker},
     resolve_path, GlobalOptions,
 };
 
@@ -161,13 +161,27 @@ impl ServeCommand {
                 if let (Some(place), Some(path)) = (live_edit_place, path) {
                     let marker = live_edit_place::connection_address(address);
                     *writer.lock().unwrap() = Some(thread::spawn(move || {
-                        let policy = session
-                            .sync_direction()
-                            .map(|direction| (session.session_id(), direction));
                         let mut tree = session.tree();
-                        if let Err(error) =
-                            live_edit_place::write(&mut tree, &path, place.kind(), &marker, policy)
-                        {
+                        // Writers publish to the queue before releasing the tree lock,
+                        // so this cursor describes exactly the tree being exported. A
+                        // protected session always reviews the full diff instead.
+                        let export_cursor = session
+                            .forward_sync_policy()
+                            .is_none()
+                            .then(|| session.message_queue().cursor());
+                        let session_marker =
+                            session.sync_direction().map(|direction| SessionMarker {
+                                session_id: session.session_id(),
+                                direction,
+                                export_cursor,
+                            });
+                        if let Err(error) = live_edit_place::write(
+                            &mut tree,
+                            &path,
+                            place.kind(),
+                            &marker,
+                            session_marker,
+                        ) {
                             report(error);
                         }
                     }));

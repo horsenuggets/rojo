@@ -58,6 +58,20 @@ local ApiReadResponse = t.interface({
 	instances = t.map(RbxId, ApiInstance),
 })
 
+-- The identity fields hydration matches on. A missing HasSource means false.
+local ApiStructureInstance = t.interface({
+	Name = t.string,
+	ClassName = t.string,
+	Children = t.array(RbxId),
+	HasSource = t.optional(t.boolean),
+})
+
+local ApiStructureResponse = t.interface({
+	sessionId = t.string,
+	messageCursor = t.number,
+	instances = t.map(RbxId, ApiStructureInstance),
+})
+
 -- Acknowledgements contain Rust patch snapshots, not subscription instance records.
 local ApiWriteMetadata = t.interface({
 	ignore_unknown_instances = t.boolean,
@@ -178,6 +192,7 @@ return strict("Types", {
 
 	ApiInfoResponse = ApiInfoResponse,
 	ApiReadResponse = ApiReadResponse,
+	ApiStructureResponse = ApiStructureResponse,
 	ApiWriteResponse = ApiWriteResponse,
 	ApiSocketPacket = ApiSocketPacket,
 	ExportPacket = ExportPacket,

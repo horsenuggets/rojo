@@ -14,7 +14,8 @@ local trueEquals = require(script.Parent.trueEquals)
 local function countMatchingProperties(instance, virtualInstance, instanceMap)
 	local score = 0
 
-	for propertyName, virtualValue in virtualInstance.Properties do
+	-- Structure reads carry no properties, leaving hydration to child order and shape.
+	for propertyName, virtualValue in virtualInstance.Properties or {} do
 		-- Skip refs. During hydration the instanceMap is still being built
 		-- top-down, so a ref may point at an instance we haven't hydrated yet
 		-- and therefore can't decode reliably. Refs are also a poor

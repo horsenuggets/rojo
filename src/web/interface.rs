@@ -483,6 +483,44 @@ pub struct ReadResponse<'a> {
     pub instances: HashMap<Ref, Instance<'a>>,
 }
 
+/// The identity fields hydration matches on, without any property values. A live edit
+/// place exported from this tree already holds every value, so its first connect only
+/// needs these to map IDs onto the instances Studio loaded.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct StructureInstance<'a> {
+    pub name: Cow<'a, str>,
+    pub class_name: Ustr,
+    pub children: Cow<'a, [Ref]>,
+    /// Whether the instance has a string `Source`, the only kind a source baseline
+    /// resolves against on the server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_source: bool,
+}
+
+impl StructureInstance<'_> {
+    pub(crate) fn from_rojo_instance(source: InstanceWithMeta<'_>) -> StructureInstance<'_> {
+        StructureInstance {
+            name: Cow::Borrowed(source.name()),
+            class_name: source.class_name(),
+            children: Cow::Borrowed(source.children()),
+            has_source: matches!(
+                source.properties().get(&rbx_dom_weak::ustr("Source")),
+                Some(Variant::String(_))
+            ),
+        }
+    }
+}
+
+/// Response body from /api/structure/{id}
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureResponse<'a> {
+    pub session_id: SessionId,
+    pub message_cursor: u32,
+    pub instances: HashMap<Ref, StructureInstance<'a>>,
+}
+
 /// Which side wins when a two-way sync write meets a change on disk that
 /// Studio hasn't seen yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

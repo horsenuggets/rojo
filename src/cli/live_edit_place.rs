@@ -26,7 +26,20 @@ pub(super) const MARKER_ATTRIBUTE: &str = "__RojoPlus_LiveEditUrl";
 const SESSION_ATTRIBUTE: &str = "__RojoPlus_LiveEditSessionId";
 const DIRECTION_ATTRIBUTE: &str = "__RojoPlus_LiveEditDirection";
 const BOOTSTRAP_ATTRIBUTE: &str = "__RojoPlus_LiveEditBootstrapped";
+/// The message cursor the place was exported at. The plugin consumes it on its first
+/// connect, so it can skip downloading and diffing values the place already holds.
+const EXPORT_CURSOR_ATTRIBUTE: &str = "__RojoPlus_LiveEditExportCursor";
 const PORT_PLACEHOLDER: &str = "{port}";
+
+/// Binds a place to the server session that exported it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SessionMarker {
+    pub session_id: SessionId,
+    pub direction: SyncDirection,
+    /// Must be read while holding the tree lock the place is written from. None when
+    /// the plugin must not trust the export, as under a protected forward sync policy.
+    pub export_cursor: Option<u32>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LiveEditPlace {
@@ -147,7 +160,7 @@ pub(super) fn write(
     path: &Path,
     kind: OutputKind,
     marker: &str,
-    policy: Option<(SessionId, SyncDirection)>,
+    session: Option<SessionMarker>,
 ) -> anyhow::Result<()> {
     let root = tree.get_root_id();
     let workspace = tree
@@ -168,18 +181,32 @@ pub(super) fn write(
         MARKER_ATTRIBUTE.to_owned(),
         Variant::String(marker.to_owned()),
     );
-    for key in [SESSION_ATTRIBUTE, DIRECTION_ATTRIBUTE, BOOTSTRAP_ATTRIBUTE] {
+    for key in [
+        SESSION_ATTRIBUTE,
+        DIRECTION_ATTRIBUTE,
+        BOOTSTRAP_ATTRIBUTE,
+        EXPORT_CURSOR_ATTRIBUTE,
+    ] {
         attributes.remove(key);
     }
-    if let Some((session_id, direction)) = policy {
+    if let Some(session) = session {
         attributes.insert(
             SESSION_ATTRIBUTE.to_owned(),
-            Variant::String(session_id.to_string()),
+            Variant::String(session.session_id.to_string()),
         );
         attributes.insert(
             DIRECTION_ATTRIBUTE.to_owned(),
-            Variant::String(direction.as_str().to_owned()),
+            Variant::String(session.direction.as_str().to_owned()),
         );
+        // A place file has no DataModel instance, so it can't hold root properties,
+        // and only the full diff would apply them.
+        let holds_whole_tree = tree.get_instance(root).unwrap().properties().is_empty();
+        if let (Some(cursor), true) = (session.export_cursor, holds_whole_tree) {
+            attributes.insert(
+                EXPORT_CURSOR_ATTRIBUTE.to_owned(),
+                Variant::Float64(cursor.into()),
+            );
+        }
     }
 
     let mut bytes = Vec::new();
@@ -444,7 +471,8 @@ mod tests {
                         DIRECTION_ATTRIBUTE.to_owned(),
                         Variant::String("studio-to-fs".into()),
                     )
-                    .with(BOOTSTRAP_ATTRIBUTE.to_owned(), Variant::Bool(true));
+                    .with(BOOTSTRAP_ATTRIBUTE.to_owned(), Variant::Bool(true))
+                    .with(EXPORT_CURSOR_ATTRIBUTE.to_owned(), Variant::Float64(99.0));
                 tree.get_instance_mut(workspace)
                     .unwrap()
                     .properties_mut()
@@ -455,7 +483,11 @@ mod tests {
                     &path,
                     kind,
                     "localhost:34872",
-                    direction.map(|value| (session_id, value)),
+                    direction.map(|direction| SessionMarker {
+                        session_id,
+                        direction,
+                        export_cursor: Some(7),
+                    }),
                 )
                 .unwrap();
                 let bytes = std::fs::read(&path).unwrap();
@@ -484,12 +516,55 @@ mod tests {
                     assert_eq!(serde_json::to_value(value).unwrap(), value.as_str());
                 }
                 assert!(written.get(BOOTSTRAP_ATTRIBUTE).is_none());
+                // Only a session-bound place can vouch for the tree it was exported from.
+                assert_eq!(
+                    written.get(EXPORT_CURSOR_ATTRIBUTE),
+                    direction.map(|_| Variant::Float64(7.0)).as_ref()
+                );
                 assert_eq!(
                     tree.get_instance(workspace).unwrap().properties()[&ustr("Attributes")],
                     Variant::Attributes(original)
                 );
             }
         }
+    }
+
+    #[test]
+    fn places_omit_the_export_cursor_when_the_export_is_not_trusted_or_incomplete() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Live.34872.rbxl");
+        let cursor_after = |tree: &mut RojoTree, export_cursor| {
+            let session = SessionMarker {
+                session_id: SessionId::new(),
+                direction: SyncDirection::Bidirectional,
+                export_cursor,
+            };
+            write(tree, &path, OutputKind::Rbxl, "localhost:1", Some(session)).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+            workspace_attributes(&dom)
+                .get(EXPORT_CURSOR_ATTRIBUTE)
+                .cloned()
+        };
+
+        assert_eq!(
+            cursor_after(&mut tree(), Some(3)),
+            Some(Variant::Float64(3.0))
+        );
+        // A protected session reviews the full diff, so it never gets a cursor.
+        assert_eq!(cursor_after(&mut tree(), None), None);
+        // A place file can't hold root attributes, so only the full diff applies them.
+        let mut with_root_attributes = tree();
+        let root = with_root_attributes.get_root_id();
+        with_root_attributes
+            .get_instance_mut(root)
+            .unwrap()
+            .properties_mut()
+            .insert(
+                ustr("Attributes"),
+                Variant::Attributes(Attributes::new().with("Root".to_owned(), Variant::Bool(true))),
+            );
+        assert_eq!(cursor_after(&mut with_root_attributes, Some(3)), None);
     }
 
     #[test]

@@ -196,6 +196,40 @@ return function()
 		expect(knownInstances.fromIds["CHILD2"]).to.equal(child2)
 	end)
 
+	it("should pair duplicate siblings from a structure read by shape, then child order", function()
+		-- Structure reads carry no Properties at all, so scoring must not depend on them.
+		local knownInstances = InstanceMap.new()
+		local virtualInstances = {
+			ROOT = { ClassName = "Folder", Name = "Root", Children = { "FIRST", "SHAPED", "LAST" } },
+			FIRST = { ClassName = "Part", Name = "Twin", Children = {} },
+			SHAPED = { ClassName = "Part", Name = "Twin", Children = { "LEAF" } },
+			LAST = { ClassName = "Part", Name = "Twin", Children = {} },
+			LEAF = { ClassName = "Folder", Name = "Leaf", Children = {} },
+		}
+		local rootInstance = Instance.new("Folder")
+		local twins = {}
+		for index = 1, 3 do
+			local twin = Instance.new("Part")
+			twin.Name = "Twin"
+			twin.Parent = rootInstance
+			twins[index] = twin
+		end
+		-- The child that owns the subtree comes first in Studio but second on the server.
+		local leaf = Instance.new("Folder")
+		leaf.Name = "Leaf"
+		leaf.Parent = twins[1]
+
+		hydrate(knownInstances, virtualInstances, "ROOT", rootInstance)
+
+		expect(knownInstances:size()).to.equal(5)
+		expect(knownInstances.fromIds.FIRST).to.equal(twins[2])
+		expect(knownInstances.fromIds.SHAPED).to.equal(twins[1])
+		expect(knownInstances.fromIds.LAST).to.equal(twins[3])
+		expect(knownInstances.fromIds.LEAF).to.equal(leaf)
+		knownInstances:stop()
+		rootInstance:Destroy()
+	end)
+
 	it("should disambiguate duplicate-named siblings by matching properties", function()
 		local knownInstances = InstanceMap.new()
 		local virtualInstances = {

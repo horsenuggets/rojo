@@ -31,6 +31,15 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+* Made the first connect of a live edit place much faster on large projects. The place
+  is exported from the tree the server holds, so the plugin now reads only instance
+  names, classes and children to map it, instead of downloading and diffing every
+  property. The place records the message cursor it was exported at, and the plugin
+  clears it on load. A reconnect, a reloaded plugin, a reopened place, a filesystem
+  change made before connecting, or any Studio edit made before the session observes
+  the place all fall back to the full read and diff. Projects that set properties on
+  the DataModel root, and protected forward sync sessions, always use the full diff.
+
 ## `7.7.1-horse.2.29`
 
 * Kept Studio edits made while a two-way session is still connecting. On a large place

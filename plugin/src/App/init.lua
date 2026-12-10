@@ -1,5 +1,6 @@
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local Players = game:GetService("Players")
+local ScriptEditorService = game:GetService("ScriptEditorService")
 local ServerStorage = game:GetService("ServerStorage")
 local RunService = game:GetService("RunService")
 
@@ -18,6 +19,7 @@ local Settings = require(Plugin.Settings)
 local strict = require(Plugin.strict)
 local Dictionary = require(Plugin.Dictionary)
 local DirectionPolicy = require(Plugin.DirectionPolicy)
+local LiveEditExportGuard = require(Plugin.LiveEditExportGuard)
 local ServeSession = require(Plugin.ServeSession)
 local SharedAPI = require(Plugin.SharedAPI)
 local ApiContext = require(Plugin.ApiContext)
@@ -73,6 +75,7 @@ function App:init()
 	self.knownProjects = {}
 	self.notifId = 0
 	self.liveEditConnection = self:readLiveEditMarker()
+	self.liveEditExport = self:takeLiveEditExport()
 	self.sessionGeneration = 0
 
 	self.waypointConnection = ChangeHistoryService.OnUndo:Connect(function(action: string)
@@ -209,6 +212,10 @@ function App:willUnmount()
 	SharedAPI.unregister()
 
 	self:endSession()
+	if self.liveEditExport ~= nil then
+		self.liveEditExport.guard:stop()
+		self.liveEditExport = nil
+	end
 	for _, session in self.resumableSessions or {} do
 		session:destroy()
 	end
@@ -619,6 +626,30 @@ function App:readLiveEditMarker()
 end
 
 --[[
+	Takes the cursor a live edit place was exported at, removing it from the place,
+	and starts watching for edits. The cursor vouches for the place only as Studio
+	loaded it, so a plugin reloaded later, or the place reopened after a save, finds
+	nothing and diffs the place in full.
+]]
+function App:takeLiveEditExport()
+	if not RunService:IsEdit() then
+		return nil
+	end
+	local cursor = workspace:GetAttribute(Config.liveEditExportCursorAttribute)
+	if cursor == nil then
+		return nil
+	end
+	workspace:SetAttribute(Config.liveEditExportCursorAttribute, nil)
+	if type(cursor) ~= "number" then
+		return nil
+	end
+	return {
+		cursor = cursor,
+		guard = LiveEditExportGuard.start(ChangeHistoryService, ScriptEditorService),
+	}
+end
+
+--[[
 	Whether a session is the one this place was built for. A manual session to another
 	project must keep the user's settings and its confirmation.
 ]]
@@ -853,11 +884,20 @@ function App:startSession(reconnectInfo)
 			)
 			return
 		end
+		-- Only the first session of a freshly opened place may trust its export, and
+		-- only a session-bound place says which server exported it.
+		local export = self.liveEditExport
+		self.liveEditExport = nil
+		if export ~= nil and (marker == nil or marker.sessionId == nil) then
+			export.guard:stop()
+			export = nil
+		end
 		serveSession = ServeSession.new({
 			apiContext = apiContext,
 			twoWaySync = twoWaySync,
 			twoWaySyncAuthority = if liveEdit then "Filesystem" else nil,
 			liveEditMarker = marker,
+			liveEditExport = export,
 			expectedServerIdentity = if recovering
 				then {
 					projectName = recovery.projectName,
