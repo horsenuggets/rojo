@@ -163,8 +163,12 @@ impl ServeCommand {
                     *writer.lock().unwrap() = Some(thread::spawn(move || {
                         let mut tree = session.tree();
                         // Writers publish to the queue before releasing the tree lock,
-                        // so this cursor describes exactly the tree being exported.
-                        let export_cursor = session.message_queue().cursor();
+                        // so this cursor describes exactly the tree being exported. A
+                        // protected session always reviews the full diff instead.
+                        let export_cursor = session
+                            .forward_sync_policy()
+                            .is_none()
+                            .then(|| session.message_queue().cursor());
                         let session_marker =
                             session.sync_direction().map(|direction| SessionMarker {
                                 session_id: session.session_id(),

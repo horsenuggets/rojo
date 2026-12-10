@@ -36,8 +36,9 @@ const PORT_PLACEHOLDER: &str = "{port}";
 pub(super) struct SessionMarker {
     pub session_id: SessionId,
     pub direction: SyncDirection,
-    /// Must be read while holding the tree lock the place is written from.
-    pub export_cursor: u32,
+    /// Must be read while holding the tree lock the place is written from. None when
+    /// the plugin must not trust the export, as under a protected forward sync policy.
+    pub export_cursor: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,10 +198,15 @@ pub(super) fn write(
             DIRECTION_ATTRIBUTE.to_owned(),
             Variant::String(session.direction.as_str().to_owned()),
         );
-        attributes.insert(
-            EXPORT_CURSOR_ATTRIBUTE.to_owned(),
-            Variant::Float64(session.export_cursor.into()),
-        );
+        // A place file has no DataModel instance, so it can't hold root properties,
+        // and only the full diff would apply them.
+        let holds_whole_tree = tree.get_instance(root).unwrap().properties().is_empty();
+        if let (Some(cursor), true) = (session.export_cursor, holds_whole_tree) {
+            attributes.insert(
+                EXPORT_CURSOR_ATTRIBUTE.to_owned(),
+                Variant::Float64(cursor.into()),
+            );
+        }
     }
 
     let mut bytes = Vec::new();
@@ -480,7 +486,7 @@ mod tests {
                     direction.map(|direction| SessionMarker {
                         session_id,
                         direction,
-                        export_cursor: 7,
+                        export_cursor: Some(7),
                     }),
                 )
                 .unwrap();
@@ -521,6 +527,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn places_omit_the_export_cursor_when_the_export_is_not_trusted_or_incomplete() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Live.34872.rbxl");
+        let cursor_after = |tree: &mut RojoTree, export_cursor| {
+            let session = SessionMarker {
+                session_id: SessionId::new(),
+                direction: SyncDirection::Bidirectional,
+                export_cursor,
+            };
+            write(tree, &path, OutputKind::Rbxl, "localhost:1", Some(session)).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+            workspace_attributes(&dom)
+                .get(EXPORT_CURSOR_ATTRIBUTE)
+                .cloned()
+        };
+
+        assert_eq!(
+            cursor_after(&mut tree(), Some(3)),
+            Some(Variant::Float64(3.0))
+        );
+        // A protected session reviews the full diff, so it never gets a cursor.
+        assert_eq!(cursor_after(&mut tree(), None), None);
+        // A place file can't hold root attributes, so only the full diff applies them.
+        let mut with_root_attributes = tree();
+        let root = with_root_attributes.get_root_id();
+        with_root_attributes
+            .get_instance_mut(root)
+            .unwrap()
+            .properties_mut()
+            .insert(
+                ustr("Attributes"),
+                Variant::Attributes(Attributes::new().with("Root".to_owned(), Variant::Bool(true))),
+            );
+        assert_eq!(cursor_after(&mut with_root_attributes, Some(3)), None);
     }
 
     #[test]
