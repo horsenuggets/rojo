@@ -43,6 +43,9 @@ return function()
 			__status = ServeSession.Status.NotStarted,
 			__connections = {},
 			__instanceMap = { stop = function() end },
+			__isGameRunning = function()
+				return control.running == true
+			end,
 			__changeBatcher = { stop = function() end },
 			__apiContext = {
 				connect = function()
@@ -633,6 +636,33 @@ return function()
 		expect(control.connected).to.equal(1)
 		expect(control.appliedIds).to.equal(1)
 		expect(control.sockets).to.equal(1)
+		session:stop()
+	end)
+
+	-- Recording scans the whole place, so it waits for the negotiated direction, and a
+	-- running playtest's simulation must never come back as edits to write.
+	it("should record connecting edits only for a negotiated two-way session outside playtests", function()
+		for _, case in { "twoWay", "readOnly", "running" } do
+			local session, control = startupSession()
+			control.running = case == "running"
+			session.__twoWaySync = case ~= "readOnly"
+			session:start()
+			expect(session.__connectingEdits).to.equal(nil)
+			control.answerInfo(1)
+			expect(session.__connectingEdits ~= nil).to.equal(case == "twoWay")
+			session:stop()
+			expect(session.__connectingEdits).to.equal(nil)
+		end
+	end)
+
+	it("should stop a superseded startup's recorder before starting again", function()
+		local session, control = startupSession()
+		session:start()
+		control.answerInfo(1)
+		local superseded = session.__connectingEdits
+		session:start()
+		expect(superseded.__stopped).to.equal(true)
+		expect(session.__connectingEdits).to.equal(nil)
 		session:stop()
 	end)
 
@@ -6101,7 +6131,11 @@ return function()
 		local catchUp = {
 			updated = {
 				{ id = "EDITED", changedName = "Server", changedProperties = { CFrame = "server" } },
-				{ id = "OTHER", changedProperties = { CFrame = "server", Anchored = "server" } },
+				{
+					id = "OTHER",
+					changedName = "Server",
+					changedProperties = { CFrame = "server", Anchored = "server" },
+				},
 			},
 		}
 		session:__keepConnectingEdits(catchUp, {
@@ -6118,6 +6152,8 @@ return function()
 		expect(catchUp.updated[1].id).to.equal("OTHER")
 		expect(catchUp.updated[1].changedProperties.CFrame).to.equal("server")
 		expect(catchUp.updated[1].changedProperties.Anchored).to.equal(nil)
+		-- Already held, but still protected from the catch-up.
+		expect(catchUp.updated[1].changedName).to.equal(nil)
 		local held = {}
 		for _, change in session.__deferredChanges do
 			local target = change.child or change.instance

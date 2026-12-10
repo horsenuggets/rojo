@@ -115,7 +115,7 @@ return function()
 	end)
 
 	-- On a large place, watching every instance's properties takes many yields, so the
-	-- selection is watched first.
+	-- selection is watched first, all at once, since a drag moves the whole subtree.
 	it("should watch the selection before the rest of the place", function()
 		local changed = Instance.new("BindableEvent")
 		local selected = {}
@@ -128,13 +128,14 @@ return function()
 		local tree, edits = place(function()
 			coroutine.yield()
 		end, selection)
-		selected = { tree.Ace }
+		selected = { tree.Units }
 		changed:Fire()
 		settle()
 		tree.Model:SetAttribute("Tier", 1)
 		tree.Douma:SetAttribute("Tier", 1)
+		tree.Elsewhere:SetAttribute("Tier", 1)
 		settle()
-		expect(describe(edits:finish())).to.equal("Model.Attributes")
+		expect(describe(edits:finish())).to.equal("Model.Attributes,Douma.Attributes")
 		changed:Destroy()
 		tree.Root:Destroy()
 	end)
@@ -143,6 +144,19 @@ return function()
 		local tree, edits = place()
 		edits:stop()
 		folder("Pasted", tree.Units)
+		tree.Douma:SetAttribute("Level", 2)
+		settle()
+		expect(describe(edits:finish())).to.equal("")
+		tree.Root:Destroy()
+	end)
+
+	-- A watcher resuming after stop must not leave listeners nothing will disconnect.
+	it("should refuse to watch once stopped", function()
+		local tree, edits = place(function()
+			coroutine.yield()
+		end)
+		edits:stop()
+		edits:__watchProperties(tree.Douma)
 		tree.Douma:SetAttribute("Level", 2)
 		settle()
 		expect(describe(edits:finish())).to.equal("")

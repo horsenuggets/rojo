@@ -29,7 +29,8 @@ ConnectingEdits.__index = ConnectingEdits
 --
 -- Watching every property of a large place takes seconds, so whatever `selection`
 -- holds is watched first: Studio edits properties through the selection, and dragging
--- a model moves everything inside it.
+-- a model moves everything inside it. A selected subtree is watched without yielding,
+-- since a drag could otherwise move parts whose listeners aren't installed yet.
 function ConnectingEdits.start(root, step, selection)
 	local self = setmetatable({
 		__additions = {},
@@ -86,7 +87,9 @@ function ConnectingEdits.start(root, step, selection)
 		local function watchSelected()
 			for _, selected in selection:Get() do
 				self:__watchProperties(selected)
-				watchAll(selected:GetDescendants())
+				for _, descendant in selected:GetDescendants() do
+					self:__watchProperties(descendant)
+				end
 			end
 		end
 		table.insert(
@@ -104,7 +107,7 @@ end
 -- Structure is compared against the record instead, so only other properties are
 -- watched here. New instances are sent whole, so they need no watching.
 function ConnectingEdits:__watchProperties(instance)
-	if self.__watched[instance] or self.__names[instance] == nil then
+	if self.__stopped or self.__watched[instance] or self.__names[instance] == nil then
 		return
 	end
 	self.__watched[instance] = true
