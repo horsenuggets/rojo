@@ -1,5 +1,6 @@
 local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local Players = game:GetService("Players")
+local ScriptEditorService = game:GetService("ScriptEditorService")
 local ServerStorage = game:GetService("ServerStorage")
 local RunService = game:GetService("RunService")
 
@@ -18,6 +19,7 @@ local Settings = require(Plugin.Settings)
 local strict = require(Plugin.strict)
 local Dictionary = require(Plugin.Dictionary)
 local DirectionPolicy = require(Plugin.DirectionPolicy)
+local LiveEditExportGuard = require(Plugin.LiveEditExportGuard)
 local ServeSession = require(Plugin.ServeSession)
 local SharedAPI = require(Plugin.SharedAPI)
 local ApiContext = require(Plugin.ApiContext)
@@ -73,7 +75,7 @@ function App:init()
 	self.knownProjects = {}
 	self.notifId = 0
 	self.liveEditConnection = self:readLiveEditMarker()
-	self.liveEditExportCursor = self:takeLiveEditExportCursor()
+	self.liveEditExport = self:takeLiveEditExport()
 	self.sessionGeneration = 0
 
 	self.waypointConnection = ChangeHistoryService.OnUndo:Connect(function(action: string)
@@ -210,6 +212,10 @@ function App:willUnmount()
 	SharedAPI.unregister()
 
 	self:endSession()
+	if self.liveEditExport ~= nil then
+		self.liveEditExport.guard:stop()
+		self.liveEditExport = nil
+	end
 	for _, session in self.resumableSessions or {} do
 		session:destroy()
 	end
@@ -620,12 +626,12 @@ function App:readLiveEditMarker()
 end
 
 --[[
-	Takes the cursor a live edit place was exported at, removing it from the place.
-	It vouches for the place only as Studio loaded it, so it's cleared before anything
-	can change the place. A plugin reloaded later, or the place reopened after a
-	save, finds nothing and diffs the place in full.
+	Takes the cursor a live edit place was exported at, removing it from the place,
+	and starts watching for edits. The cursor vouches for the place only as Studio
+	loaded it, so a plugin reloaded later, or the place reopened after a save, finds
+	nothing and diffs the place in full.
 ]]
-function App:takeLiveEditExportCursor()
+function App:takeLiveEditExport()
 	if not RunService:IsEdit() then
 		return nil
 	end
@@ -634,7 +640,13 @@ function App:takeLiveEditExportCursor()
 		return nil
 	end
 	workspace:SetAttribute(Config.liveEditExportCursorAttribute, nil)
-	return if type(cursor) == "number" then cursor else nil
+	if type(cursor) ~= "number" then
+		return nil
+	end
+	return {
+		cursor = cursor,
+		guard = LiveEditExportGuard.start(ChangeHistoryService, ScriptEditorService),
+	}
 end
 
 --[[
@@ -801,9 +813,6 @@ function App:startSession(reconnectInfo)
 	end
 	self.sessionGeneration = (self.sessionGeneration or 0) + 1
 	local generation = self.sessionGeneration
-	-- Only the first session of a freshly opened place may trust its export.
-	local exportCursor = self.liveEditExportCursor
-	self.liveEditExportCursor = nil
 	self.liveEditConnection = self:readLiveEditMarker()
 	if self.liveEditMarkerError ~= nil then
 		self:setState({ appStatus = AppStatus.Error, errorMessage = self.liveEditMarkerError })
@@ -875,12 +884,20 @@ function App:startSession(reconnectInfo)
 			)
 			return
 		end
+		-- Only the first session of a freshly opened place may trust its export, and
+		-- only a session-bound place says which server exported it.
+		local export = self.liveEditExport
+		self.liveEditExport = nil
+		if export ~= nil and (marker == nil or marker.sessionId == nil) then
+			export.guard:stop()
+			export = nil
+		end
 		serveSession = ServeSession.new({
 			apiContext = apiContext,
 			twoWaySync = twoWaySync,
 			twoWaySyncAuthority = if liveEdit then "Filesystem" else nil,
 			liveEditMarker = marker,
-			liveEditExportCursor = if marker ~= nil and marker.sessionId ~= nil then exportCursor else nil,
+			liveEditExport = export,
 			expectedServerIdentity = if recovering
 				then {
 					projectName = recovery.projectName,

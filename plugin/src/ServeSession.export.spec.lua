@@ -39,6 +39,17 @@ return function()
 				MODEL = Instance.new("Script"),
 			},
 			missing = options.missing,
+			edited = options.edited,
+			guardStops = 0,
+		}
+		-- Stands in for LiveEditExportGuard, whose own spec covers what counts as an edit.
+		local guard = {
+			isPristine = function()
+				return not control.edited
+			end,
+			stop = function()
+				control.guardStops += 1
+			end,
 		}
 		local session
 		session = setmetatable({
@@ -46,7 +57,7 @@ return function()
 			__twoWaySync = true,
 			__connections = {},
 			__liveEditMarker = { host = "localhost", port = "34872", sessionId = "SESSION" },
-			__liveEditExportCursor = EXPORT_CURSOR,
+			__liveEditExport = { cursor = EXPORT_CURSOR, guard = guard },
 			__updateLoadingText = function() end,
 			__sourceHistory = SourceHistory.new({
 				Clock = function()
@@ -144,7 +155,8 @@ return function()
 		-- Only a served Source can anchor a baseline the server is able to resolve.
 		expect(session.__sourceBaselines[control.instances.FILE].Cursor).to.equal(EXPORT_CURSOR)
 		expect(session.__sourceBaselines[control.instances.MODEL]).to.equal(nil)
-		expect(session.__liveEditExportCursor).to.equal(nil)
+		expect(session.__liveEditExport).to.equal(nil)
+		expect(control.guardStops).to.equal(1)
 		destroy(control)
 	end)
 
@@ -152,7 +164,7 @@ return function()
 	for condition, deny in
 		{
 			["no export cursor"] = function(session)
-				session.__liveEditExportCursor = nil
+				session.__liveEditExport = nil
 			end,
 			["another server session"] = function(session)
 				session.__liveEditMarker.sessionId = "OTHER"
@@ -176,9 +188,56 @@ return function()
 			expect(control.structureReads).to.equal(0)
 			expect(control.reads).to.equal(1)
 			expect(control.diffs).to.equal(1)
+			-- An unused guard stops right away instead of watching for the whole session.
+			expect(control.guardStops).to.equal(if condition == "no export cursor" then 0 else 1)
 			destroy(control)
 		end)
 	end
+
+	it("should rematch and diff in full when the place was edited before hydration", function()
+		local session, control = fixture({ edited = true })
+		sync(session)
+		expect(control.structureReads).to.equal(1)
+		expect(control.mapStops).to.equal(1)
+		expect(control.reads).to.equal(1)
+		expect(control.diffs).to.equal(1)
+		-- The exported Source is never granted as a baseline for a script that may have
+		-- been typed into. Only the full path's comparison against served Source can.
+		expect(session.__sourceBaselines[control.instances.FILE]).to.equal(nil)
+		expect(control.guardStops).to.equal(1)
+		destroy(control)
+	end)
+
+	it("should accept the export the App hands a new session", function()
+		local stops = 0
+		local guard = {
+			stop = function()
+				stops += 1
+			end,
+		}
+		local session = ServeSession.new({
+			apiContext = { disconnect = function() end },
+			twoWaySync = true,
+			liveEditExport = { cursor = EXPORT_CURSOR, guard = guard },
+		})
+		expect(session.__liveEditExport.cursor).to.equal(EXPORT_CURSOR)
+		-- Destroyed before connecting, so the session never consumed the guard itself.
+		session:destroy()
+		expect(stops).to.equal(1)
+	end)
+
+	it("should stop an unconsumed export guard when the session stops", function()
+		local session, control = fixture()
+		session.__status = ServeSession.Status.Connecting
+		session.__apiContext.disconnect = function() end
+		session.__instanceMap.stop = function() end
+		session.__changeBatcher = { stop = function() end }
+		session.__writeTickets = {}
+		session:__stopInternal()
+		expect(control.guardStops).to.equal(1)
+		expect(session.__liveEditExport).to.equal(nil)
+		destroy(control)
+	end)
 
 	it("should read and diff the whole tree when the server changed after the export", function()
 		local session, control = fixture({ structureCursor = EXPORT_CURSOR + 1, readCursor = EXPORT_CURSOR + 2 })

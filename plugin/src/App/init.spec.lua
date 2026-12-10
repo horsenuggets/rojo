@@ -402,17 +402,28 @@ return function()
 	-- The export vouches only for the place as Studio loaded it, so a reconnect, or a
 	-- place whose server has no session to bind it to, must diff in full.
 	for _, bound in { true, false } do
-		it(`should give the export cursor only to the first session with a bound marker {bound}`, function()
+		it(`should give the export only to the first session with a bound marker {bound}`, function()
 			withSessions(function(app, sessions)
+				local stops = 0
+				local export = {
+					cursor = 5,
+					guard = {
+						stop = function()
+							stops += 1
+						end,
+					},
+				}
 				app.liveEditConnection.sessionId = if bound then "SESSION" else nil
 				app.liveEditConnection.direction = if bound then "bidirectional" else nil
-				app.liveEditExportCursor = 5
+				app.liveEditExport = export
 				app:startSession()
-				expect(sessions[1].config.liveEditExportCursor).to.equal(if bound then 5 else nil)
+				expect(sessions[1].config.liveEditExport).to.equal(if bound then export else nil)
+				-- A guard no session will consume stops at once; the session owns the rest.
+				expect(stops).to.equal(if bound then 0 else 1)
 				app:endSession()
 				app:startSession()
 				expect(#sessions).to.equal(2)
-				expect(sessions[2].config.liveEditExportCursor).to.equal(nil)
+				expect(sessions[2].config.liveEditExport).to.equal(nil)
 			end)
 		end)
 	end
@@ -425,16 +436,19 @@ return function()
 		local success, problem = pcall(function()
 			for _, value in { 5, "5" } do
 				workspace:SetAttribute(attribute, value)
-				local taken = App.takeLiveEditExportCursor({})
+				local taken = App.takeLiveEditExport({})
 				if RunService:IsEdit() then
-					expect(taken).to.equal(if type(value) == "number" then value else nil)
+					expect(taken and taken.cursor).to.equal(if type(value) == "number" then value else nil)
 					expect(workspace:GetAttribute(attribute)).to.equal(nil)
 				else
 					-- A playtest copy must leave the edit place's marker alone.
 					expect(taken).to.equal(nil)
 					expect(workspace:GetAttribute(attribute)).to.equal(value)
 				end
-				expect(App.takeLiveEditExportCursor({})).to.equal(nil)
+				if taken ~= nil then
+					taken.guard:stop()
+				end
+				expect(App.takeLiveEditExport({})).to.equal(nil)
 			end
 		end)
 		workspace:SetAttribute(attribute, original)

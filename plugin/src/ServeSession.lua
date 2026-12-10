@@ -207,8 +207,12 @@ local validateServeOptions = t.strictInterface({
 	-- conflicts in favor of the filesystem without changing the user's setting.
 	twoWaySyncAuthority = t.optional(t.string),
 	liveEditMarker = t.optional(t.table),
-	-- The message cursor a session-bound live edit place says it was exported at.
-	liveEditExportCursor = t.optional(t.number),
+	-- The message cursor a session-bound live edit place says it was exported at, and
+	-- the LiveEditExportGuard watching it since load. The session stops the guard.
+	liveEditExport = t.optional(t.strictInterface({
+		cursor = t.number,
+		guard = t.table,
+	})),
 	expectedServerIdentity = t.optional(t.strictInterface({
 		projectName = t.string,
 		sessionId = t.optional(t.string),
@@ -319,7 +323,7 @@ function ServeSession.new(options)
 		__configuredTwoWaySync = options.twoWaySync,
 		__twoWaySyncAuthority = options.twoWaySyncAuthority,
 		__liveEditMarker = options.liveEditMarker,
-		__liveEditExportCursor = options.liveEditExportCursor,
+		__liveEditExport = options.liveEditExport,
 		__expectedServerIdentity = options.expectedServerIdentity,
 		__reconciler = reconciler,
 		__instanceMap = instanceMap,
@@ -3828,15 +3832,26 @@ function ServeSession:__initialSync(serverInfo)
 
 	-- A live edit place this server exported already holds every value it serves, so
 	-- its first connect only needs the structure to map IDs onto it. Downloading and
-	-- diffing every property takes most of the connect on a large place. The cursor is
+	-- diffing every property takes most of the connect on a large place. The export is
 	-- consumed here, so any retry below reads and diffs the whole tree.
-	local exportCursor = self.__liveEditExportCursor
-	self.__liveEditExportCursor = nil
+	local export = self.__liveEditExport
+	self.__liveEditExport = nil
 	local marker = self.__liveEditMarker
-	local exported = exportCursor ~= nil
+	local exported = export ~= nil
 		and self.__forwardSyncPolicy == nil
 		and marker ~= nil
 		and marker.sessionId == serverInfo.sessionId
+	local exportCursor = export and export.cursor
+	local guard = export and export.guard
+	local function releaseGuard()
+		if guard ~= nil then
+			guard:stop()
+			guard = nil
+		end
+	end
+	if not exported then
+		releaseGuard()
+	end
 	local function fullSync(reason)
 		Log.debug("The initial sync is reading the whole tree because {}.", reason)
 		checkCurrent()
@@ -3845,215 +3860,227 @@ function ServeSession:__initialSync(serverInfo)
 	local read = if exported
 		then apiContext:readStructure({ serverInfo.rootInstanceId })
 		else apiContext:read({ serverInfo.rootInstanceId })
-	return read:andThen(function(readResponseBody)
-		checkCurrent()
-		if exported and readResponseBody.messageCursor ~= exportCursor then
-			return fullSync("the server changed after exporting the place")
-		end
-		-- Tell the API Context that we're up-to-date with the version of
-		-- the tree defined in this response.
-		apiContext:setMessageCursor(readResponseBody.messageCursor)
-		self:__receiveNoticePublications(readResponseBody.messageCursor)
-		checkCurrent()
-
-		-- For any instances that line up with the Rojo server's view, start
-		-- tracking them in the reconciler.
-		Log.trace("Matching existing Roblox instances to Rojo IDs")
-		self:setLoadingText("Hydrating instance map...")
-		checkCurrent()
-		-- Both walks cover the whole place, which on a large one outlasts
-		-- Studio's script timeout unless they yield along the way.
-		local step = self:__syncStep(yieldBudget())
-		local preview = self:__beginForwardPreview(PatchSet.newEmpty())
-
-		-- Edits made while connecting would otherwise come out of the match below as
-		-- differences to undo, so it matches the place as it was when connecting
-		-- began. Protected sessions keep failing closed on them instead.
-		local connectingEdits = self.__connectingEdits
-		self.__connectingEdits = nil
-		local structure = if connectingEdits ~= nil then connectingEdits:structure() else nil
-		local matched, success, catchUpPatch = pcall(function()
-			self.__reconciler:hydrate(readResponseBody.instances, serverInfo.rootInstanceId, game, step, structure)
+	return read
+		:andThen(function(readResponseBody)
+			checkCurrent()
+			if exported and readResponseBody.messageCursor ~= exportCursor then
+				return fullSync("the server changed after exporting the place")
+			end
+			-- Tell the API Context that we're up-to-date with the version of
+			-- the tree defined in this response.
+			apiContext:setMessageCursor(readResponseBody.messageCursor)
+			self:__receiveNoticePublications(readResponseBody.messageCursor)
 			checkCurrent()
 
-			if exported then
-				-- Nothing to catch up on, but only if hydration found every exported
-				-- instance a diff would add. Studio could have dropped one while loading.
-				local complete =
-					self.__reconciler:hydratedAll(readResponseBody.instances, serverInfo.rootInstanceId, step)
-				return true, if complete then PatchSet.newEmpty() else nil
-			end
-
-			-- Calculate the initial patch to apply to the DataModel to catch us
-			-- up to what Rojo thinks the place should look like.
-			Log.trace("Computing changes that plugin needs to make to catch up to server...")
-			self:setLoadingText("Finding differences between server and Studio...")
+			-- For any instances that line up with the Rojo server's view, start
+			-- tracking them in the reconciler.
+			Log.trace("Matching existing Roblox instances to Rojo IDs")
+			self:setLoadingText("Hydrating instance map...")
 			checkCurrent()
-			return self.__reconciler:diff(readResponseBody.instances, serverInfo.rootInstanceId, step, structure)
-		end)
-		if not matched then
-			if connectingEdits ~= nil then
-				connectingEdits:stop()
-			end
-			error(success, 0)
-		end
-		checkCurrent()
-		if exported and catchUpPatch == nil then
-			-- The full sync matches again from scratch, against the same record.
-			self.__instanceMap:stop()
-			self.__connectingEdits = connectingEdits
-			return fullSync("Studio is missing an instance the place was exported with")
-		end
-		-- Taken before anything yields, so every later edit reaches the session
-		-- through the instances it now tracks.
-		if connectingEdits ~= nil then
-			self:__keepConnectingEdits(catchUpPatch, connectingEdits:finish())
-		end
+			-- Both walks cover the whole place, which on a large one outlasts
+			-- Studio's script timeout unless they yield along the way.
+			local step = self:__syncStep(yieldBudget())
+			local preview = self:__beginForwardPreview(PatchSet.newEmpty())
 
-		-- Read-only sessions never submit a Source baseline. Hydration itself is not
-		-- consumption evidence for writable sessions with older unsaved documents.
-		if self.__syncDirection ~= "fs-to-studio" then
-			for id, virtual in readResponseBody.instances do
+			-- Edits made while connecting would otherwise come out of the match below as
+			-- differences to undo, so it matches the place as it was when connecting
+			-- began. Protected sessions keep failing closed on them instead.
+			local connectingEdits = self.__connectingEdits
+			self.__connectingEdits = nil
+			local structure = if connectingEdits ~= nil then connectingEdits:structure() else nil
+			local matched, success, catchUpPatch = pcall(function()
+				self.__reconciler:hydrate(readResponseBody.instances, serverInfo.rootInstanceId, game, step, structure)
 				checkCurrent()
-				local instance = self.__instanceMap.fromIds[id]
+
 				if exported then
-					-- Studio loaded the exported Source itself. An edit made while
-					-- connecting still bases its text on that version.
-					if virtual.HasSource and instance ~= nil and instance:IsA("LuaSourceContainer") then
-						self.__sourceBaselines[instance] =
-							{ Cursor = readResponseBody.messageCursor, Revision = self:__sourceRevision(id, instance) }
-					end
-					step()
-					continue
+					-- Nothing to catch up on, but only if hydration found every exported
+					-- instance a diff would add, since Studio could have dropped one while
+					-- loading, and nothing edited the place before the session observed it.
+					-- Edits from here on reach the instances hydration now tracks.
+					local complete =
+						self.__reconciler:hydratedAll(readResponseBody.instances, serverInfo.rootInstanceId, step)
+					local pristine = guard:isPristine()
+					releaseGuard()
+					return true, if complete and pristine then PatchSet.newEmpty() else nil
 				end
-				local source = virtual.Properties and virtual.Properties.Source
-				if instance ~= nil and source ~= nil and instance:IsA("LuaSourceContainer") then
-					local revision = self:__sourceRevision(id, instance)
-					local matches = self:__readEditorSource(instance) == source.String
-					checkCurrent()
-					if matches then
-						self.__sourceBaselines[instance] =
-							{ Cursor = readResponseBody.messageCursor, Revision = revision }
-					end
-				end
-				step()
-			end
-		end
-		checkCurrent()
-		self:__releaseDeferredChanges()
-		checkCurrent()
 
-		if not success then
-			Log.error("Could not compute a diff to catch up to the Rojo server: {:#?}", catchUpPatch)
-		end
-
-		for _, update in catchUpPatch.updated do
-			if update.id == self.__instanceMap.fromInstances[game] and update.changedClassName ~= nil then
-				-- Non-place projects will try to update the classname of game from DataModel to
-				-- something like Folder, ModuleScript, etc. This would fail, so we exit with a clear
-				-- message instead of crashing.
-				return Promise.reject(
-					"Cannot sync a model as a place."
-						.. "\nEnsure Rojo+ is serving a project file that has a DataModel at the root of its tree and try again."
-						.. "\nSee project file docs: https://rojo.space/docs/v7/project-format/"
-				)
-			end
-		end
-
-		Log.trace("Computed hydration patch: {:#?}", debugPatch(catchUpPatch))
-		self:__beginForwardPreview(catchUpPatch)
-		self:__checkForwardPreview(preview)
-		if self.__forwardSyncPolicy and self.__forwardSyncPolicy.Raw.requireInitialConfirmation then
-			assert(
-				self.__userConfirmCallback ~= nil,
-				"Protected forward sync requires an explicit confirmation callback."
-			)
-		end
-
-		local userDecision = "Accept"
-		if self.__userConfirmCallback ~= nil then
-			userDecision =
-				self.__userConfirmCallback(self.__instanceMap, catchUpPatch, serverInfo, self:__patchTreeGuard(preview))
-		end
-		checkCurrent()
-
-		if userDecision == "Abort" then
-			return Promise.reject("Aborted Rojo+ sync operation")
-		elseif userDecision == "Reject" then
-			if self.__syncDirection == "studio-to-fs" then
-				return Promise.reject(
-					"Studio-only sync requires the generated place's one-time initial normalization. Inverse initial sync is not supported; drafts were preserved."
-				)
-			end
-			if not self.__twoWaySync then
-				return Promise.reject("Cannot reject sync operation without two-way sync enabled")
-			end
-			-- The user wants their studio DOM to write back to their Rojo DOM
-			-- so we will reverse the patch and send it back
-
-			local inversePatch = PatchSet.newEmpty()
-
-			-- Send back the current properties
-			for _, change in catchUpPatch.updated do
+				-- Calculate the initial patch to apply to the DataModel to catch us
+				-- up to what Rojo thinks the place should look like.
+				Log.trace("Computing changes that plugin needs to make to catch up to server...")
+				self:setLoadingText("Finding differences between server and Studio...")
 				checkCurrent()
-				local instance = self.__instanceMap.fromIds[change.id]
-				if not instance then
-					continue
+				return self.__reconciler:diff(readResponseBody.instances, serverInfo.rootInstanceId, step, structure)
+			end)
+			if not matched then
+				if connectingEdits ~= nil then
+					connectingEdits:stop()
 				end
+				error(success, 0)
+			end
+			checkCurrent()
+			if exported and catchUpPatch == nil then
+				-- The full sync matches again from scratch, against the same record.
+				self.__instanceMap:stop()
+				self.__connectingEdits = connectingEdits
+				return fullSync("the place was edited or lacks an instance it was exported with")
+			end
+			-- Taken before anything yields, so every later edit reaches the session
+			-- through the instances it now tracks.
+			if connectingEdits ~= nil then
+				self:__keepConnectingEdits(catchUpPatch, connectingEdits:finish())
+			end
 
-				local properties = table.clone(change.changedProperties)
-				if change.changedName ~= nil then
-					properties.Name = true
-				end
-				if change.changedParent ~= nil then
-					if instance.Parent == nil then
-						table.insert(inversePatch.removed, change.id)
+			-- Read-only sessions never submit a Source baseline. Hydration itself is not
+			-- consumption evidence for writable sessions with older unsaved documents.
+			if self.__syncDirection ~= "fs-to-studio" then
+				for id, virtual in readResponseBody.instances do
+					checkCurrent()
+					local instance = self.__instanceMap.fromIds[id]
+					if exported then
+						-- Studio loaded the exported Source itself. An edit made while
+						-- connecting still bases its text on that version.
+						if virtual.HasSource and instance ~= nil and instance:IsA("LuaSourceContainer") then
+							self.__sourceBaselines[instance] = {
+								Cursor = readResponseBody.messageCursor,
+								Revision = self:__sourceRevision(id, instance),
+							}
+						end
+						step()
 						continue
 					end
-					if self.__instanceMap.fromInstances[instance.Parent] == nil then
-						return Promise.reject("Cannot reject a parent change to an unmanaged Studio parent")
+					local source = virtual.Properties and virtual.Properties.Source
+					if instance ~= nil and source ~= nil and instance:IsA("LuaSourceContainer") then
+						local revision = self:__sourceRevision(id, instance)
+						local matches = self:__readEditorSource(instance) == source.String
+						checkCurrent()
+						if matches then
+							self.__sourceBaselines[instance] =
+								{ Cursor = readResponseBody.messageCursor, Revision = revision }
+						end
 					end
-					properties.Parent = true
-				end
-				local update = encodePatchUpdate(instance, change.id, properties, self.__instanceMap)
-				checkCurrent()
-				if update ~= nil then
-					table.insert(inversePatch.updated, update)
+					step()
 				end
 			end
-			-- Add the removed instances back to Rojo
-			-- selene:allow(empty_if, unused_variable, empty_loop)
-			for _, instance in catchUpPatch.removed do
-				-- TODO: Generate ID for our instance and add it to inversePatch.added
-			end
-			-- Remove the additions we've rejected
-			for id, _change in catchUpPatch.added do
-				table.insert(inversePatch.removed, id)
+			checkCurrent()
+			self:__releaseDeferredChanges()
+			checkCurrent()
+
+			if not success then
+				Log.error("Could not compute a diff to catch up to the Rojo server: {:#?}", catchUpPatch)
 			end
 
-			-- Rejecting is an explicit choice to keep Studio's version, so Studio
-			-- wins even if the disk changes again before this write lands.
-			checkCurrent()
-			return apiContext:write(inversePatch, nil, "Studio")
-		elseif userDecision == "Accept" then
-			self:__checkForwardPreview(preview)
-			self:__validateForwardPatch(catchUpPatch, step)
-			self:__checkForwardPreview(preview)
-			local recovery = {}
-			self.__initialSourceRecovery = recovery
-			return Promise.try(function()
-				checkCurrent()
-				return self:__applyPatch(catchUpPatch, readResponseBody.messageCursor, isCurrent, true)
-			end):finally(function()
-				if self.__initialSourceRecovery == recovery then
-					self.__initialSourceRecovery = nil
+			for _, update in catchUpPatch.updated do
+				if update.id == self.__instanceMap.fromInstances[game] and update.changedClassName ~= nil then
+					-- Non-place projects will try to update the classname of game from DataModel to
+					-- something like Folder, ModuleScript, etc. This would fail, so we exit with a clear
+					-- message instead of crashing.
+					return Promise.reject(
+						"Cannot sync a model as a place."
+							.. "\nEnsure Rojo+ is serving a project file that has a DataModel at the root of its tree and try again."
+							.. "\nSee project file docs: https://rojo.space/docs/v7/project-format/"
+					)
 				end
-				self:__clearForwardPreview(preview)
-			end)
-		else
-			return Promise.reject("Invalid user decision: " .. userDecision)
-		end
-	end)
+			end
+
+			Log.trace("Computed hydration patch: {:#?}", debugPatch(catchUpPatch))
+			self:__beginForwardPreview(catchUpPatch)
+			self:__checkForwardPreview(preview)
+			if self.__forwardSyncPolicy and self.__forwardSyncPolicy.Raw.requireInitialConfirmation then
+				assert(
+					self.__userConfirmCallback ~= nil,
+					"Protected forward sync requires an explicit confirmation callback."
+				)
+			end
+
+			local userDecision = "Accept"
+			if self.__userConfirmCallback ~= nil then
+				userDecision = self.__userConfirmCallback(
+					self.__instanceMap,
+					catchUpPatch,
+					serverInfo,
+					self:__patchTreeGuard(preview)
+				)
+			end
+			checkCurrent()
+
+			if userDecision == "Abort" then
+				return Promise.reject("Aborted Rojo+ sync operation")
+			elseif userDecision == "Reject" then
+				if self.__syncDirection == "studio-to-fs" then
+					return Promise.reject(
+						"Studio-only sync requires the generated place's one-time initial normalization. Inverse initial sync is not supported; drafts were preserved."
+					)
+				end
+				if not self.__twoWaySync then
+					return Promise.reject("Cannot reject sync operation without two-way sync enabled")
+				end
+				-- The user wants their studio DOM to write back to their Rojo DOM
+				-- so we will reverse the patch and send it back
+
+				local inversePatch = PatchSet.newEmpty()
+
+				-- Send back the current properties
+				for _, change in catchUpPatch.updated do
+					checkCurrent()
+					local instance = self.__instanceMap.fromIds[change.id]
+					if not instance then
+						continue
+					end
+
+					local properties = table.clone(change.changedProperties)
+					if change.changedName ~= nil then
+						properties.Name = true
+					end
+					if change.changedParent ~= nil then
+						if instance.Parent == nil then
+							table.insert(inversePatch.removed, change.id)
+							continue
+						end
+						if self.__instanceMap.fromInstances[instance.Parent] == nil then
+							return Promise.reject("Cannot reject a parent change to an unmanaged Studio parent")
+						end
+						properties.Parent = true
+					end
+					local update = encodePatchUpdate(instance, change.id, properties, self.__instanceMap)
+					checkCurrent()
+					if update ~= nil then
+						table.insert(inversePatch.updated, update)
+					end
+				end
+				-- Add the removed instances back to Rojo
+				-- selene:allow(empty_if, unused_variable, empty_loop)
+				for _, instance in catchUpPatch.removed do
+					-- TODO: Generate ID for our instance and add it to inversePatch.added
+				end
+				-- Remove the additions we've rejected
+				for id, _change in catchUpPatch.added do
+					table.insert(inversePatch.removed, id)
+				end
+
+				-- Rejecting is an explicit choice to keep Studio's version, so Studio
+				-- wins even if the disk changes again before this write lands.
+				checkCurrent()
+				return apiContext:write(inversePatch, nil, "Studio")
+			elseif userDecision == "Accept" then
+				self:__checkForwardPreview(preview)
+				self:__validateForwardPatch(catchUpPatch, step)
+				self:__checkForwardPreview(preview)
+				local recovery = {}
+				self.__initialSourceRecovery = recovery
+				return Promise.try(function()
+					checkCurrent()
+					return self:__applyPatch(catchUpPatch, readResponseBody.messageCursor, isCurrent, true)
+				end):finally(function()
+					if self.__initialSourceRecovery == recovery then
+						self.__initialSourceRecovery = nil
+					end
+					self:__clearForwardPreview(preview)
+				end)
+			else
+				return Promise.reject("Invalid user decision: " .. userDecision)
+			end
+		end)
+		:finally(releaseGuard)
 end
 
 function ServeSession:__stopInternal(err)
@@ -4061,6 +4088,11 @@ function ServeSession:__stopInternal(err)
 		return
 	end
 	self.__status = Status.Disconnected
+	-- A session that stops before its initial sync never consumes the export.
+	if self.__liveEditExport ~= nil then
+		self.__liveEditExport.guard:stop()
+		self.__liveEditExport = nil
+	end
 	local resumable = self:getResumeKey() ~= nil
 	if not resumable then
 		self.__resumeKey, self.__suspended = nil, nil
