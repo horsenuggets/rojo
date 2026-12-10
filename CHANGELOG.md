@@ -31,6 +31,8 @@ Making a new release? Simply add the new header with the version and date undern
 
 ## Unreleased
 
+## `7.7.1-horse.2.29`
+
 * Kept Studio edits made while a two-way session is still connecting. On a large place
   the initial sync could take long enough for an edit to slip in first, and its catch-up
   then undid it: moved or renamed instances were replaced by fresh copies, pasted ones
